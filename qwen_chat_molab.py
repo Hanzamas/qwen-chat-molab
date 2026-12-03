@@ -78,6 +78,7 @@ def _():
         hashlib,
         io,
         json,
+        math,
         os,
         random,
         re,
@@ -256,6 +257,18 @@ def _(Path, SimpleNamespace, json, os, re, secrets):
             return {"enable_thinking": False, "preserve_thinking": True}
         return {"enable_thinking": True, "reasoning_effort": level, "preserve_thinking": True}
 
+
+    THINKING_BUDGET = 4000  # tokens of reasoning a model that cannot turn thinking off spends before a short JSON answer
+
+
+    def thinking_budget(preset, level="off"):
+        """Tokens to add to max_tokens of a request that asks for `level`. A preset without "off" (Build2) still thinks
+        when asked for off, and its reasoning counts against max_tokens: a tight budget (500 for a few meanings) would end
+        inside the reasoning and leave the answer empty."""
+        if level == "off" and "off" not in preset["thinking"]:
+            return THINKING_BUDGET
+        return 0
+
     return (
         CFG,
         CTX_CHOICES,
@@ -263,6 +276,7 @@ def _(Path, SimpleNamespace, json, os, re, secrets):
         EMBEDDERS,
         PRESETS,
         quant_of,
+        thinking_budget,
         thinking_kwargs,
     )
 
@@ -326,13 +340,29 @@ def _(CFG, Path, json, mo, os, re, signal, subprocess, time, urllib):
                 raise RuntimeError(f"GET {url} -> {status}: {text[:300]}")
             return json.loads(text)
 
+        # The server's API key on a command line or in a server's own argument dump (vLLM logs "'api_key': ['...']"),
+        # and bearer tokens: logs and command lines are shown in the UI, kept in side_log and backed up.
+        SECRET = re.compile(r"""(--api[-_]key(?:[ \t]+|=)['"\\]*|\bapi[-_]key['"\\]*[ \t]*[:=][ \t]*\[?[ \t]*['"\\]*|"""
+                            r"""\bBearer[ \t]+)(?!redacted)([^\s'"\\,\[\])]{8,})""", re.I)
+
+        @staticmethod
+        def redact(text):
+            """Text with the API key and the Hugging Face token taken out (they live only in this kernel's memory).
+            Also keys of earlier runs, by where they stand (after --api-key, api_key=, Bearer). Safe to run twice."""
+            text = str(text or "")
+            for secret in (CFG.API_KEY, os.environ.get("HF_TOKEN", "")):
+                if secret and len(secret) >= 8:
+                    text = text.replace(secret, "[redacted]")
+            text = re.sub(r"\bhf_[A-Za-z0-9]{20,}", "hf_[redacted]", text)
+            return Sys.SECRET.sub(lambda m: m.group(1) + "[redacted]", text)
+
         @staticmethod
         def tail(path, n=30, max_bytes=65536):
             try:
                 with open(path, "rb") as f:
                     f.seek(0, os.SEEK_END)
                     f.seek(max(0, f.tell() - max_bytes))
-                    return "\n".join(f.read().decode("utf-8", "replace").splitlines()[-n:])
+                    return Sys.redact("\n".join(f.read().decode("utf-8", "replace").splitlines()[-n:]))
             except FileNotFoundError:
                 return "(no log yet)"
 
@@ -417,6 +447,7 @@ def _(
     EMBEDDERS,
     PRESETS,
     Path,
+    SimpleNamespace,
     Sys,
     hashlib,
     json,
@@ -501,23 +532,54 @@ def _(
         """Install, start and stop the model server (vLLM or llama.cpp) and the embedder.
         Used by the control cells and by the chat's model switcher."""
 
-        def __init__(self):
+        WATCH_EVERY = 3  # seconds between two looks at the model server
+        # A server process that runs but never answers its health check is given up after this (loading a large model
+        # from a slow disk and compiling kernels takes a while, so it is generous).
+        START_TIMEOUT = float(os.environ.get("QCHAT_START_TIMEOUT", "2700"))
+
+        def __init__(self, adopt=None):
+            """adopt: the manager of the previous run of this cell (already retired). Its model server processes keep
+            running and are watched from here on."""
             self.lock = threading.RLock()
             self.pid = {k: CFG.WORK / f"{k}.pid" for k in ("vllm", "llama", "embed")}
             self.logf = {k: CFG.LOG_DIR / f"{k}.log" for k in ("vllm", "llama", "embed")}
             self.state_file = CFG.WORK / "server.json"
             self.proxy = None
-            self.procs = {}
+            self.procs = dict(adopt.procs) if adopt is not None else {}
+            self.gen = getattr(adopt, "gen", 0) + 1 if adopt is not None else 0
+            self.dead = False
             self.state = {"phase": "idle", "preset": None, "ctx": None, "mtp": False, "embed": False,
                           "warnings": [], "error": "", "started": None}
             try:
                 saved = json.loads(self.state_file.read_text())
-                if saved.get("preset") and any(Sys.pid_alive(self.pid[k]) for k in ("vllm", "llama")):
+                if saved.get("preset") and any(self._alive(k) for k in ("vllm", "llama")):
                     self.state.update(saved)
-                    if saved.get("backend") == "llama" and Sys.pid_alive(self.pid["llama"]):
+                    if saved.get("backend") == "llama" and self._alive("llama"):
                         self._start_proxy(saved["ctx"])
+                    # nobody watches an adopted server otherwise: it would stay "loading", or stay green after a crash
+                    p = PRESETS.get(saved["preset"])
+                    if p and self.state.get("phase") in ("loading", "ready"):
+                        threading.Thread(target=self._watch, args=(p, {}, saved.get("ctx"), self.gen), daemon=True).start()
             except (FileNotFoundError, ValueError):
                 pass
+
+        def retire(self):
+            """A newer manager takes over (the cell ran again): free the proxy's port and end this one's watchers and any
+            launch still downloading. The model server processes keep running for the new manager to adopt."""
+            with self.lock:
+                self.dead = True
+                self.gen = getattr(self, "gen", 0) + 1
+                if self.proxy:
+                    self.proxy.shutdown()
+                    self.proxy.server_close()
+                    self.proxy = None
+
+        def _alive(self, backend):
+            """The backend's process runs: our own child, or one started by an earlier run of the cell (by its pid file)."""
+            proc = self.procs.get(backend)
+            if proc is not None:
+                return proc.poll() is None
+            return bool(Sys.pid_alive(self.pid[backend]))
 
         # ---------- info ----------
 
@@ -538,11 +600,29 @@ def _(
             return self.state.get("phase") == "ready" and Sys.http("GET", cur["health_url"], timeout=2)[0] == 200
 
         def status(self):
+            self.check()
             backend = (self.preset() or {}).get("backend")
             log = self.logf.get(backend) if backend else None
             return {**self.state, "backend": backend,
                     "log": Sys.tail(log, 40) if log else "", "errors": Sys.log_errors(log) if log else "",
                     "embed_ready": self.embed_ready()}
+
+        def check(self):
+            """A server that was loading or ready and whose process has ended is failed now, with the log's error lines
+            (the widget asks every few seconds; the watcher may be a few seconds away). Never waits for the lock."""
+            p = self.preset()
+            if not p or self.dead or self.state.get("phase") not in ("loading", "ready"):
+                return
+            backend = p["backend"]
+            if backend not in self.procs:
+                return  # not started by this kernel: the watcher follows it by its pid file
+            if not self.lock.acquire(blocking=False):
+                return  # a start or stop is running: it sets the phase itself
+            try:
+                if self.preset() is p and self.state.get("phase") in ("loading", "ready") and not self._alive(backend):
+                    self._fail(p, backend, self.state.get("phase"))
+            finally:
+                self.lock.release()
 
         def _save(self):
             self.state["backend"] = (self.preset() or {}).get("backend")
@@ -646,6 +726,8 @@ def _(
                 raise ValueError(f"{name} allows at most {p['yarn_max']:,} tokens. Pick a smaller context.")
             if not self.installed() and not CFG.BASE_URL:
                 raise RuntimeError("Not installed yet. Click Install first.")
+            if self.dead:
+                raise RuntimeError("This server manager was replaced (its cell ran again). Use the new one.")
             with self.lock:
                 self.stop(keep_embed=embed)
                 # Each start gets a number; stop() and a newer start change it, so a launch whose download
@@ -742,7 +824,8 @@ def _(
             else:
                 cmd = self._llama_cmd(p, files, ctx, mtp)
                 env = self._llama_env()
-            (CFG.LOG_DIR / f"{backend}.cmd").write_text(" ".join(cmd))
+            # kept for the server log (UI, side_log, backups): without the API key
+            (CFG.LOG_DIR / f"{backend}.cmd").write_text(Sys.redact(" ".join(cmd)))
             proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=open(self.logf[backend], "w"),
                                     stderr=subprocess.STDOUT, start_new_session=True, env=env)
             self.pid[backend].write_text(str(proc.pid))
@@ -787,26 +870,62 @@ def _(
                 return "\n\nTip: not enough VRAM. Use a smaller context or turn off the embedder."
             return ""
 
-        def _watch(self, p, files, ctx, gen=None):
-            backend = p["backend"]
+        def _healthy(self, backend):
             health = (f"http://127.0.0.1:{CFG.PORT}/health" if backend == "vllm"
                       else f"http://127.0.0.1:{CFG.LLAMA_PORT}/health")
-            while self.state.get("preset") and PRESETS.get(self.state["preset"]) is p and (gen is None or self.gen == gen):
-                proc = self.procs.get(backend)
-                if proc is not None and proc.poll() is not None:
-                    log_tail = Sys.tail(self.logf[backend], 400)
-                    # MTP is required: no silent restart without it. Show the real cause instead.
-                    error = Sys.log_errors(self.logf[backend]) or "server stopped"
-                    if self.state.get("mtp") and self.SPEC_ERROR.search(log_tail):
-                        error = "Failed in the MTP/drafter part (MTP is required; the server is not restarted without MTP).\n" + error
-                    self.state.update(phase="failed", error=error + self.jit_logs(log_tail) + self.hint(log_tail, p))
-                    self._save()
-                    return
-                if Sys.http("GET", health, timeout=2)[0] == 200:
-                    self.state.update(phase="ready")
-                    self._save()
-                    return
-                time.sleep(3)
+            return Sys.http("GET", health, timeout=2)[0] == 200
+
+        def _fail(self, p, backend, was="loading"):
+            """phase failed with the cause from the log. was: the phase before ("ready": it crashed while in use)."""
+            log_tail = Sys.tail(self.logf[backend], 400)
+            # MTP is required: no silent restart without it. Show the real cause instead.
+            error = Sys.log_errors(self.logf[backend]) or "server stopped"
+            if self.state.get("mtp") and self.SPEC_ERROR.search(log_tail):
+                error = "Failed in the MTP/drafter part (MTP is required; the server is not restarted without MTP).\n" + error
+            if was == "ready":
+                error = ("The model server stopped after it was ready (at a long context this is often the GPU running out "
+                         "of memory). Start it again, with a smaller context if it happens again.\n" + error)
+            self.state.update(phase="failed", error=error + self.jit_logs(log_tail) + self.hint(log_tail, p))
+            self._save()
+
+        def _watch(self, p, files, ctx, gen=None):
+            """Marks the server ready once it answers, then keeps watching: a crash while in use (vLLM out of memory at a
+            long context) turns the phase to failed instead of leaving it green while every request fails. A process that
+            runs but never becomes healthy is stopped after START_TIMEOUT."""
+            backend = p["backend"]
+            started = time.time()
+
+            def mine():
+                return (not self.dead and self.state.get("preset") and PRESETS.get(self.state["preset"]) is p
+                        and (gen is None or self.gen == gen))
+            while mine():
+                with self.lock:  # a stop() or a new start in between must win over what is seen here
+                    if not mine():
+                        return
+                    phase = self.state.get("phase")
+                    if not self._alive(backend):
+                        self._fail(p, backend, phase)
+                        return
+                if phase != "ready":
+                    if self._healthy(backend):
+                        with self.lock:
+                            if not mine():
+                                return
+                            self.state.update(phase="ready")
+                            self._save()
+                    elif time.time() - started > self.START_TIMEOUT:
+                        with self.lock:
+                            if not mine():
+                                return
+                            last = Sys.log_errors(self.logf[backend]) or Sys.tail(self.logf[backend], 15)
+                            self.state.update(phase="failed", error=(
+                                f"The model server ran for {int(self.START_TIMEOUT // 60)} minutes without answering its "
+                                f"health check, so it was stopped. The end of its log:\n{last}"))
+                            self._save()
+                        Sys.kill_group(self.pid[backend], wait=10)
+                        self.procs.pop(backend, None)
+                        return
+                time.sleep(self.WATCH_EVERY)
 
         def stop(self, keep_embed=False):
             with self.lock:
@@ -859,7 +978,14 @@ def _(
             return Sys.http("GET", self.embed_url() + "/health", timeout=1)[0] == 200
 
 
-    SERVERS = ServerManager()
+    # Re-running this cell makes a new manager. The old one must let go of the proxy's port (or the new proxy fails with
+    # "address in use") and stop watching; the model processes it started keep running and are adopted.
+    _reg = sys.modules.setdefault("_qchat_runtime", SimpleNamespace(engines=[]))
+    _old = getattr(_reg, "servers", None)
+    if _old is not None:
+        _old.retire()
+    SERVERS = ServerManager(adopt=_old)
+    _reg.servers = SERVERS
     return (SERVERS,)
 
 
@@ -1196,7 +1322,9 @@ def _(SERVERS, Sys, mo, time):
 
 
 @app.cell(hide_code=True)
-def _(CFG, Path, json, os, sqlite3, threading, time):
+def _(CFG, Path, json, os, re, sqlite3, threading, time):
+    import bisect as _bisect
+
     _SCHEMA_V1 = """
     CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
     CREATE TABLE IF NOT EXISTS stories (
@@ -1309,7 +1437,7 @@ def _(CFG, Path, json, os, sqlite3, threading, time):
         roll REAL NOT NULL, success INTEGER NOT NULL, created REAL NOT NULL
     );
     CREATE TABLE IF NOT EXISTS memories (
-        id INTEGER PRIMARY KEY, scope TEXT NOT NULL DEFAULT 'story', card_id INTEGER, story_id INTEGER, chat_id INTEGER,
+        id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL DEFAULT 'story', card_id INTEGER, story_id INTEGER, chat_id INTEGER,
         kind TEXT NOT NULL DEFAULT 'fact', text TEXT NOT NULL, created REAL NOT NULL, updated REAL NOT NULL
     );
     CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(text, content='memories', content_rowid='id');
@@ -1356,6 +1484,10 @@ def _(CFG, Path, json, os, sqlite3, threading, time):
     # Columns added to tables of _SCHEMA_V2 (added after that schema ran).
     _COLUMNS_V3 = [
         ("knowledge", "hidden_at", "TEXT NOT NULL DEFAULT ''"),  # messages (comma list) after which the user deleted it
+        ("snapshots", "head_id", "INTEGER"),          # the head the frozen prompt was built on (NULL: built before this was kept)
+        ("snapshots", "trimmed", "TEXT NOT NULL DEFAULT ''"),  # JSON: what the size budget left out of that prompt
+        ("snapshots", "pending_seen", "INTEGER NOT NULL DEFAULT 0"),  # story-wide pending notes up to this id are in it
+        ("facts", "message_id", "INTEGER"),           # turn that saved it (NULL: saved outside a turn, always counts)
     ]
     _SCHEMA_V2 = """
     CREATE TABLE IF NOT EXISTS canon_log (
@@ -1404,8 +1536,24 @@ def _(CFG, Path, json, os, sqlite3, threading, time):
     """
 
 
+    _LEGACY_TABLES = ("chats", "messages", "summaries", "memories")
+
+
+    class _PathSet(set):
+        """A chat's visible message ids that also know their order on the path (pos: id -> index from the root)."""
+
+        __slots__ = ("pos",)
+
+
     class Store:
         """One SQLite file: chats (message trees), cards, lore, facts, world state, memories, vectors, vocabulary."""
+
+        # Housekeeping limits (see housekeep): side task logs, translation/learning caches in meta, Load backups.
+        SIDE_LOG_KEEP = 5000        # newest side_log rows kept overall ...
+        SIDE_LOG_KEEP_KIND = 200    # ... and at least this many of every kind, so a chatty kind never wipes a rare one
+        CACHE_PREFIXES = ("wo:", "mn:", "sw:")  # word order, mnemonics, sentence work: cheap to make again
+        CACHE_KEEP = 3000           # newest keys kept per prefix
+        BEFORE_IMPORT_KEEP = 3      # .before-import, .before-import.1, .before-import.2
 
         def __init__(self, path):
             self.file = Path(path)
@@ -1425,16 +1573,34 @@ def _(CFG, Path, json, os, sqlite3, threading, time):
             self.conn.row_factory = sqlite3.Row
             self.conn.execute("PRAGMA journal_mode=WAL")
             self.conn.execute("PRAGMA foreign_keys=OFF")
+            # caches of the previous file (a Load replaces it)
+            self._vis_cache = None
+            self._live_cache = (None, {})
+            self._made = {}
             self._migrate()
+            try:
+                self.housekeep()
+            except sqlite3.Error:
+                pass  # trimming old rows must never keep the database from opening
 
         def _columns(self, table):
             return {r[1] for r in self.conn.execute(f"PRAGMA table_info({table})")}
+
+        def _script(self, sql):
+            """Run a schema script one statement at a time (executescript would commit an open transaction)."""
+            buf = ""
+            for line in sql.splitlines(keepends=True):
+                buf += line
+                if sqlite3.complete_statement(buf):
+                    self.conn.execute(buf)
+                    buf = ""
 
         def _migrate(self):
             version = self.conn.execute("PRAGMA user_version").fetchone()[0]
             if version > SCHEMA_VERSION:
                 raise ValueError(f"Database dibuat versi notebook yang lebih baru (skema {version}).")
-            if "messages" in self._tables() and "seq" in self._columns("messages"):
+            tables = self._tables()
+            if ("messages" in tables and "seq" in self._columns("messages")) or any(f"legacy_{t}" in tables for t in _LEGACY_TABLES):
                 self._migrate_legacy()
             # Every statement is IF NOT EXISTS, so this also adds tables introduced after a database was created.
             self.conn.executescript(_SCHEMA_V1)
@@ -1445,61 +1611,154 @@ def _(CFG, Path, json, os, sqlite3, threading, time):
             for table, col, decl in _COLUMNS_V3:
                 if col not in self._columns(table):
                     self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+            self.conn.commit()
+            self._memory_ids_never_reused()
             self.conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             self.conn.commit()
+
+        def _memory_ids_never_reused(self):
+            """A memory id must never come back: memory_log rows of a deleted memory would replay onto the new memory that
+            got its id, and recall would show the deleted text. Databases made before memories used AUTOINCREMENT are
+            rebuilt once (same rows, same ids), counting on past every id the log has seen; log rows older than the memory
+            that now holds their id belonged to an earlier memory and are dropped."""
+            c = self.conn
+            sql = c.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'memories'").fetchone()[0]
+            if "AUTOINCREMENT" in sql.upper():
+                return
+            new_sql = re.sub(r'^\s*CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?"?memories"?', "CREATE TABLE memories_new", sql,
+                             flags=re.I)
+            new_sql = re.sub(r"\bid\s+INTEGER\s+PRIMARY\s+KEY\b", "id INTEGER PRIMARY KEY AUTOINCREMENT", new_sql, count=1, flags=re.I)
+            cols = ", ".join(r[1] for r in c.execute("PRAGMA table_info(memories)"))
+            c.execute("BEGIN")
+            try:
+                c.execute("DELETE FROM memory_log WHERE action IN ('save', 'update', 'hide') AND "
+                          "created < (SELECT m.created FROM memories m WHERE m.id = memory_log.memory_id)")
+                c.execute(new_sql)
+                c.execute(f"INSERT INTO memories_new ({cols}) SELECT {cols} FROM memories")
+                c.execute("DROP TABLE memories")  # its triggers go with it; memories_fts keeps the same rowids
+                c.execute("ALTER TABLE memories_new RENAME TO memories")
+                self._script(_SCHEMA_V1)  # the triggers again
+                top = max(c.execute("SELECT COALESCE(MAX(id), 0) FROM memories").fetchone()[0],
+                          c.execute("SELECT COALESCE(MAX(memory_id), 0) FROM memory_log").fetchone()[0])
+                c.execute("DELETE FROM sqlite_sequence WHERE name = 'memories'")
+                c.execute("INSERT INTO sqlite_sequence (name, seq) VALUES ('memories', ?)", (top,))
+                c.commit()
+            except BaseException:
+                c.rollback()
+                raise
 
         def _tables(self):
             return {r[0] for r in self.conn.execute("SELECT name FROM sqlite_master WHERE type IN ('table', 'view')")}
 
         def _migrate_legacy(self):
-            """Database from the old notebook (linear messages with seq) -> message trees."""
+            """Database from the old notebook (linear messages with seq) -> message trees. One transaction: when a row
+            cannot be copied, the old tables stay exactly as they were (and the error shows). A database an older version
+            of this code left half-way (legacy_* tables next to new, empty ones) is finished here."""
             c = self.conn
-            old = self._tables()
-            for t in ("messages_fts", "memories_fts"):
-                if t in old:
-                    c.execute(f"DROP TABLE {t}")
-            for trg in ("messages_ai", "messages_ad", "memories_ai", "memories_ad"):
-                c.execute(f"DROP TRIGGER IF EXISTS {trg}")
-            for t in ("chats", "messages", "summaries", "memories"):
-                if t in old:
-                    c.execute(f"ALTER TABLE {t} RENAME TO legacy_{t}")
-            c.executescript(_SCHEMA_V1)
+            c.execute("BEGIN")
+            try:
+                old = self._tables()
+                if "messages" in old and "seq" in self._columns("messages"):
+                    for t in ("messages_fts", "memories_fts"):
+                        if t in old:
+                            c.execute(f"DROP TABLE {t}")
+                    for trg in ("messages_ai", "messages_ad", "memories_ai", "memories_ad"):
+                        c.execute(f"DROP TRIGGER IF EXISTS {trg}")
+                    for t in _LEGACY_TABLES:
+                        if t in old:
+                            c.execute(f"ALTER TABLE {t} RENAME TO legacy_{t}")
+                have = {t for t in _LEGACY_TABLES if f"legacy_{t}" in self._tables()}
+                self._script(_SCHEMA_V1)
+                self._copy_legacy(have)
+                for t in have:
+                    c.execute(f"DROP TABLE legacy_{t}")
+                c.execute("DROP TABLE IF EXISTS chat_memory_snapshot")
+                c.commit()
+            except BaseException:
+                c.rollback()
+                raise
+
+        def _copy_legacy(self, have):
+            """Rows of the legacy_* tables into the new ones. Values the new schema requires get a fallback (an old row
+            without a time or a title must not stop the whole migration)."""
+            c = self.conn
+            get = lambda row, k, d=None: row[k] if k in row.keys() and row[k] is not None else d
+            now = time.time()
             seq_to_id = {}
-            if "chats" in old:
+            if "chats" in have:
                 for ch in c.execute("SELECT * FROM legacy_chats ORDER BY id").fetchall():
-                    c.execute("INSERT INTO chats (id, title, system, kind, settings, created, updated) VALUES (?, ?, ?, 'chat', '{}', ?, ?)",
-                              (ch["id"], ch["title"], ch["system"] or "", ch["created"], ch["updated"]))
-            prev = {}
-            for m in c.execute("SELECT * FROM legacy_messages ORDER BY chat_id, seq").fetchall():
-                parent = prev.get(m["chat_id"])
-                c.execute("INSERT INTO messages (id, chat_id, parent_id, role, content, reasoning, tool_calls, tool_call_id, meta, created) "
-                          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                          (m["id"], m["chat_id"], parent, m["role"], m["content"] or "", m["reasoning"] or "",
-                           m["tool_calls"], m["tool_call_id"], m["meta"] or "{}", m["created"]))
-                prev[m["chat_id"]] = m["id"]
-                seq_to_id[(m["chat_id"], m["seq"])] = m["id"]
+                    made = get(ch, "created", get(ch, "updated", now))
+                    c.execute("INSERT OR IGNORE INTO chats (id, title, system, kind, settings, created, updated) "
+                              "VALUES (?, ?, ?, 'chat', '{}', ?, ?)",
+                              (ch["id"], str(get(ch, "title", "") or "Chat"), get(ch, "system", ""), made, get(ch, "updated", made)))
+            prev, last = {}, {}
+            if "messages" in have:
+                for m in c.execute("SELECT * FROM legacy_messages ORDER BY chat_id, seq").fetchall():
+                    parent = prev.get(m["chat_id"])
+                    made = get(m, "created", last.get(m["chat_id"], now))
+                    c.execute("INSERT OR IGNORE INTO messages (id, chat_id, parent_id, role, content, reasoning, tool_calls, "
+                              "tool_call_id, meta, created) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                              (m["id"], m["chat_id"], parent, get(m, "role", "user"), get(m, "content", ""), get(m, "reasoning", ""),
+                               get(m, "tool_calls"), get(m, "tool_call_id"), get(m, "meta", "{}"), made))
+                    prev[m["chat_id"]] = m["id"]
+                    last[m["chat_id"]] = made
+                    seq_to_id[(m["chat_id"], m["seq"])] = m["id"]
             for chat_id, head in prev.items():
                 c.execute("UPDATE chats SET head_id = ? WHERE id = ?", (head, chat_id))
-            if "chats" in old and "strip_upto" in {r[1] for r in c.execute("PRAGMA table_info(legacy_chats)")}:
+            if "chats" in have and "strip_upto" in {r[1] for r in c.execute("PRAGMA table_info(legacy_chats)")}:
                 for ch in c.execute("SELECT id, strip_upto FROM legacy_chats").fetchall():
                     node = seq_to_id.get((ch["id"], ch["strip_upto"]), 0)
                     c.execute("UPDATE chats SET strip_node = ? WHERE id = ?", (node, ch["id"]))
-            if "summaries" in old:
+            if "summaries" in have:
                 for s in c.execute("SELECT * FROM legacy_summaries").fetchall():
-                    node = seq_to_id.get((s["chat_id"], s["upto_seq"]))
+                    node = seq_to_id.get((s["chat_id"], get(s, "upto_seq")))
                     if node:
                         c.execute("INSERT INTO summaries (chat_id, node_id, level, text, created) VALUES (?, ?, 'chunk', ?, ?)",
-                                  (s["chat_id"], node, s["text"], s["created"]))
-            if "memories" in old:
+                                  (s["chat_id"], node, get(s, "text", ""), get(s, "created", now)))
+            if "memories" in have:
                 for m in c.execute("SELECT * FROM legacy_memories").fetchall():
-                    kind = "summary_core" if (m["text"] or "").startswith("[Ringkasan chat") else "fact"
+                    text = get(m, "text", "")
+                    if not str(text).strip():
+                        continue
+                    kind = "summary_core" if str(text).startswith("[Ringkasan chat") else "fact"
+                    made = get(m, "created", now)
                     c.execute("INSERT INTO memories (scope, kind, text, created, updated) VALUES ('user', ?, ?, ?, ?)",
-                              (kind, m["text"], m["created"], m["created"]))
-            for t in ("chats", "messages", "summaries", "memories"):
-                if t in old:
-                    c.execute(f"DROP TABLE legacy_{t}")
-            c.execute("DROP TABLE IF EXISTS chat_memory_snapshot")
-            c.commit()
+                              (kind, text, made, made))
+
+        # ---------- housekeeping ----------
+
+        def housekeep(self):
+            """Keep the file from growing without end: old side task logs, translation and learning caches in meta (oldest
+            first), frozen prompts of past epochs and of deleted chats, pending notes no chat can still see. Runs at startup
+            and after a Load. memory_log is never trimmed: replaying a memory on a branch needs all of it."""
+            with self.lock:
+                c = self.conn
+                c.execute("DELETE FROM side_log WHERE id IN (SELECT id FROM (SELECT id, "
+                          "ROW_NUMBER() OVER (ORDER BY id DESC) AS n, ROW_NUMBER() OVER (PARTITION BY kind ORDER BY id DESC) AS k "
+                          "FROM side_log) WHERE n > ? AND k > ?)", (self.SIDE_LOG_KEEP, self.SIDE_LOG_KEEP_KIND))
+                for p in self.CACHE_PREFIXES:
+                    # rowid follows the first write of a key (an update keeps it): the oldest go first
+                    c.execute("DELETE FROM meta WHERE substr(key, 1, ?) = ? AND rowid NOT IN (SELECT rowid FROM meta WHERE "
+                              "substr(key, 1, ?) = ? ORDER BY rowid DESC LIMIT ?)", (len(p), p, len(p), p, self.CACHE_KEEP))
+                # only the current epoch's frozen prompt is ever read
+                c.execute("DELETE FROM snapshots WHERE NOT EXISTS (SELECT 1 FROM chats WHERE chats.id = snapshots.chat_id "
+                          "AND chats.epoch = snapshots.epoch)")
+                c.execute("DELETE FROM pending_changes WHERE story_id IS NULL AND chat_id IS NOT NULL "
+                          "AND chat_id NOT IN (SELECT id FROM chats)")
+                c.execute("DELETE FROM pending_changes WHERE story_id IS NOT NULL AND story_id NOT IN (SELECT id FROM stories)")
+                # A story-wide note leaves once every chat of the story has it in its frozen prompt and a new chat's first
+                # prompt would have it too (story data pending_baked: the newest note the pinned card versions contain).
+                for st in c.execute("SELECT id, data FROM stories WHERE id IN (SELECT story_id FROM pending_changes)").fetchall():
+                    try:
+                        mark = int(json.loads(st["data"] or "{}").get("pending_baked") or 0)
+                    except (ValueError, TypeError, AttributeError):
+                        mark = 0
+                    for (seen,) in c.execute("SELECT s.pending_seen FROM snapshots s JOIN chats ch ON ch.id = s.chat_id "
+                                             "AND ch.epoch = s.epoch WHERE ch.story_id = ?", (st["id"],)).fetchall():
+                        mark = min(mark, seen or 0)
+                    if mark:
+                        c.execute("DELETE FROM pending_changes WHERE story_id = ? AND id <= ?", (st["id"], mark))
+                c.commit()
 
         # ---------- primitives ----------
 
@@ -1638,7 +1897,14 @@ def _(CFG, Path, json, os, sqlite3, threading, time):
                 for p in side(self.file)[1:]:
                     p.unlink(missing_ok=True)
                 if self.file.exists():
-                    os.replace(self.file, self.file.with_name(self.file.name + ".before-import"))
+                    # the last few files a Load replaced: .before-import is the newest, then .1, .2
+                    keep = [self.file.with_name(self.file.name + ".before-import" + (f".{i}" if i else ""))
+                            for i in range(self.BEFORE_IMPORT_KEEP)]
+                    keep[-1].unlink(missing_ok=True)
+                    for newer, older in zip(keep[-2::-1], keep[:0:-1]):
+                        if newer.exists():
+                            os.replace(newer, older)
+                    os.replace(self.file, keep[0])
                 os.replace(tmp, self.file)
                 for p in side(tmp)[1:]:
                     p.unlink(missing_ok=True)
@@ -1647,14 +1913,15 @@ def _(CFG, Path, json, os, sqlite3, threading, time):
 
         # ---------- chats ----------
 
-        def _next_id(self, table):
+        def _next_id(self, table, floor=0):
             """Next id for a table that must never reuse an id (SQLite reuses the highest one after a delete).
-            The high-water mark lives in meta; call with the lock held."""
+            The high-water mark lives in meta; floor: an id known to have been used (rows that still point at it).
+            Call with the lock held."""
             key = f"hwm_{table}"
             r = self.conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
             hwm = int(json.loads(r[0])) if r else 0
             top = self.conn.execute(f"SELECT MAX(id) FROM {table}").fetchone()[0] or 0
-            nid = max(hwm, top) + 1
+            nid = max(hwm, top, int(floor or 0)) + 1
             self.conn.execute("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                               (key, json.dumps(nid)))
             return nid
@@ -1689,7 +1956,9 @@ def _(CFG, Path, json, os, sqlite3, threading, time):
         def delete_chat(self, chat_id):
             with self.lock:
                 ids = [r["id"] for r in self.q("SELECT id FROM messages WHERE chat_id = ?", (chat_id,))]
-                self.purge_messages(ids)
+                # user and card memories (and facts) the chat's live turns made stay: they are about the real user and the
+                # characters everywhere, not about this chat
+                self.purge_messages(ids, keep_live=True)
                 for i in range(0, len(ids), 500):
                     part = ids[i:i + 500]
                     marks = ",".join("?" * len(part))
@@ -1698,9 +1967,13 @@ def _(CFG, Path, json, os, sqlite3, threading, time):
                         self.conn.execute("DELETE FROM vectors WHERE kind = 'msg' AND ref_id BETWEEN ? AND ?",
                                           (m_id * 100, m_id * 100 + 99))
                 for table in ("messages", "summaries", "snapshots", "chapters", "status_events", "world_events",
-                              "dice_log", "pending_changes", "memory_log", "side_log"):
+                              "dice_log", "side_log"):
                     self.conn.execute(f"DELETE FROM {table} WHERE chat_id = ?", (chat_id,))
+                # story-wide notes written from this chat are still waiting in the story's other chats
+                self.conn.execute("DELETE FROM pending_changes WHERE chat_id = ? AND story_id IS NULL", (chat_id,))
                 self.conn.execute("DELETE FROM memories WHERE chat_id = ? AND (scope = 'chat' OR kind = 'summary_core')", (chat_id,))
+                # the log of a memory that still exists is what replays its text on every branch: it stays
+                self.conn.execute("DELETE FROM memory_log WHERE chat_id = ? AND memory_id NOT IN (SELECT id FROM memories)", (chat_id,))
                 # Tahap 8 tables: what the characters know, threads, relationships, story book changes, card proposals
                 for (kid,) in self.conn.execute("SELECT id FROM knowledge WHERE chat_id = ?", (chat_id,)).fetchall():
                     self.conn.execute("DELETE FROM vectors WHERE kind = 'know' AND ref_id = ?", (kid,))
@@ -1718,6 +1991,12 @@ def _(CFG, Path, json, os, sqlite3, threading, time):
         def add_message(self, chat_id, parent_id, role, content="", reasoning="", tool_calls=None, tool_call_id=None,
                         meta=None, ooc=False, status="final", media=None, set_head=True):
             with self.lock:
+                if parent_id:
+                    # A parent deleted meanwhile (the user deleted the turn while its reply was streaming) would make an
+                    # orphan that becomes the head: the whole history would drop off the active path.
+                    row = self.conn.execute("SELECT chat_id FROM messages WHERE id = ?", (parent_id,)).fetchone()
+                    if row is None or row[0] != chat_id:
+                        raise ValueError(f"message #{parent_id} no longer exists in this chat")
                 mid = self._next_id("messages")
                 self.conn.execute(
                     "INSERT INTO messages (id, chat_id, parent_id, role, content, reasoning, tool_calls, tool_call_id, ooc, status, "
@@ -1770,11 +2049,14 @@ def _(CFG, Path, json, os, sqlite3, threading, time):
                 cur = parents[cur]
             return out[::-1]
 
-        def purge_messages(self, ids):
+        def purge_messages(self, ids, keep_live=False):
             """Everything a turn left behind, for messages that are being deleted (call with the lock held, before the
-            messages themselves go). Memory logs stay: an update whose message is gone simply never applies again."""
+            messages themselves go). Memory logs stay: an update whose message is gone simply never applies again.
+            User and card memories and facts a turn made count only while it is on its chat's active path; with keep_live
+            (a whole chat is deleted) the ones that count now, and their updates and hides, become permanent instead."""
             ids = list(ids)
             gone = set(ids)
+            live = self.live_ids(ids) if keep_live else set()
             for kid, hid in self.conn.execute("SELECT id, hidden_at FROM knowledge WHERE hidden_at != ''").fetchall():
                 keep = [x for x in hid.split(",") if x.strip().isdigit() and int(x) not in gone]
                 if len(keep) != len([x for x in hid.split(",") if x.strip()]):
@@ -1787,6 +2069,19 @@ def _(CFG, Path, json, os, sqlite3, threading, time):
                     for (rid,) in self.conn.execute(f"SELECT id FROM {table} WHERE message_id IN ({marks}){extra}", part).fetchall():
                         self.conn.execute("DELETE FROM vectors WHERE kind = ? AND ref_id = ?", (kind, rid))
                     self.conn.execute(f"DELETE FROM {table} WHERE message_id IN ({marks}){extra}", part)
+                for kind, table, extra in (("mem", "memories", " AND scope NOT IN ('story', 'chat')"), ("fact", "facts", "")):
+                    for rid, m_id in self.conn.execute(f"SELECT id, message_id FROM {table} WHERE message_id IN ({marks}){extra}",
+                                                       part).fetchall():
+                        if m_id in live:
+                            self.conn.execute(f"UPDATE {table} SET message_id = NULL WHERE id = ?", (rid,))
+                        else:
+                            self.conn.execute("DELETE FROM vectors WHERE kind = ? AND ref_id = ?", (kind, rid))
+                            self.conn.execute(f"DELETE FROM {table} WHERE id = ?", (rid,))
+                keep = [m for m in part if m in live]
+                if keep:
+                    self.conn.execute(f"UPDATE memory_log SET message_id = NULL WHERE action IN ('update', 'hide') AND undone = 0 "
+                                      f"AND message_id IN ({','.join('?' * len(keep))}) AND memory_id IN "
+                                      f"(SELECT id FROM memories WHERE scope NOT IN ('story', 'chat'))", keep)
                 self.conn.execute(f"UPDATE knowledge SET forgotten_at = NULL WHERE forgotten_at IN ({marks})", part)
                 self.conn.execute(f"UPDATE memory_log SET undone = 1 WHERE action = 'hide' AND message_id IN ({marks})", part)
                 self.conn.execute(f"UPDATE memories SET forgotten_at = (SELECT MAX(message_id) FROM memory_log WHERE memory_id = "
@@ -1801,15 +2096,38 @@ def _(CFG, Path, json, os, sqlite3, threading, time):
 
         def clone_effects(self, old_mid, new_mid):
             """A copy of a reply (Continue on an older turn) carries what the original changed: time, status, dice,
-            events, what characters learned, threads, relationships, story book changes."""
+            events, what characters learned and forgot, threads, relationships, story book changes, memories, facts."""
             with self.lock:
+                c = self.conn
+                new_ids = {}  # table -> {old row id: id of its copy}
                 for table in ("status_events", "world_events", "dice_log", "knowledge", "relations_log", "canon_log", "threads",
-                              "thread_events", "memories", "memory_log"):
-                    cols = [c for c in self._columns(table) if c not in ("id", "message_id")]
+                              "thread_events", "memories", "memory_log", "facts"):
+                    cols = [x for x in self._columns(table) if x not in ("id", "message_id")]
+                    if not cols or "message_id" not in self._columns(table):
+                        continue
                     where = " AND action IN ('update', 'hide') AND undone = 0" if table == "memory_log" else ""
-                    self.conn.execute(f"INSERT INTO {table} ({', '.join(cols)}, message_id) SELECT {', '.join(cols)}, ? FROM {table} "
-                                      f"WHERE message_id = ?{where}", (new_mid, old_mid))
-                self.conn.commit()
+                    if table in ("threads", "memories"):  # copied one by one: their events and log rows follow the new ids
+                        ids = new_ids.setdefault(table, {})
+                        for (rid,) in c.execute(f"SELECT id FROM {table} WHERE message_id = ? ORDER BY id", (old_mid,)).fetchall():
+                            cur = c.execute(f"INSERT INTO {table} ({', '.join(cols)}, message_id) SELECT {', '.join(cols)}, ? "
+                                            f"FROM {table} WHERE id = ?", (new_mid, rid))
+                            ids[rid] = cur.lastrowid
+                        continue
+                    c.execute(f"INSERT INTO {table} ({', '.join(cols)}, message_id) SELECT {', '.join(cols)}, ? FROM {table} "
+                              f"WHERE message_id = ?{where}", (new_mid, old_mid))
+                    # (copies get ids above every old one, so mapping one id never meets an already mapped row)
+                    if table == "thread_events":
+                        for old, new in new_ids.get("threads", {}).items():
+                            c.execute("UPDATE thread_events SET thread_id = ? WHERE message_id = ? AND thread_id = ?", (new, new_mid, old))
+                    if table == "memory_log":
+                        for old, new in new_ids.get("memories", {}).items():
+                            c.execute("UPDATE memory_log SET memory_id = ? WHERE message_id = ? AND memory_id = ?", (new, new_mid, old))
+                # what characters forgot in that reply is forgotten in the copy too
+                for kid, hid, fat in c.execute("SELECT id, hidden_at, forgotten_at FROM knowledge WHERE forgotten_at = ? "
+                                               "OR ',' || hidden_at || ',' LIKE ?", (old_mid, f"%,{old_mid},%")).fetchall():
+                    marks = {int(x) for x in (hid or "").split(",") if x.strip().isdigit()} | {int(new_mid)}
+                    c.execute("UPDATE knowledge SET hidden_at = ? WHERE id = ?", (",".join(map(str, sorted(marks))), kid))
+                c.commit()
                 self._changed()
 
         def lineage(self, chat_id):
@@ -1820,14 +2138,96 @@ def _(CFG, Path, json, os, sqlite3, threading, time):
         def visible_ids(self, chat_id):
             """Messages whose effects (memories, story book changes, what characters know) count in this chat: its active
             path. Other chats of the same story and branches that were rerolled away are not included. Cached until the
-            next write, because one turn asks many times."""
+            next write, because one turn asks many times. The set also knows the order (pos) of the path."""
             key = (chat_id, self.rev)
             cache = getattr(self, "_vis_cache", None)
             if cache and cache[0] == key:
                 return cache[1]
-            out = set(self.path_ids(chat_id))
+            order = self.path_ids(chat_id)
+            out = _PathSet(order)
+            out.pos = {m: i for i, m in enumerate(order)}
             self._vis_cache = (key, out)
             return out
+
+        def live_ids(self, mids):
+            """Of these message ids, the ones on their own chat's active path now. What a turn did to user and card
+            memories (which count in every chat) counts only while that turn is live: a rollback, regenerate or swipe
+            takes it back. Paths are cached until the next write."""
+            mids = {int(m) for m in mids if m}
+            if not mids:
+                return set()
+            rev, paths = self._live_cache
+            if rev != self.rev:
+                paths = {}
+                self._live_cache = (self.rev, paths)
+            by_chat = {}
+            ids = list(mids)
+            for i in range(0, len(ids), 500):
+                part = ids[i:i + 500]
+                for r in self.q(f"SELECT id, chat_id FROM messages WHERE id IN ({','.join('?' * len(part))})", part):
+                    by_chat.setdefault(r["chat_id"], []).append(r["id"])
+            out = set()
+            for chat_id, ms in by_chat.items():
+                if chat_id not in paths:
+                    paths[chat_id] = set(self.path_ids(chat_id))
+                out.update(m for m in ms if m in paths[chat_id])
+            return out
+
+        def created_of(self, ids):
+            """{message id: created} (cached: a message's time never changes)."""
+            miss = [i for i in ids if i not in self._made]
+            for i in range(0, len(miss), 500):
+                part = miss[i:i + 500]
+                for r in self.q(f"SELECT id, created FROM messages WHERE id IN ({','.join('?' * len(part))})", part):
+                    self._made[r["id"]] = r["created"] or 0.0
+            return {i: self._made[i] for i in ids if i in self._made}
+
+        def path_order(self, ids):
+            """Message ids of one path in path order: a list as it is, visible_ids by its pos, any other set by depth."""
+            if isinstance(ids, list):
+                return ids
+            pos = getattr(ids, "pos", None)
+            if pos is not None:
+                return sorted(ids, key=lambda m: pos.get(m, -1))
+            ids = list(ids)
+            parent = {}
+            for i in range(0, len(ids), 500):
+                part = ids[i:i + 500]
+                for r in self.q(f"SELECT id, parent_id FROM messages WHERE id IN ({','.join('?' * len(part))})", part):
+                    parent[r["id"]] = r["parent_id"]
+            depth = {}
+            for m in ids:
+                chain, seen, x = [], set(), m
+                while x in parent and x not in depth and x not in seen:
+                    seen.add(x)
+                    chain.append(x)
+                    x = parent[x]
+                base = depth.get(x, -1)
+                for y in reversed(chain):
+                    base += 1
+                    depth[y] = base
+            return sorted(ids, key=lambda m: (depth.get(m, -1), m))
+
+        def replay_order(self, rows, path):
+            """Rows that replay along a path (status events, story book changes), in the order they apply: by the place of
+            their message on the path, then by id. A row written late for an old message (compaction notes on its cutoff)
+            so never overrides what newer turns set. A row without a message applies where it was made in time: after the
+            path messages created before it (a manual edit beats the turns before it, not the ones after)."""
+            order = self.path_order(path)
+            pos = {m: i for i, m in enumerate(order)}
+            tops = []
+            if any(r.get("message_id") not in pos for r in rows):
+                made, top = self.created_of(order), float("-inf")
+                for m in order:
+                    top = max(top, made.get(m, 0.0))
+                    tops.append(top)
+
+            def key(r):
+                p = pos.get(r.get("message_id"))
+                if p is None:
+                    p = _bisect.bisect_right(tops, r.get("created") or 0.0) - 1
+                return (p, r["id"])
+            return sorted(rows, key=key)
 
         def path(self, chat_id, head=None, ids=None):
             """Full message rows along the active path, in order, with meta decoded."""
@@ -2737,7 +3137,17 @@ def _(
         def __init__(self, store):
             self.store = store
             self.on_change = None  # set by the chat app: called with a card id (None = some lore/timeline entry)
+            self.vectors = None    # the embedder (set by the memory cell): lore vectors follow lore edits
             self.ensure_defaults()
+            # A Load or a Restore brings a database that may lack the default schemas and cards (or older versions of
+            # them): add them again, as at startup. A hook of an older Cards object (this cell ran again) is replaced.
+            store.import_hooks[:] = [h for h in store.import_hooks
+                                     if type(getattr(h, "__self__", None)).__name__ != "Cards"]
+            store.import_hooks.append(self._after_import)
+
+        def _after_import(self, ok):
+            if ok:
+                self.ensure_defaults()
 
         def _changed(self, card_id):
             if self.on_change:
@@ -3091,15 +3501,25 @@ def _(
             if entry_id:
                 self.store.x("UPDATE lore_entries SET title = ?, text = ?, keys = ?, kind = ?, core = ?, known_to = ?, updated = ? "
                              "WHERE id = ?", (title, text, keys, kind, int(core), known_to, time.time(), entry_id))
+                self._drop_vector(entry_id)  # the old vector would keep matching the old text (backfill skips rows with one)
             else:
                 entry_id = self.store.x("INSERT INTO lore_entries (card_id, kind, title, keys, text, core, known_to, updated) "
                                         "VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (card_id, kind, title, keys, text, int(core), known_to,
                                                                             time.time()))
+            if self.vectors is not None:
+                self.vectors.enqueue("lore", entry_id, f"{title}: {text}")  # same text as the backfill embeds
             self._changed(card_id)
             return entry_id
 
+        def _drop_vector(self, entry_id):
+            if self.vectors is not None:
+                self.vectors.drop("lore", entry_id)
+            else:
+                self.store.x("DELETE FROM vectors WHERE kind = 'lore' AND ref_id = ?", (entry_id,))
+
         def lore_delete(self, entry_id):
             self.store.x("DELETE FROM lore_entries WHERE id = ?", (entry_id,))
+            self._drop_vector(entry_id)  # lore ids are reused: a new entry must not inherit this one's vector
             self._changed(None)
 
         def timeline(self, card_id):
@@ -3109,7 +3529,15 @@ def _(
             if entry_id:
                 self.store.x("UPDATE timeline SET at = ?, title = ?, text = ? WHERE id = ?", (at, title, text, entry_id))
             else:
-                entry_id = self.store.x("INSERT INTO timeline (card_id, at, title, text) VALUES (?, ?, ?, ?)", (card_id, at, title, text))
+                # Chats remember a fired entry as world event kind 'timeline:<id>': an id must never come back, or a new
+                # entry that got a deleted entry's id would count as fired already. Fired keys are the floor for databases
+                # made before the high-water mark was kept.
+                with self.store.lock:
+                    fired = self.store.conn.execute(
+                        "SELECT MAX(CAST(substr(kind, 10) AS INTEGER)) FROM world_events WHERE kind LIKE 'timeline:%'").fetchone()[0]
+                    entry_id = self.store._next_id("timeline", floor=fired or 0)
+                    self.store.x("INSERT INTO timeline (id, card_id, at, title, text) VALUES (?, ?, ?, ?, ?)",
+                                 (entry_id, card_id, at, title, text))
             self._changed(card_id)
             return entry_id
 
@@ -3322,12 +3750,25 @@ def _(CARDS, STORE, json, time):
             return out
 
         def refresh_versions(self, story_id):
-            """Point the story at the newest version of each card (done at a new prompt epoch)."""
-            for link in self.card_links(story_id):
-                c = self.store.one("SELECT version FROM cards WHERE id = ?", (link["card_id"],))
-                if c and c["version"] != link["version"]:
-                    self.store.x("UPDATE story_cards SET version = ? WHERE story_id = ? AND card_id = ? AND role = ?",
-                                 (c["version"], story_id, link["card_id"], link["role"]))
+            """Point the story at the newest version of each card (done at a new prompt epoch). The story remembers the
+            newest pending note at that moment (pending_baked): a prompt frozen from these versions already holds every
+            story-wide note up to it."""
+            with self.store.lock:
+                for link in self.card_links(story_id):
+                    c = self.store.one("SELECT version FROM cards WHERE id = ?", (link["card_id"],))
+                    if c and c["version"] != link["version"]:
+                        self.store.x("UPDATE story_cards SET version = ? WHERE story_id = ? AND card_id = ? AND role = ?",
+                                     (c["version"], story_id, link["card_id"], link["role"]))
+                s = self.get(story_id)
+                if s:
+                    top = self.store.one("SELECT COALESCE(MAX(id), 0) AS m FROM pending_changes")["m"]
+                    if s["data"].get("pending_baked") != top:
+                        s["data"]["pending_baked"] = top
+                        self._save_data(story_id, s["data"])
+
+        def pending_baked(self, story_id):
+            s = self.get(story_id)
+            return int((s or {}).get("data", {}).get("pending_baked") or 0)
 
         def outdated(self, story_id):
             rows = self.store.q("SELECT sc.card_id, c.name, sc.version, c.version AS latest FROM story_cards sc "
@@ -3356,20 +3797,23 @@ def _(CARDS, STORE, json, time):
                          message_id=message_id, chat_only=bool(chat_wide or message_id))
 
         def canon(self, story_id, visible=None, chat_id=None):
-            """Sections as they are on a branch: the base, then the logged changes whose message is visible."""
+            """Sections as they are on a branch: the base, then the logged changes whose message is visible, in the order
+            of the path (a late change written for an old message, like compaction notes on its cutoff, never overrides
+            a newer turn's change)."""
             s = self.get(story_id)
             if not s:
                 return {}
             out = dict(s["data"]["canon"])
             if visible is not None:
-                for r in self.store.q("SELECT chat_id, message_id, section, text FROM canon_log WHERE story_id = ? ORDER BY id",
-                                      (story_id,)):
-                    # a turn's change counts on its branch; a manual edit (no message) counts in its whole chat
-                    if r["message_id"] in visible or (not r["message_id"] and chat_id and r["chat_id"] == chat_id):
-                        if r["text"]:
-                            out[r["section"]] = r["text"]
-                        else:
-                            out.pop(r["section"], None)
+                rows = [r for r in self.store.q("SELECT id, chat_id, message_id, section, text, created FROM canon_log "
+                                                "WHERE story_id = ? ORDER BY id", (story_id,))
+                        # a turn's change counts on its branch; a manual edit (no message) counts in its whole chat
+                        if r["message_id"] in visible or (not r["message_id"] and chat_id and r["chat_id"] == chat_id)]
+                for r in self.store.replay_order(rows, visible) if rows else []:
+                    if r["text"]:
+                        out[r["section"]] = r["text"]
+                    else:
+                        out.pop(r["section"], None)
             return out
 
         def canon_text(self, story_id, limit=48000, visible=None, chat_id=None):
@@ -3396,11 +3840,40 @@ def _(CARDS, STORE, json, time):
         # Prefixes of pending lines written before the prompts were in English, read as the English ones.
         PENDING_OLD = (("Buku cerita · ", "Story book · "), ("Kartu ", "Card "))
 
+        def _frozen_view(self, chat_id):
+            """What the chat's current frozen prompt already holds: (story-wide notes up to this id, the head it was built
+            on, when it was built). No frozen prompt yet: the next one is built from the story's card versions as they
+            are now, and from the whole path."""
+            snap = self.store.one("SELECT s.pending_seen, s.head_id, s.created FROM snapshots s JOIN chats c ON c.id = s.chat_id "
+                                  "AND c.epoch = s.epoch WHERE s.chat_id = ?", (chat_id,)) if chat_id else None
+            if snap is None:
+                chat = self.store.chat(chat_id) if chat_id else None
+                return (self.pending_baked((chat or {}).get("story_id")) if chat else 0), None, None
+            return snap["pending_seen"] or 0, snap["head_id"], snap["created"]
+
         def pending_list(self, story_id, chat_id):
-            rows = self.store.q("SELECT id, text, message_id FROM pending_changes WHERE (story_id = ? AND story_id IS NOT NULL) "
-                                "OR chat_id = ? ORDER BY id", (story_id, chat_id))
+            """Changes made since this chat's prompt was frozen, newest per section or field. Story-wide notes count until
+            this chat's own prompt holds them (another chat's new epoch does not take them away). A turn's story book
+            change counts on its branch unless the frozen prompt already has it: written before that prompt was built,
+            for a message up to the head it was built on."""
+            rows = self.store.q("SELECT id, story_id, text, message_id, created FROM pending_changes WHERE (story_id = ? AND "
+                                "story_id IS NOT NULL) OR chat_id = ? ORDER BY id", (story_id, chat_id))
+            seen, head, made = self._frozen_view(chat_id)
             vis = self.store.visible_ids(chat_id) if chat_id and any(r["message_id"] for r in rows) else set()
-            rows = [r for r in rows if not r["message_id"] or r["message_id"] in vis]
+            pos = getattr(vis, "pos", {})
+            if head and head not in pos:
+                # built on a head no longer on the path: the next prompt is built again from this path, with all of it
+                upto, made = len(pos), float("inf")
+            else:
+                upto = pos.get(head, -1)
+
+            def news(r):
+                if not r["message_id"]:
+                    return not (r["story_id"] and r["id"] <= seen)
+                if r["message_id"] not in vis:
+                    return False
+                return not (head and made is not None and r["created"] <= made and pos.get(r["message_id"], len(pos)) <= upto)
+            rows = [r for r in rows if news(r)]
             latest = {}
             for r in rows:  # "Story book · Section: ..." / "Card X · field: ...": one line per section or field
                 head = r["text"].split(":", 1)[0]
@@ -3412,8 +3885,10 @@ def _(CARDS, STORE, json, time):
             return sorted(latest.values(), key=lambda r: r["id"])
 
         def clear_pending(self, story_id, chat_id):
-            self.store.x("DELETE FROM pending_changes WHERE (story_id = ? AND story_id IS NOT NULL) OR chat_id = ?",
-                         (story_id, chat_id))
+            """A new epoch of this chat: its prompt now holds its chat-wide changes, so they go. Story-wide notes stay for
+            the story's other chats (this chat's frozen prompt records how far it has them, see pending_list), and a
+            turn's change stays for the branches where it is still news."""
+            self.store.x("DELETE FROM pending_changes WHERE chat_id = ? AND story_id IS NULL AND message_id IS NULL", (chat_id,))
 
 
     STORIES = Stories(STORE, CARDS)
@@ -3429,6 +3904,7 @@ def _(
     TXT,
     datetime,
     json,
+    math,
     random,
     re,
     time,
@@ -3444,8 +3920,11 @@ def _(
         MONTHS = {m: i + 1 for i, m in enumerate(
             "januari februari maret april mei juni juli agustus september oktober november desember".split())}
 
+        MAX_ADVANCE = 10 * 525600  # minutes one time event may move the clock (ten years): a typo must not break the story
+
         def __init__(self, store, cards, stories):
             self.store, self.cards, self.stories = store, cards, stories
+            self._skipped = set()  # ids of recorded events that cannot be replayed (logged once)
 
         # ---------- helpers ----------
 
@@ -3480,8 +3959,38 @@ def _(
 
         def _events(self, chat_id, path_ids):
             on_path = set(path_ids)
-            rows = self.store.q("SELECT * FROM status_events WHERE chat_id = ? ORDER BY id", (chat_id,))
-            return [r for r in rows if r["message_id"] is None or r["message_id"] in on_path]
+            rows = [r for r in self.store.q("SELECT * FROM status_events WHERE chat_id = ? ORDER BY id", (chat_id,))
+                    if r["message_id"] is None or r["message_id"] in on_path]
+            # In path order, not row order: a late event written for an old message (compaction notes on its cutoff) must
+            # not take the player back to where they were then, or return an item they gave away since.
+            return self.store.replay_order(rows, list(path_ids))
+
+        @staticmethod
+        def _num(v):
+            """A number from what a model wrote (5, "5", "+5", "2,5"); None when it is not one."""
+            if isinstance(v, bool):
+                return None
+            if isinstance(v, (int, float)):
+                x = float(v)
+            else:
+                m = re.fullmatch(r"\s*([+-]?\d+(?:[.,]\d+)?)\s*", v) if isinstance(v, str) else None
+                if not m:
+                    return None
+                x = float(m.group(1).replace(",", "."))
+            return x if math.isfinite(x) else None
+
+        def _skip(self, e, err):
+            """A recorded event that cannot be replayed (a word where a stat now needs a number, a date out of range) is
+            left out, so one bad value never breaks every prompt of the story. Logged once per event."""
+            if e.get("id") in self._skipped:
+                return
+            self._skipped.add(e.get("id"))
+            try:
+                self.store.side_log("status_skipped", {"event": e.get("id"), "subject": e.get("subject"), "field": e.get("field"),
+                                                       "value": e.get("value"), "error": f"{type(err).__name__}: {err}"[:300]},
+                                    e.get("chat_id"), e.get("message_id"))
+            except Exception:
+                pass
 
         def _story_cards(self, chat_id):
             chat = self.store.chat(chat_id)
@@ -3540,34 +4049,43 @@ def _(
                 return v
 
             for e in self._events(chat_id, path_ids):
-                val = json.loads(e["value"])
-                if e["subject"] == "world" and e["field"] == "time":
-                    if e["op"] == "set":
-                        t = self.parse_time(str(val))
-                        mins = (t - now).total_seconds() / 60 if t else 0
-                        now = t or now
+                try:
+                    val = json.loads(e["value"])
+                    if e["subject"] == "world" and e["field"] == "time":
+                        if e["op"] == "set":
+                            t = self.parse_time(str(val))
+                            mins = (t - now).total_seconds() / 60 if t else 0
+                            now = t or now
+                        else:
+                            mins = self._num(val)
+                            if mins is None:
+                                raise ValueError(f"not a number of minutes: {val!r}")
+                            mins = min(max(mins, 0.0), self.MAX_ADVANCE)  # the clock never runs back
+                            now = now + timedelta(minutes=mins)
+                        for k, d in defs.items():
+                            if d["rate"] and mins > 0:
+                                stats[k] = clamp(k, stats[k] + d["rate"] * mins / 60)
+                    elif e["subject"] == "player" and e["field"] in defs:
+                        x = self._num(val)
+                        if x is None:  # e.g. written as text before the card had this stat
+                            raise ValueError(f"stat {e['field']} needs a number, not {val!r}")
+                        before = stats[e["field"]]
+                        stats[e["field"]] = clamp(e["field"], x if e["op"] == "set" else before + x)
+                        changes[e["field"]] = {"delta": stats[e["field"]] - before, "reason": e["reason"], "message_id": e["message_id"]}
                     else:
-                        mins = float(val)
-                        now = now + timedelta(minutes=mins)
-                    for k, d in defs.items():
-                        if d["rate"] and mins > 0:
-                            stats[k] = clamp(k, stats[k] + d["rate"] * mins / 60)
-                elif e["subject"] == "player" and e["field"] in defs:
-                    before = stats[e["field"]]
-                    stats[e["field"]] = clamp(e["field"], float(val) if e["op"] == "set" else before + float(val))
-                    changes[e["field"]] = {"delta": stats[e["field"]] - before, "reason": e["reason"], "message_id": e["message_id"]}
-                else:
-                    cur = status.setdefault(e["subject"], {})
-                    seen_at.setdefault(e["subject"], {})[e["field"]] = now
-                    items = val if isinstance(val, list) else [val]
-                    old = cur.get(e["field"])
-                    old = old if isinstance(old, list) else ([] if old in (None, "") else [old])
-                    if e["op"] == "add":  # a list field that does not exist yet starts as a list
-                        cur[e["field"]] = old + [x for x in items if x not in old]
-                    elif e["op"] == "remove":
-                        cur[e["field"]] = [x for x in old if x not in items]
-                    else:
-                        cur[e["field"]] = val
+                        cur = status.setdefault(e["subject"], {})
+                        seen_at.setdefault(e["subject"], {})[e["field"]] = now
+                        items = val if isinstance(val, list) else [val]
+                        old = cur.get(e["field"])
+                        old = old if isinstance(old, list) else ([] if old in (None, "") else [old])
+                        if e["op"] == "add":  # a list field that does not exist yet starts as a list
+                            cur[e["field"]] = old + [x for x in items if x not in old]
+                        elif e["op"] == "remove":
+                            cur[e["field"]] = [x for x in old if x not in items]
+                        else:
+                            cur[e["field"]] = val
+                except (ValueError, TypeError, OverflowError, KeyError) as err:
+                    self._skip(e, err)
             turn = 0
             if path_ids:
                 ids = ",".join(str(i) for i in path_ids[-5000:])
@@ -3981,6 +4499,7 @@ def _(
             self.dim = None      # size of the vectors the running model returns
             self._model = None
             self.backfilling = False
+            self._dropped = set()  # keys dropped (row edited or deleted) while their text was queued or being embedded
             try:
                 import numpy
                 self.np = numpy
@@ -4005,6 +4524,7 @@ def _(
             with self.qlock:
                 self.queue = []
                 self.pending = {}
+                self._dropped = set()
                 self.gen += 1
             self.cache.clear()
             self.qcache.clear()
@@ -4049,6 +4569,7 @@ def _(
                 return
             key = (kind, ref_id)
             with self.qlock:
+                self._dropped.discard(key)
                 if key in self.pending:
                     self.pending[key] = text  # already queued or being embedded: the newest text is embedded once
                     return
@@ -4059,6 +4580,16 @@ def _(
                     self.working = True
                     self.worker = threading.Thread(target=self._work, daemon=True)
                     self.worker.start()
+
+        def drop(self, kind, ref_id):
+            """A row whose text changed or that is gone: its old vector goes, and text of it still queued (or being
+            embedded right now) never lands. An edit enqueues the new text after this."""
+            key = (kind, ref_id)
+            with self.qlock:
+                if self.pending.pop(key, None) is not None:
+                    self._dropped.add(key)
+            self.store.x("DELETE FROM vectors WHERE kind = ? AND ref_id = ?", (kind, ref_id))
+            self.cache.pop(kind, None)
 
         def _settle(self, batch):
             """After a batch, done or failed (call with qlock): keys whose text changed meanwhile go back in the queue;
@@ -4104,10 +4635,17 @@ def _(
                         self.queue += [k for k, _ in batch if k in self.pending]
                 if stale:
                     continue
-                rows = [(k[0], k[1], arr.shape[1], arr[i].astype(self.np.float16).tobytes()) for i, (k, _) in enumerate(batch)]
+                with self.qlock:
+                    alive = {k for k, _ in batch if k in self.pending}
+                rows = [(k[0], k[1], arr.shape[1], arr[i].astype(self.np.float16).tobytes()) for i, (k, _) in enumerate(batch)
+                        if k in alive]
                 self.store.many("INSERT OR REPLACE INTO vectors (kind, ref_id, dim, v) VALUES (?, ?, ?, ?)", rows)
                 with self.qlock:
+                    gone = [k for k, _ in batch if k in self._dropped]  # dropped while this batch was being written
+                    self._dropped.difference_update(k for k, _ in batch)
                     self._settle(batch)
+                for k in gone:
+                    self.store.x("DELETE FROM vectors WHERE kind = ? AND ref_id = ?", k)
                 for kind in {k[0] for k, _ in batch}:
                     self.cache.pop(kind, None)
 
@@ -4233,48 +4771,72 @@ def _(
 
         BRANCHED = ("story", "chat")  # user and card memories are about the real user / the character everywhere
 
-        def _visible(self, row, ctx):
-            """A story/chat memory made by a message counts only where that message is on the path; a forget made by a
-            turn hides it only on that turn's branch (several branches can each forget it). Memories made outside a chat
-            count everywhere."""
-            if row.get("scope") not in self.BRANCHED or "visible" not in ctx:
-                return True
-            vis = ctx["visible"]
-            if row.get("message_id") and row["message_id"] not in vis:
-                return False
-            if not row.get("forgotten_at"):  # set while any branch has forgotten it
-                return True
-            hides = self.store.q("SELECT message_id FROM memory_log WHERE memory_id = ? AND action = 'hide' AND undone = 0",
-                                 (row["id"],))
-            return not any(h["message_id"] in vis for h in hides)
-
         def _resolve(self, rows, ctx):
-            """Visible rows, with updates made on other branches undone."""
-            rows = [dict(r) for r in rows if self._visible(r, ctx)]
-            vis = ctx.get("visible")
-            if not rows or vis is None:
+            """The rows that count in this chat, with the text they have here.
+            - A story/chat memory a turn made counts only where that turn is on the chat's path, and a turn's update or
+              forget only on that turn's branch (several branches can each forget it).
+            - A user/card memory counts in every chat, but what a turn did to it (save, update, forget) counts only while
+              that turn is on its own chat's active path: a rollback, regenerate or swipe takes it back everywhere.
+            - Memories made outside a chat and edits from the Memory panel (no message) count everywhere, for good."""
+            rows = [dict(r) for r in rows]
+            if not rows:
                 return rows
+            vis = ctx.get("visible")
             ids = [r["id"] for r in rows]
             logs = {}
             for i in range(0, len(ids), 500):
                 part = ids[i:i + 500]
                 for lg in self.store.q(f"SELECT memory_id, action, before, after, message_id FROM memory_log WHERE action IN "
-                                       f"('save', 'update') AND undone = 0 AND memory_id IN ({','.join('?' * len(part))}) ORDER BY id",
-                                       part):
+                                       f"('save', 'update', 'hide') AND undone = 0 AND memory_id IN ({','.join('?' * len(part))}) "
+                                       f"ORDER BY id", part):
                     logs.setdefault(lg["memory_id"], []).append(lg)
+            turns = set()
             for r in rows:
-                # replay in order: the saved text, then each update this branch can see
-                seq = logs.get(r["id"], [])
-                if not any(lg["action"] == "update" for lg in seq):
+                if r.get("scope") not in self.BRANCHED:
+                    turns.add(r.get("message_id"))
+                    turns.update(lg["message_id"] for lg in logs.get(r["id"], []))
+            live = self.store.live_ids(turns)
+            out = []
+            for r in rows:
+                branched = r.get("scope") in self.BRANCHED
+                if branched and vis is None:
+                    out.append(r)  # no chat to judge branches by (Memory panel outside a chat): as stored
                     continue
-                text = next((lg["after"] for lg in seq if lg["action"] == "save"), None)
-                if text is None:
-                    text = next(lg["before"] for lg in seq if lg["action"] == "update")
-                for lg in seq:
-                    if lg["action"] == "update" and (not lg["message_id"] or lg["message_id"] in vis):
-                        text = lg["after"]
-                r["text"] = text
-            return rows
+
+                def counts(mid):
+                    return not mid or (mid in vis if branched else mid in live)
+                if r.get("message_id") and not counts(r["message_id"]):
+                    continue
+                seq = logs.get(r["id"], [])
+                if any(lg["action"] == "hide" and counts(lg["message_id"]) for lg in seq):
+                    continue
+                ups = [lg for lg in seq if lg["action"] == "update"]
+                if ups:  # replay in order: the saved text, then each update that counts here
+                    text = next((lg["after"] for lg in seq if lg["action"] == "save"), None)
+                    if text is None:
+                        text = ups[0]["before"]
+                    for lg in ups:
+                        if counts(lg["message_id"]):
+                            text = lg["after"]
+                    r["text"] = text
+                out.append(r)
+            return out
+
+        def _visible(self, row, ctx):
+            return bool(self._resolve([row], ctx))
+
+        def where(self, row, ctx):
+            """For the Memory panel: '' when the memory counts here, 'other' when the turn that made it is not on the path
+            (another branch, or a reply that was rolled back), 'forgotten' when a forget hides it here."""
+            if self._visible(row, ctx):
+                return ""
+            mid = row.get("message_id")
+            if mid:
+                if row.get("scope") in self.BRANCHED and mid not in (ctx.get("visible") or ()):
+                    return "other"
+                if row.get("scope") not in self.BRANCHED and not self.store.live_ids([mid]):
+                    return "other"
+            return "forgotten"
 
         def _scope_sql(self, ctx):
             conds, args = ["m.scope = 'user'"], []
@@ -4338,11 +4900,13 @@ def _(
             return {"updated": mid}
 
         def forget(self, mid, ctx, message_id=None):
-            """From a turn (message_id) a story/chat memory is only hidden on that branch; from the UI it is deleted."""
+            """From a turn (message_id) a memory is hidden, tied to that turn: a story/chat memory on that branch only, a
+            user/card memory everywhere while the turn is on its chat's active path (a rollback brings it back). From the
+            Memory panel (no message) it is deleted for good."""
             row = self.store.one("SELECT * FROM memories WHERE id = ?", (mid,))
             if not row or (message_id and not self._visible(row, ctx)):
                 return {"error": f"memory #{mid} does not exist"}
-            if message_id and row["scope"] in self.BRANCHED:
+            if message_id:
                 self.store.x("UPDATE memories SET forgotten_at = ? WHERE id = ?", (message_id, mid))
                 self.store.x("INSERT INTO memory_log (memory_id, action, before, chat_id, created, message_id) "
                              "VALUES (?, 'hide', ?, ?, ?, ?)", (mid, json.dumps(row), ctx.get("chat_id"), time.time(), message_id))
@@ -4418,13 +4982,14 @@ def _(
                     for r in rows]
 
         def frozen(self, ctx, limit_chars=8000):
-            """Memories of scope user + the story's cards, shortened, for the frozen prompt."""
+            """Memories of scope user + the story's cards, shortened, for the frozen prompt: the text they have now (the
+            same that recall shows), without the ones a rolled-back turn made or forgot."""
             args = []
-            sql = "SELECT id, scope, text FROM memories WHERE kind = 'fact' AND (scope = 'user'"
+            sql = "SELECT * FROM memories WHERE kind = 'fact' AND (scope = 'user'"
             if ctx.get("card_ids"):
                 sql += f" OR (scope = 'card' AND card_id IN ({','.join('?' * len(ctx['card_ids']))}))"
                 args += ctx["card_ids"]
-            rows = self.store.q(sql + ") ORDER BY id DESC LIMIT 60", args)
+            rows = self._resolve(self.store.q(sql + ") ORDER BY id DESC LIMIT 200", args), ctx)[:60]
             lines = [f"- (#{r['id']}) {r['text'][:400]}" for r in reversed(rows)]
             return "\n".join(lines)[:limit_chars], [r["id"] for r in rows]
 
@@ -4442,12 +5007,16 @@ def _(
                                                                                    if world_card_id else ""), args)}
                 vec = [i for i, s in self.emb.search("fact", query, limit=20, allowed=set(pool)) if s > 0.4]
                 rows.update({i: pool[i] for i in vec})
+            # a fact a turn saved counts only while that turn is on its chat's active path (a rollback takes it back)
+            live = self.store.live_ids(r.get("message_id") for r in rows.values())
+            rows = {i: r for i, r in rows.items() if not r.get("message_id") or r["message_id"] in live}
             ranked = self.rrf([r["id"] for r in fts], vec)
             return [{k: rows[i][k] for k in ("id", "claim", "source_url", "source_title", "status", "confidence")}
                     for i in ranked if i in rows][:limit]
 
         def fact_save(self, claim, source_url="", source_title="", world_card_id=None, confidence=0.8,
-                      status="terverifikasi", tags=""):
+                      status="terverifikasi", tags="", message_id=None):
+            """message_id: the turn that found it; the fact then counts only while that turn is on its chat's path."""
             claim = (claim or "").strip()
             if not claim:
                 return {"error": "empty claim"}
@@ -4457,9 +5026,10 @@ def _(
                                  (source_url or c["source_url"], source_title or c["source_title"], time.time(), confidence,
                                   status, c["id"]))
                     return {"updated": c["id"]}
-            fid = self.store.x("INSERT INTO facts (world_card_id, claim, source_url, source_title, checked, confidence, status, tags) "
-                               "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                               (world_card_id, claim, source_url, source_title, time.time(), confidence, status, tags))
+            fid = self.store.x("INSERT INTO facts (world_card_id, claim, source_url, source_title, checked, confidence, status, tags, "
+                               "message_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                               (world_card_id, claim, source_url, source_title, time.time(), confidence, status, tags,
+                                message_id or None))
             self.emb.enqueue("fact", fid, claim)
             return {"saved": fid}
 
@@ -4605,8 +5175,10 @@ def _(
             return sorted(rows, key=score, reverse=True)[:limit]
 
         def forget(self, kid, chat_id=None, message_id=None):
+            """From a turn: forgotten on the branches through that message. Each branch keeps its own forget in the list
+            (a reroll that forgets it too must not undo the first branch's forget). Without a message: deleted."""
             if message_id:
-                self.store.x("UPDATE knowledge SET forgotten_at = ? WHERE id = ?", (message_id, kid))
+                self.hide(kid, message_id)
             else:
                 self.store.x("DELETE FROM knowledge WHERE id = ?", (kid,))
                 self.store.x("DELETE FROM vectors WHERE kind = 'know' AND ref_id = ?", (kid,))
@@ -4631,6 +5203,7 @@ def _(
     KNOW = Knowledge(STORE)
     EMB = Embedder(STORE, SERVERS)
     MEM = Memory(STORE, CARDS, STORIES, EMB)
+    CARDS.vectors = EMB  # lore vectors follow lore edits (the cards cell comes before the embedder)
     return EMB, KNOW, Knowledge, MEM, Memory
 
 
@@ -4648,11 +5221,17 @@ def _(
     urllib,
 ):
     import asyncio as _asyncio
+    import ipaddress as _ipaddress
     import queue as _queue
+    import socket as _wsocket
 
 
     class _FreshThread(Exception):
         """The browser thread can no longer start Playwright; run the job again on a new thread."""
+
+
+    class _Blocked(Exception):
+        """A page asked for an address on this machine or its private network."""
 
 
     class WebTools:
@@ -4705,6 +5284,83 @@ def _(
             self.last_used = 0.0
             self.camoufox_failed = (0.0, "")  # (when, error): Chromium is used for a while after Camoufox fails
             self.dead = False
+            self._hosts = {}  # host -> (checked at, refusal reason or ""): a page loads many files from one host
+
+        # ---------- where the browser may go ----------
+
+        # The model chooses the URLs (a page it read may tell it to): it must not reach this machine (the model server,
+        # the notebook), the private network, or the cloud's metadata service, directly or through a redirect.
+        HOST_TTL = 300
+
+        @staticmethod
+        def _resolve(host):
+            """Every address a host name stands for (empty when it does not resolve)."""
+            try:
+                return list(dict.fromkeys(a[4][0] for a in _wsocket.getaddrinfo(host, None, proto=_wsocket.IPPROTO_TCP)))
+            except (OSError, UnicodeError):
+                return []
+
+        @staticmethod
+        def _ip_refused(ip):
+            """Why an address is off limits, or "" for a public address."""
+            try:
+                ip = _ipaddress.ip_address(str(ip).split("%")[0])
+            except ValueError:
+                return f"not an address: {ip}"
+            inner = [ip]
+            if ip.version == 6:  # an IPv4 address inside an IPv6 one counts as that address
+                inner += [x for x in (ip.ipv4_mapped, ip.sixtofour, (ip.teredo or (None, None))[1]) if x is not None]
+            for x in inner:
+                if x.is_loopback:
+                    return f"{x} is this machine"
+                if x.is_link_local:
+                    return f"{x} is link-local (cloud metadata lives there)"
+                if x.is_private or x.is_reserved or x.is_unspecified or x.is_multicast or not x.is_global:
+                    return f"{x} is a private or reserved address"
+            return ""
+
+        def host_refused(self, host):
+            """Why the browser may not open this host, or "". Literal addresses in any form a browser accepts
+            (127.1, 0x7f000001, 2130706433, [::ffff:127.0.0.1]) and every address the name resolves to are checked."""
+            host = str(host or "").strip().strip("[]").rstrip(".").lower()
+            if not host:
+                return "no host"
+            now = time.time()
+            hit = self._hosts.get(host)
+            if hit and now - hit[0] < self.HOST_TTL:
+                return hit[1]
+            if host == "localhost" or host.endswith((".localhost", ".local", ".internal")):
+                why = f"{host} is a local name"
+            else:
+                try:
+                    addrs = [str(_ipaddress.ip_address(host))]
+                except ValueError:
+                    try:
+                        addrs = [_wsocket.inet_ntoa(_wsocket.inet_aton(host))]  # short, hex, octal and decimal IPv4 forms
+                    except (OSError, UnicodeError):
+                        addrs = self._resolve(host)
+                why = next((w for w in map(self._ip_refused, addrs) if w), "") if addrs else f"{host} does not resolve"
+            if len(self._hosts) > 2000:
+                self._hosts.clear()
+            self._hosts[host] = (now, why)
+            return why
+
+        def url_refused(self, url):
+            """Why the browser may not open this URL, or "". Only http(s) to public hosts; data:/blob:/about: are fine for
+            the files a page loads (they never leave the browser)."""
+            try:
+                u = urllib.parse.urlsplit(str(url or ""))
+            except ValueError:
+                return "not a URL"
+            scheme = u.scheme.lower()
+            if scheme in ("data", "blob", "about"):
+                return ""
+            if scheme not in ("http", "https"):
+                return f"{scheme or 'no'} scheme is not allowed"
+            try:
+                return self.host_refused(u.hostname)
+            except ValueError:
+                return "not a URL"
 
         def shutdown(self):
             """A newer WebTools took over (the cell ran again): close the browser and end the worker."""
@@ -4873,19 +5529,56 @@ def _(
         def visit(self, url, max_chars=15000, screenshot=False):
             if not re.match(r"^https?://", url or ""):
                 return json.dumps({"error": "URL harus diawali http:// atau https://"}), None
+            why = self.url_refused(url)
+            if why:
+                return json.dumps({"error": f"refused: {why}. Only public web pages can be opened."}), None
+            blocked = []
+
+            def guard(route, request):
+                # every request of the page (the page itself, its frames and files, scripts' fetches): none may reach a
+                # local or private address. A redirect is checked below, from the response's chain.
+                why = self.url_refused(request.url)
+                if why:
+                    blocked.append(why)
+                    route.abort("blockedbyclient")
+                else:
+                    route.continue_()
 
             def job():
                 page = self._open()
-                resp = page.goto(url, wait_until="domcontentloaded", timeout=45000)
-                page.wait_for_timeout(1500)
-                text = page.evaluate("() => document.body ? document.body.innerText : ''")
-                shot = page.screenshot(type="jpeg", quality=70) if screenshot else None
-                return page.url, page.title(), resp.status if resp else None, text, shot
+                page.route("**/*", guard)
+                try:
+                    resp = page.goto(url, wait_until="domcontentloaded", timeout=45000)
+                    hops, req = [], resp.request if resp else None
+                    while req is not None and len(hops) < 30:
+                        hops.append(req.url)
+                        req = req.redirected_from
+                    why = next((w for w in map(self.url_refused, hops + [page.url]) if w), "")
+                    if why:
+                        page.goto("about:blank")
+                        return _Blocked(f"the page redirected to a refused address: {why}")
+                    page.wait_for_timeout(1500)
+                    why = self.url_refused(page.url)
+                    if why:  # a script moved the page on
+                        page.goto("about:blank")
+                        return _Blocked(f"the page moved to a refused address: {why}")
+                    text = page.evaluate("() => document.body ? document.body.innerText : ''")
+                    shot = page.screenshot(type="jpeg", quality=70) if screenshot else None
+                    return page.url, page.title(), resp.status if resp else None, text, shot
+                finally:
+                    try:
+                        page.unroute("**/*", guard)
+                    except Exception:
+                        pass
 
             try:
-                final_url, title, status, text, shot = self._run(job, timeout=90)
+                got = self._run(job, timeout=90)
+                if isinstance(got, _Blocked):  # returned, not raised: the browser stays open
+                    return json.dumps({"error": f"refused: {got}. Only public web pages can be opened."}), None
+                final_url, title, status, text, shot = got
             except Exception as e:
-                return json.dumps({"error": f"{type(e).__name__}: {str(e)[:200]}"}), None
+                note = f" (refused: {blocked[0]})" if blocked else ""
+                return json.dumps({"error": f"{type(e).__name__}: {str(e)[:200]}{note}"}), None
             text = re.sub(r"\n\s*\n\s*\n+", "\n\n", text or "").strip()
             limit = max(1000, min(int(max_chars), 60000))
             out = {"url": final_url, "status": status, "title": title, "text": text[:limit], "truncated": len(text) > limit}
@@ -4893,8 +5586,13 @@ def _(
                 out["screenshot"] = "attached as an image"
             return json.dumps(out, ensure_ascii=False), shot
 
-        @staticmethod
-        def _wiki(lang, params):
+        WIKI_LANG = re.compile(r"[a-z-]{2,12}")
+
+        @classmethod
+        def _wiki(cls, lang, params):
+            # the language goes into the host name: only a language code may get there ("x.evil.com#" may not)
+            if not isinstance(lang, str) or not cls.WIKI_LANG.fullmatch(lang):
+                raise ValueError(f"not a Wikipedia language code: {str(lang)[:40]!r}")
             url = f"https://{lang}.wikipedia.org/w/api.php?" + urllib.parse.urlencode({**params, "format": "json", "formatversion": 2})
             return Sys.get_json(url, timeout=20)
 
@@ -5283,15 +5981,31 @@ def _(
 
         # ---------- frozen system prompt ----------
 
+        # Share of the context window the frozen prompt may take, the chronicle not counted (compaction keeps that to its
+        # own share). Above it the parts that can grow without end are cut, lowest priority first, and the Story tab warns.
+        FROZEN_SHARE = 0.35
+        CARD_LIMITS = (6000, 3000, 1500)  # characters per card: the normal limit, then shorter steps when over budget
+        SYSTEM_MIN = 2000                 # the manual system prompt keeps at least this much
+
         def system_text(self, chat_id):
             chat = self.store.chat(chat_id)
-            snap = self.store.one("SELECT text FROM snapshots WHERE chat_id = ? AND epoch = ?", (chat_id, chat["epoch"]))
-            if snap is None:
-                text = self.build_snapshot(chat_id)
-                self.store.x("INSERT OR REPLACE INTO snapshots (chat_id, epoch, text, created) VALUES (?, ?, ?, ?)",
-                             (chat_id, chat["epoch"], text, time.time()))
-                return text
-            return snap["text"]
+            snap = self.store.one("SELECT text, head_id FROM snapshots WHERE chat_id = ? AND epoch = ?", (chat_id, chat["epoch"]))
+            if snap is not None and (not snap["head_id"] or snap["head_id"] in self.store.visible_ids(chat_id)):
+                return snap["text"]
+            # None yet, or built on a branch that is no longer active (a swipe or regenerate after compaction): its story
+            # book, chronicle and pinned moments belong to that branch. Built again from the active path, same epoch.
+            return self._freeze(chat_id, chat)
+
+        def _freeze(self, chat_id, chat):
+            head = chat.get("head_id")
+            trimmed = []
+            text = self.build_snapshot(chat_id, trimmed=trimmed)
+            # story-wide pending notes the pinned card versions already hold (see Stories.pending_list)
+            seen = self.stories.pending_baked(chat.get("story_id")) if chat.get("story_id") else 0
+            self.store.x("INSERT OR REPLACE INTO snapshots (chat_id, epoch, text, created, head_id, trimmed, pending_seen) "
+                         "VALUES (?, ?, ?, ?, ?, ?, ?)", (chat_id, chat["epoch"], text, time.time(), head,
+                                                          json.dumps(trimmed) if trimmed else "", seen))
+            return text
 
         def new_epoch(self, chat_id):
             """Rebuild the frozen prompt (after compaction or 'apply now'). The only point where the cache restarts."""
@@ -5300,6 +6014,7 @@ def _(
                 self.stories.refresh_versions(chat["story_id"])
                 self.stories.clear_pending(chat["story_id"], chat_id)
             self.store.x("UPDATE chats SET epoch = epoch + 1 WHERE id = ?", (chat_id,))
+            self.store.x("DELETE FROM snapshots WHERE chat_id = ? AND epoch < ?", (chat_id, chat["epoch"] + 1))  # never read again
             return self.system_text(chat_id)
 
         def summaries_on_path(self, chat_id, path_ids):
@@ -5309,56 +6024,147 @@ def _(
             rows.sort(key=lambda s: (0 if s["level"] == "era" else 1, pos[s["node_id"]]))
             return rows
 
-        def build_snapshot(self, chat_id):
+        def _budget_chars(self):
+            try:
+                maxc = int(self.llm.max_context() or 0)
+            except Exception:
+                maxc = 0
+            return int(maxc * self.FROZEN_SHARE * 3)  # about 3 characters per token, as LLM.estimate counts
+
+        def build_snapshot(self, chat_id, trimmed=None):
+            """The frozen system prompt. trimmed: a list that receives what the size budget left out (shown as a warning)."""
             c = self.ctx(chat_id)
             chat, kind = c["chat"], c["kind"]
+            rp = kind in ("rp", "group")
             path_ids = self.store.path_ids(chat_id)
             sums = self.summaries_on_path(chat_id, path_ids)
             last_node = max((path_ids.index(s["node_id"]) for s in sums if s["level"] == "chunk"), default=-1)
-            parts = []
+            head = []
             if kind == "studio":
-                parts.append(STUDIO_SYSTEM)
-            elif kind in ("rp", "group"):
-                parts.append(self.voice_block(c))
+                head.append(STUDIO_SYSTEM)
+            elif rp:
+                head.append(self.voice_block(c))
                 checker = (self.gm(c).get("state_check") or "ya") == "ya" and os.environ.get("QCHAT_STATE_CHECK", "1") != "0"
-                parts.append(BASE_RP.format(format_rule=FORMAT_GAME if self.gm(c).get("format") == "game" else "",
-                                            record_rule=RECORD_CHECKER if checker else RECORD_SELF))
-                cards = c["cards"]
-                card_parts = [self.cards.render(cards[r]) for r in ("style", "gm", "persona", "world", "scenario") if cards.get(r)]
+                head.append(BASE_RP.format(format_rule=FORMAT_GAME if self.gm(c).get("format") == "game" else "",
+                                           record_rule=RECORD_CHECKER if checker else RECORD_SELF))
+            else:
+                head.append(BASE_CHAT.format(date=time.strftime("%Y-%m-%d")))
+            cards = c["cards"]
+            card_list, extra, lore = [], [], []
+            if rp:
                 full = self.frozen_full(c)
-                card_parts += [self.cards.render(ch) for ch in cards["character"] if ch["name"] in full]
+                card_list = [cards[r] for r in ("style", "gm", "persona", "world", "scenario") if cards.get(r)]
+                card_list += [ch for ch in cards["character"] if ch["name"] in full]
                 rest = [ch for ch in cards["character"] if ch["name"] not in full]
                 if rest:
-                    card_parts.append("## Other characters (their full card goes into the system note when they appear or are "
-                                      "named; card_read reads it)\n" + "\n".join(self.roster_line(ch) for ch in rest))
+                    extra.append("## Other characters (their full card goes into the system note when they appear or are "
+                                 "named; card_read reads it)\n" + "\n".join(self.roster_line(ch) for ch in rest))
                 known = self.common_knowledge(cards)
                 if known:
-                    card_parts.append(known)
+                    extra.append(known)
                 lore = self.mem.lore_core(c["mem"]["card_ids"])
-                if lore:
-                    card_parts.append("## Core lore\n" + "\n".join(f"- {e['title']}: {e['text'][:800]}" for e in lore))
-                parts.append("# Cards\n\n" + "\n\n".join(p for p in card_parts if p))
-            else:
-                parts.append(BASE_CHAT.format(date=time.strftime("%Y-%m-%d")))
-            if chat.get("system", "").strip():
-                parts.append("# Additional instructions\n" + chat["system"].strip())
+            system = (chat.get("system") or "").strip()
             frozen, _ids = self.mem.frozen(c["mem"])
-            if frozen:
-                parts.append("# Memory (frozen when this epoch began)\n" + frozen)
+            mem_lines = frozen.split("\n") if frozen else []
+            canon = ""
             if c["story"]:
                 canon = self.stories.canon_text(c["story"]["id"], visible=self.store.visible_ids(chat_id), chat_id=chat_id)
-                if canon:
-                    parts.append("# Story book\n" + canon)
+            pinned = []
             if last_node >= 0:
-                pinned = [m for m in self.store.path(chat_id, ids=path_ids[:last_node + 1]) if m["pinned"]]
-                if pinned:
-                    parts.append("# Pinned moments (copied exactly)\n" + "\n\n".join(
-                        f"[#{path_ids.index(m['id']) + 1} {m['role']}] {m['content']}" for m in pinned))
-            if sums:
-                parts.append("# Chronicle (summaries of the parts of the story already compacted; the originals can be read "
-                             "with history_read)\n\n" + "\n\n".join(s["text"] for s in sums))
+                pinned = [f"[#{path_ids.index(m['id']) + 1} {m['role']}] {m['content']}"
+                          for m in self.store.path(chat_id, ids=path_ids[:last_node + 1]) if m["pinned"]]
             persona = ((c.get("cards") or {}).get("persona") or {}).get("name") or "you"
-            return TXT.macros("\n\n".join(parts), user=persona)
+            # What the size budget may cut (see _fit); the full values when the prompt fits.
+            cut = {"card_limit": self.CARD_LIMITS[0], "lore_limit": 800, "lore_n": len(lore), "mem_n": len(mem_lines),
+                   "pinned_from": 0, "canon": len(canon), "system": len(system)}
+            renders = {}
+
+            def card_text(i, limit):
+                if (i, limit) not in renders:
+                    renders[(i, limit)] = self.cards.render(card_list[i], limit=limit)
+                return renders[(i, limit)]
+
+            def assemble(chronicle=True):
+                parts = list(head)
+                if rp:
+                    card_parts = [card_text(i, cut["card_limit"]) for i in range(len(card_list))] + extra
+                    kept = lore[:cut["lore_n"]]
+                    if kept:
+                        card_parts.append("## Core lore\n" + "\n".join(f"- {e['title']}: {e['text'][:cut['lore_limit']]}"
+                                                                       for e in kept))
+                    parts.append("# Cards\n\n" + "\n\n".join(p for p in card_parts if p))
+                if system[:cut["system"]]:
+                    parts.append("# Additional instructions\n" + system[:cut["system"]])
+                mem = mem_lines[len(mem_lines) - cut["mem_n"]:]
+                if mem:
+                    parts.append("# Memory (frozen when this epoch began)\n" + "\n".join(mem))
+                if canon[:cut["canon"]]:
+                    parts.append("# Story book\n" + canon[:cut["canon"]])
+                if pinned[cut["pinned_from"]:]:
+                    parts.append("# Pinned moments (copied exactly)\n" + "\n\n".join(pinned[cut["pinned_from"]:]))
+                if sums and chronicle:
+                    parts.append("# Chronicle (summaries of the parts of the story already compacted; the originals can be read "
+                                 "with history_read)\n\n" + "\n\n".join(s["text"] for s in sums))
+                return TXT.macros("\n\n".join(parts), user=persona)
+
+            notes = self._fit(assemble, cut, self._budget_chars(), mem_lines, pinned, lore, card_list)
+            if trimmed is not None:
+                trimmed.extend(notes)
+            return assemble()
+
+        def _fit(self, assemble, cut, budget, mem_lines, pinned, lore, card_list):
+            """Cut the frozen prompt down to the budget (characters, the chronicle not counted), always in the same order:
+            frozen memories (oldest first; recall still brings them in when they matter), pinned moments (oldest first),
+            core lore (shortened, then the last entries), the story book (its end), cards (shorter), the manual system
+            prompt (its end, down to SYSTEM_MIN). Returns what was left out, for the warning."""
+            if not budget:
+                return []
+            size = len(assemble(chronicle=False))
+            if size <= budget:
+                return []
+            notes = []
+            n = cut["mem_n"]
+            while cut["mem_n"] and size > budget:
+                size -= len(mem_lines[len(mem_lines) - cut["mem_n"]]) + 1
+                cut["mem_n"] -= 1
+            size = len(assemble(chronicle=False))
+            if cut["mem_n"] < n:
+                notes.append(f"{n - cut['mem_n']} of {n} frozen memories (recall still finds them)")
+            n = len(pinned)
+            while cut["pinned_from"] < n and size > budget:
+                size -= len(pinned[cut["pinned_from"]]) + 2
+                cut["pinned_from"] += 1
+            size = len(assemble(chronicle=False))
+            if cut["pinned_from"]:
+                notes.append(f"the {cut['pinned_from']} oldest of {n} pinned moments")
+            if lore and size > budget:
+                cut["lore_limit"] = 300
+                size = len(assemble(chronicle=False))
+                n = len(lore)
+                while cut["lore_n"] and size > budget:
+                    cut["lore_n"] -= 1
+                    size -= len(lore[cut["lore_n"]]["title"]) + min(len(lore[cut["lore_n"]]["text"]), 300) + 5
+                size = len(assemble(chronicle=False))
+                notes.append("core lore shortened to 300 characters per entry" + (
+                    f", {n - cut['lore_n']} of {n} entries left out" if cut["lore_n"] < n else ""))
+            if cut["canon"] and size > budget:
+                full = cut["canon"]
+                cut["canon"] = max(0, full - (size - budget))
+                size = len(assemble(chronicle=False))
+                notes.append(f"the story book after {cut['canon']} of {full} characters")
+            for limit in self.CARD_LIMITS[1:]:
+                if not card_list or size <= budget:
+                    break
+                cut["card_limit"] = limit
+                size = len(assemble(chronicle=False))
+            if cut["card_limit"] != self.CARD_LIMITS[0]:
+                notes.append(f"cards shortened to {cut['card_limit']} characters each")
+            if cut["system"] > self.SYSTEM_MIN and size > budget:
+                full = cut["system"]
+                cut["system"] = max(self.SYSTEM_MIN, full - (size - budget))
+                size = len(assemble(chronicle=False))
+                notes.append(f"the manual system prompt after {cut['system']} of {full} characters")
+            return notes
 
         def frozen_memory_ids(self, chat_id):
             snap = self.system_text(chat_id)
@@ -5401,8 +6207,14 @@ def _(
                         content = content[:1500] + f"\n[tool result trimmed; the original can be read with history_read #{pos[m['id']] + 1}]"
                     body = (self.media_parts(att) + [{"type": "text", "text": content}]) if att else content
                     out.append({"role": "tool", "tool_call_id": m["tool_call_id"], "content": body, "_id": m["id"]})
-            # A trailing assistant tool call without results (crash mid-turn) would break the template.
+            # A trailing assistant tool call without results would break the template: its calls never reach the server.
+            # The text written with them stays. A path cut at a reply that narrated and recorded in one round (the checks
+            # after a turn read up to that reply) still needs that narration; a call-only message (crash mid-turn) goes.
             while out and out[-1]["role"] == "assistant" and out[-1].get("tool_calls"):
+                last = out[-1]
+                if isinstance(last["content"], str) and last["content"].strip():
+                    out[-1] = {k: v for k, v in last.items() if k != "tool_calls"}
+                    break
                 out.pop()
             return out
 
@@ -5513,7 +6325,8 @@ def _(
 
         def conflicts(self, c):
             """Text in the story's cards, the manual system prompt or the author's note that fights the language block:
-            [(where, what)]. Indonesian-narration requests count only when the narration language is not Indonesian."""
+            [(where, what)]. Indonesian-narration requests count only when the narration language is not Indonesian.
+            Also what the size budget cut from the current frozen prompt (the Story tab shows this list)."""
             narr = (self.narration_lang(c) or "English").lower()
             places = [(f"{self.cards.schema(r).get('label', r)} card", (c["cards"].get(r) or {}).get("data") or {})
                       for r in ("style", "gm", "persona", "world", "scenario")]
@@ -5533,6 +6346,16 @@ def _(
                         continue
                     if pat.search(text):
                         out.append((where, what))
+            chat = c.get("chat") or {}
+            snap = self.store.one("SELECT trimmed FROM snapshots WHERE chat_id = ? AND epoch = ?",
+                                  (chat["id"], chat.get("epoch", 0))) if chat.get("id") else None
+            try:
+                cut = json.loads((snap or {}).get("trimmed") or "[]")
+            except ValueError:
+                cut = []
+            for what in cut:
+                out.append(("frozen system prompt", f"longer than {int(self.FROZEN_SHARE * 100)}% of the context window, so "
+                                                    f"this was left out: {what}"))
             return out
 
         def narration_lang(self, c):
@@ -5919,15 +6742,22 @@ def _(TXT, re, threading, time):
             return on_delta
 
         def measure(self, chat_id, tools):
+            """Tokens of the next request as the chat stands. After a reply (a turn's later rounds, or between turns) the
+            last player message carries its stored system note, as the request resends it; between turns that note stands
+            in for the next turn's own. A path that ends with a new player message has no note yet: the turn adds it."""
             c = self.prompt.ctx(chat_id)
-            msgs, _ = self.prompt.build(chat_id, ephemeral=False)
+            path = self.store.path(chat_id)
+            msgs, _ = self.prompt.build(chat_id, path, ephemeral=bool(path) and path[-1]["role"] != "user")
             return self.llm.tokenize(msgs, tools, self.prompt.kwargs(c))
 
         def maybe(self, chat_id, tools, toolbox, phase=lambda m: None, force=False, threshold=None, last_used=0,
-                  pending_estimate=0, clear_cancel=True, reserve=0):
+                  pending_estimate=0, clear_cancel=True, reserve=0, measured=None, extra=0):
             """Compact when the prompt passes the threshold (or always with force). Returns the token count after.
             clear_cancel: a run started by the player resets the cancel flag once it holds the lock; the idle run
-            leaves it alone, so a message sent meanwhile still stops it."""
+            leaves it alone, so a message sent meanwhile still stops it.
+            measured: the exact size of the request about to be sent (its system note included), when the caller built it.
+            extra: tokens that request adds on top of the stored history (the turn's system note), counted in every
+            measure here, so a large note fires compaction instead of overflowing the window."""
             maxc = self.llm.max_context()
             if not maxc:
                 return 0
@@ -5935,9 +6765,12 @@ def _(TXT, re, threading, time):
             # Tokenizing a long history costs time: skip only when the last count plus what is about to be added
             # (a big attachment, say) is still well below the threshold.
             self.last_note = ""
-            if not force and last_used and last_used + pending_estimate + reserve < min(0.7, threshold - 0.05) * maxc:
+            if measured is None and not force and last_used \
+                    and last_used + pending_estimate + extra + reserve < min(0.7, threshold - 0.05) * maxc:
                 return last_used
-            used = self.measure(chat_id, tools) + pending_estimate
+            # A measured request already holds the new message; pending_estimate only guessed its size.
+            added = extra if measured is not None else pending_estimate + extra
+            used = measured if measured is not None else self.measure(chat_id, tools) + added
             # Fire at the threshold, or earlier when the reply (thinking + text) would not fit next to the prompt.
             if not force and used < threshold * maxc and used + reserve <= self.FULL_AT * maxc:
                 return used
@@ -5946,7 +6779,7 @@ def _(TXT, re, threading, time):
                     self.cancel.clear()
                 elif self.cancel.is_set():
                     return used
-                return self._compact(chat_id, tools, toolbox, phase, force, maxc, pending_estimate, used)
+                return self._compact(chat_id, tools, toolbox, phase, force, maxc, added, used)
 
         def _compact(self, chat_id, tools, toolbox, phase, force, maxc, pending_estimate, used):
             path = self.store.path(chat_id)
@@ -6190,6 +7023,7 @@ def _(
     WORLD,
     World,
     json,
+    math,
     re,
 ):
     def _fn(name, description, properties, required=()):
@@ -6282,7 +7116,24 @@ def _(
     ]
 
 
+    class ToolArgError(ValueError):
+        """A tool argument the model sent is unusable; the message goes back to the model as the tool's error."""
+
+
+    def _json_number(text):
+        x = float(text)
+        if not math.isfinite(x):  # 1e999 reads as infinity
+            raise ToolArgError(f"the number {text[:40]} is too large; send a finite number")
+        return x
+
+
+    def _json_constant(name):
+        raise ToolArgError(f"{name} is not a usable number; send a finite number")
+
+
     class ToolBox:
+        MAX_ADVANCE = 365 * 24 * 60  # one call moves the world clock by at most a year (more breaks date arithmetic)
+
         def __init__(self, store, cards, stories, world, memory, web):
             self.store, self.cards, self.stories, self.world, self.mem, self.web = store, cards, stories, world, memory, web
             self.on_call = None  # set by the chat app: called with (chat_id, tool name) after every tool call
@@ -6304,9 +7155,13 @@ def _(
             if allowed is not None and name not in allowed:
                 return json.dumps({"error": f"tool {name} is not available here"}), True, []
             try:
-                args = json.loads(raw_args or "{}")
+                # NaN, Infinity and 1e999 are valid to Python's JSON reader; as a tool's number they poison the world clock,
+                # dice and stats, so they are refused here for every tool.
+                args = json.loads(raw_args or "{}", parse_float=_json_number, parse_constant=_json_constant)
                 if not isinstance(args, dict):
                     raise ValueError
+            except ToolArgError as e:
+                return json.dumps({"error": str(e)}), True, []
             except ValueError:
                 return json.dumps({"error": f"the arguments are not a JSON object: {str(raw_args)[:200]}"}), True, []
             try:
@@ -6330,12 +7185,37 @@ def _(
                     res, media = res
                 text = res if isinstance(res, str) else json.dumps(res, ensure_ascii=False)
                 return text[:30000], '"error"' in text[:200], media
+            except ToolArgError as e:
+                return json.dumps({"error": str(e)}), True, []
             except TypeError as e:
                 return json.dumps({"error": f"wrong arguments: {e}"}), True, []
             except Exception as e:
                 return json.dumps({"error": f"{type(e).__name__}: {str(e)[:300]}"}), True, []
 
         # ---------- helpers ----------
+
+        @staticmethod
+        def _num(value, name, lo=None, hi=None, default=None):
+            """A numeric argument as a finite float clamped to [lo, hi]; ToolArgError (the model's error) otherwise.
+            Numbers can come as text ("+10", "0,5"), and float() reads "nan" and "inf" there too. An optional argument sent
+            as null or "" takes its default."""
+            if default is not None and value in (None, ""):
+                return default
+            try:
+                x = float(value.strip().replace(",", ".").replace("+", "")) if isinstance(value, str) else float(value)
+            except (TypeError, ValueError, OverflowError):
+                raise ToolArgError(f"{name} must be a number, not {str(value)[:40]!r}") from None
+            if isinstance(value, bool) or not math.isfinite(x):
+                raise ToolArgError(f"{name} must be a finite number, not {str(value)[:40]!r}")
+            if lo is not None:
+                x = max(lo, x)
+            if hi is not None:
+                x = min(hi, x)
+            return x
+
+        @classmethod
+        def _int(cls, value, name, lo, hi, default=None):
+            return int(cls._num(value, name, lo, hi, default))
 
         def _story(self, chat_id):
             chat = self.store.chat(chat_id)
@@ -6352,10 +7232,10 @@ def _(
         # ---------- web and facts ----------
 
         def t_web_search(self, chat_id, mid, query, engine="auto", max_results=8):
-            return self.web.web_search(query, engine, max_results)
+            return self.web.web_search(query, engine, self._int(max_results, "max_results", 1, 20, 8))
 
         def t_visit(self, chat_id, mid, url, max_chars=15000, screenshot=False):
-            text, shot = self.web.visit(url, max_chars, bool(screenshot))
+            text, shot = self.web.visit(url, self._int(max_chars, "max_chars", 500, 60000, 15000), bool(screenshot))
             media = [{"kind": "image", "mime": "image/jpeg", "name": f"screenshot {url[:80]}", "data": shot}] if shot else []
             return text, media
 
@@ -6368,19 +7248,21 @@ def _(
             return self.web.wiki_search(query, langs)
 
         def t_wiki_read(self, chat_id, mid, title, lang="en", max_chars=12000):
-            return self.web.wiki_read(title, lang or "en", max_chars)
+            return self.web.wiki_read(title, lang or "en", self._int(max_chars, "max_chars", 500, 60000, 12000))
 
         def t_fact_lookup(self, chat_id, mid, query):
             rows = self.mem.fact_lookup(query, self._world_id(chat_id))
             return {"results": rows} if rows else {"results": [], "note": "Not in the fact book yet. Search with wiki_search/web_search."}
 
         def t_fact_save(self, chat_id, mid, claim, source_url="", source_title="", confidence=0.8, status="terverifikasi"):
-            return self.mem.fact_save(claim, source_url, source_title, self._world_id(chat_id), confidence, status)
+            return self.mem.fact_save(claim, source_url, source_title, self._world_id(chat_id),
+                                      self._num(confidence, "confidence", 0.0, 1.0, 0.8), status, message_id=mid)
 
         # ---------- memory and history ----------
 
         def t_memory_search(self, chat_id, mid, query, limit=8):
-            rows = self.mem.search(query, self.mem.ctx_of(chat_id), limit=int(limit), kinds=("fact", "summary_core"))
+            rows = self.mem.search(query, self.mem.ctx_of(chat_id), limit=self._int(limit, "limit", 1, 50, 8),
+                                   kinds=("fact", "summary_core"))
             if not rows:
                 return {"results": [], "note": "Nothing matches."}
             return {"results": [{"id": r["id"], "scope": r["scope"], "text": r["text"]} for r in rows]}
@@ -6391,7 +7273,7 @@ def _(
             if scope == "card" and not card_id:
                 return {"error": "scope card needs the name of a character who has a card (field card)."}
             return self.mem.save(text, scope or ("story" if ctx.get("story_id") else "user"), ctx, card_id=card_id,
-                                 message_id=mid, importance=importance)
+                                 message_id=mid, importance=self._num(importance, "importance", 0.0, 1.0, 0.5))
 
         def t_memory_update(self, chat_id, mid, id, text):
             return self.mem.update(int(id), text, self.mem.ctx_of(chat_id), message_id=mid)
@@ -6401,6 +7283,7 @@ def _(
 
         def t_history_search(self, chat_id, mid, query, scope="chat", limit=10):
             """Hybrid: BM25 over the original messages plus vector search when the embedder runs (RRF)."""
+            limit = self._int(limit, "limit", 1, 100, 10)
             q = TXT.fts_query(query)
             rows = []
             if q:
@@ -6438,8 +7321,8 @@ def _(
 
         def t_history_read(self, chat_id, mid, to, start=1, src_chat=None):
             src = int(src_chat or chat_id)
-            start = int(start or 1)
-            ids = self.store.path_ids(src)[max(0, start - 1):int(to)]
+            start = self._int(start or 1, "from", 1, 10 ** 7)
+            ids = self.store.path_ids(src)[start - 1:self._int(to, "to", 0, 10 ** 7)]
             out, budget = [], 40000
             for m in self.store.path(src, ids=ids):
                 item = {"position": start + len(out), "role": m["role"], "content": m["content"][:budget]}
@@ -6460,11 +7343,26 @@ def _(
         # ---------- world ----------
 
         def t_world_advance(self, chat_id, mid, minutes, summary=""):
-            self.world.advance(chat_id, mid, int(minutes), summary)
-            return {"ok": True, "minutes": int(minutes)}
+            m = self._num(minutes, "minutes")
+            if m <= 0:
+                return {"error": f"minutes must be more than 0 (got {str(minutes)[:40]}): world time only moves forward. If no "
+                                 f"time passed, do not call world_advance."}
+            note = ""
+            if m > self.MAX_ADVANCE:
+                m, note = self.MAX_ADVANCE, (f"{str(minutes)[:40]} minutes is more than one call may move; the clock moved "
+                                             f"{World.fmt_span(self.MAX_ADVANCE)}.")
+            m = max(1, int(round(m)))
+            self.world.advance(chat_id, mid, m, summary)
+            return {"ok": True, "minutes": m, **({"note": note} if note else {})}
 
         def t_status_update(self, chat_id, mid, subject, changes, reason=""):
             subject = self._holder(chat_id, subject) or "player"  # "Lotte", "pemain", the persona's name: one key each
+            if subject == "player" and isinstance(changes, dict):
+                # player stats are numbers ("+10", -5, {"set": 40}); "nan" or "inf" as text would poison the stat
+                defs = {d["key"] for d in self.world.stat_defs(self._story(chat_id)[1] or {})}
+                for field, v in changes.items():
+                    if field in defs:
+                        self._num(v["set"] if isinstance(v, dict) and "set" in v else v, f"changes.{field}")
             done = self.world.status_update(chat_id, mid, subject, changes, reason)
             return {"updated": done}
 
@@ -6497,10 +7395,7 @@ def _(
                     why.append(f"difficulty {difficulty} {mod:+.0%}")
                 p = base + mod
             else:
-                try:
-                    p = float(odds) if odds is not None else 0.5
-                except (TypeError, ValueError):
-                    p = 0.5
+                p = self._num(odds, "odds", 0.0, 1.0, 0.5)
                 why.append(f"base chance {p:.0%}")
             st = self.world.state(chat_id, self.store.path_ids(chat_id))
             status = st["status"].get(holder) or {}
@@ -6580,6 +7475,7 @@ def _(
             holders = self._holders(chat_id, who)
             if not holders:
                 return {"error": "who is empty"}
+            importance = self._num(importance, "importance", 0.0, 1.0, 0.5)
             st = self.world.state(chat_id, self.store.path_ids(chat_id))
             ids = KNOW.add(chat_id, mid, holders, text, kind, source, kw.get("from") or kw.get("start") or "", truth, importance,
                            st["time_text"])
@@ -6633,6 +7529,7 @@ def _(
             ha, hb = self._holder(chat_id, a), self._holder(chat_id, b)
             if not ha or not hb or ha == hb:
                 return {"error": "a and b must be two different characters"}
+            delta = self._num(delta, "delta", -20.0, 20.0)
             st = self.world.state(chat_id, self.store.path_ids(chat_id))
             RELATIONS.change(chat_id, mid, ha, hb, delta, reason, st["time_text"])
             s = RELATIONS.scores(chat_id).get((ha, hb), {"score": 0})["score"]
@@ -6803,6 +7700,19 @@ def _(CFG, base64, io, subprocess, sys, zipfile):
 
         IMAGE_OK = ("image/png", "image/jpeg", "image/jpg", "image/webp", "image/gif")
 
+        @classmethod
+        def _upto(cls, parts):
+            """Text of the pieces a reader yields, read only until it is past MAX_TEXT: a huge sheet or PDF is not read
+            into memory in full just to be cut afterwards (the block is cut at MAX_TEXT and marked as cut)."""
+            out, n = [], 0
+            for p in parts:
+                p = "" if p is None else str(p)
+                out.append(p)
+                n += len(p) + 1
+                if n > cls.MAX_TEXT:
+                    break
+            return "\n".join(out)
+
         @staticmethod
         def _text(data):
             if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
@@ -6852,8 +7762,8 @@ def _(CFG, base64, io, subprocess, sys, zipfile):
                     elif ext == "pdf" or mime == "application/pdf":
                         pypdf = cls._mod("pypdf", "pypdf")
                         reader = pypdf.PdfReader(io.BytesIO(data))
-                        texts.append((name, "\n\n".join(f"--- halaman {i + 1} ---\n{p.extract_text() or ''}"
-                                                        for i, p in enumerate(reader.pages))))
+                        texts.append((name, cls._upto(f"--- halaman {i + 1} ---\n{p.extract_text() or ''}\n"
+                                                      for i, p in enumerate(reader.pages))))
                         fitz = cls._mod("fitz", "pymupdf")
                         doc = fitz.open(stream=data, filetype="pdf")
                         for i, page in enumerate(doc):
@@ -6865,36 +7775,45 @@ def _(CFG, base64, io, subprocess, sys, zipfile):
                     elif ext == "docx":
                         docx = cls._mod("docx", "python-docx")
                         d = docx.Document(io.BytesIO(data))
-                        parts = [p.text for p in d.paragraphs]
-                        for t in d.tables:
-                            parts += [" | ".join(c.text for c in row.cells) for row in t.rows]
-                        texts.append((name, "\n".join(parts)))
+
+                        def docx_parts():
+                            yield from (p.text for p in d.paragraphs)
+                            for t in d.tables:
+                                yield from (" | ".join(c.text for c in row.cells) for row in t.rows)
+                        texts.append((name, cls._upto(docx_parts())))
                     elif ext in ("xlsx", "xlsm"):
                         openpyxl = cls._mod("openpyxl", "openpyxl")
                         wb = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
-                        out = []
-                        for ws in wb.worksheets:
-                            out.append(f"--- sheet {ws.title} ---")
-                            out += [",".join("" if v is None else str(v) for v in row) for row in ws.iter_rows(values_only=True)]
-                        texts.append((name, "\n".join(out)))
+
+                        def sheet_rows():  # read_only streams the rows: only those before the cap are read
+                            for ws in wb.worksheets:
+                                yield f"--- sheet {ws.title} ---"
+                                yield from (",".join("" if v is None else str(v) for v in row)
+                                            for row in ws.iter_rows(values_only=True))
+                        try:
+                            texts.append((name, cls._upto(sheet_rows())))
+                        finally:
+                            if hasattr(wb, "close"):
+                                wb.close()
                     elif ext == "pptx":
                         pptx = cls._mod("pptx", "python-pptx")
                         prs = pptx.Presentation(io.BytesIO(data))
-                        out = []
-                        for i, slide in enumerate(prs.slides, 1):
-                            out.append(f"--- slide {i} ---")
-                            out += [sh.text_frame.text for sh in slide.shapes if sh.has_text_frame]
-                        texts.append((name, "\n".join(out)))
+
+                        def slide_parts():
+                            for i, slide in enumerate(prs.slides, 1):
+                                yield f"--- slide {i} ---"
+                                yield from (sh.text_frame.text for sh in slide.shapes if sh.has_text_frame)
+                        texts.append((name, cls._upto(slide_parts())))
                     elif ext == "zip":
-                        out = []
-                        with zipfile.ZipFile(io.BytesIO(data)) as z:
+                        def zip_parts(z):
                             for info in z.infolist()[:200]:
-                                out.append(f"- {info.filename} ({info.file_size} byte)")
+                                yield f"- {info.filename} ({info.file_size} byte)"
                                 if not info.is_dir() and info.file_size < 200_000:
                                     t = cls._text(z.read(info))
                                     if t:
-                                        out.append(f"```\n{t[:20000]}\n```")
-                        texts.append((name, "\n".join(out)))
+                                        yield f"```\n{t[:20000]}\n```"
+                        with zipfile.ZipFile(io.BytesIO(data)) as z:
+                            texts.append((name, cls._upto(zip_parts(z))))
                     else:
                         t = cls._text(data)
                         if t is None:
@@ -6951,6 +7870,7 @@ def _(Lang, RELATIONS, Relations, TXT, hashlib, io, json, re, time, zipfile):
                                   "attachments": (a["names"].split("|") if a else []), "notes": m["meta"].get("notes") or [],
                                   "has_note": bool(m["meta"].get("ephemeral")),
                                   "correction": m["meta"].get("correction"),  # the learning pack's check of foreign lines
+                                  "correction_error": m["meta"].get("correction_error"),  # that check failed: retryable
                                   "swipe": [sib.index(m["id"]) + 1 if m["id"] in sib else 1, max(1, len(sib))]})
                 else:
                     if cur is None:
@@ -7299,6 +8219,10 @@ def _(
 
     AFK_NOTE = ("The player is away (AFK). Characters in the same scene as the player stay where they are and wait, unless the "
                 "time is very long.")
+
+
+    class ContextFull(RuntimeError):
+        """The request cannot fit in the context window even after compaction; the message is the turn's error."""
 
 
     class AnyEvent:
@@ -7720,16 +8644,18 @@ def _(
         GARBLED = {"runaway": "text repeating itself", "leak": "tool calls written as text", "tools": "too many tool calls"}
 
         def _turn(self, chat_id, extra=None, pending_estimate=0, length_override=None, group_note=True, also=None,
-                  seg_after=False, speaker=None, no_time=False, safe=False):
+                  seg_after=False, speaker=None, no_time=False, safe=False, focus=None, think_off=False):
             """One reply. also: lines for every round of this turn, not stored (a group speaker, a correction).
-            seg_after: a group round's later speaker; its checks cover only its own part. Returns the error, if any."""
+            seg_after: a group round's later speaker; its checks cover only its own part. focus: the @Name a group turn
+            centres on, once taken from the chat settings (None: take it now). think_off: the second try after an empty
+            reply, with thinking off. Returns the error, if any."""
             if not self.servers.ready():
                 raise RuntimeError("The model server is not READY yet. Click Start and wait for READY.")
             c = self.prompt.ctx(chat_id)
             tools = self.tools.specs(c)
             allowed = {t["function"]["name"] for t in tools}
             # The turn writes under its own head. Re-reading chats.head_id would follow the UI to another branch.
-            turn = {"head": (self.store.chat(chat_id) or {}).get("head_id"), "ooc": False}
+            turn = {"head": (self.store.chat(chat_id) or {}).get("head_id"), "ooc": False, "replies": []}
             seg = turn["head"] if seg_after else None
             start_head, extra_in, also_in = turn["head"], list(extra or []), list(also or [])  # for a rollback
             hm = self.store.msg(turn["head"]) if turn["head"] else None
@@ -7752,6 +8678,8 @@ def _(
                     kw.setdefault("ooc", True)  # an OOC answer is never read back as narration
                 mid = self.store.add_message(chat_id, turn["head"], role, *args, **kw)
                 turn["head"] = mid
+                if role == "assistant":
+                    turn["replies"].append(mid)
                 return mid
 
             t0 = time.time()
@@ -7759,7 +8687,11 @@ def _(
             usage, final_id, used_info = {}, None, {}
             extra = list(extra or [])
             if c["kind"] == "group" and group_note and not turn["ooc"]:
-                extra.append(self._group_note(chat_id, c))
+                if focus is None:  # taken once: a retry or a rewrite of this turn gets it passed along
+                    focus = self._take_speaker(chat_id, c)
+                extra.append(self._group_note(c, focus))
+            # thinking off: the retry after an empty reply, as side tasks retry (same template switch, no reasoning effort)
+            kw_main = self.prompt.side_kwargs(c, retry=True) if think_off else self.prompt.kwargs(c)
             avoid = c["settings"].get("avoid") or []
             if avoid and not turn["ooc"]:
                 extra.append("Avoid these phrases that keep coming back: " + "; ".join(f'"{p}"' for p in avoid[:8]))
@@ -7770,40 +8702,39 @@ def _(
             if openers and not turn["ooc"]:
                 extra.append("Vary how replies open. The last replies started with the same pattern as before ("
                              + ", ".join(f'"{o["text"]}…"' for o in openers[-3:]) + "). Start this turn a different way.")
-            error, state = None, None
+            error, state, acc = None, None, None
             seen_calls, fails_in_row = {}, 0
             garbled, prev_round = None, None
             sampling = self.prompt.sampling(c)
             if safe:  # the second try after a broken reply: calmer sampling, repetition discouraged
                 sampling = {**sampling, "temperature": min(float(sampling.get("temperature") or 1.0), 0.7), "frequency_penalty": 0.4}
             try:
-                reserve = self._default_max_tokens(c)
-                used = self.compactor.maybe(chat_id, tools, self.tools, phase, last_used=self.last_used.get(chat_id, 0),
-                                            pending_estimate=pending_estimate, clear_cancel=not self.stop.is_set(), reserve=reserve)
-                if used:
-                    self.last_used[chat_id] = used
-                self._compaction_note(chat_id)
-                phase("")
+                want = c["settings"].get("max_tokens") or self._default_max_tokens(c)
                 _round = -1
                 while True:
                     _round += 1
-                    if _round:
-                        # Many rounds of tool results can fill the context: compact older history between rounds too.
-                        used = self.compactor.maybe(chat_id, tools, self.tools, phase, last_used=self.last_used.get(chat_id, 0),
-                                                    clear_cancel=not self.stop.is_set(), reserve=reserve)
-                        if used:
-                            self.last_used[chat_id] = used
-                        phase("")
-                    path = self.store.path(chat_id, head=turn["head"])
-                    msgs, used_round = self.prompt.build(chat_id, path, extra=extra if _round == 0 else None, also=also,
-                                                         length=length_override)
-                    if _round == 0:
-                        used_info = {**used_round, "no_time": no_time}
-                        # keep the exact temporary block of this turn with the user message (later rounds resend it)
-                        if used_round.get("note") and path and path[-1]["role"] == "user":
+
+                    def build_round(_round=_round):
+                        path = self.store.path(chat_id, head=turn["head"])
+                        msgs, used_round = self.prompt.build(chat_id, path, extra=extra if _round == 0 else None, also=also,
+                                                             length=length_override)
+                        if _round == 0 and used_round.get("note") and path and path[-1]["role"] == "user":
+                            # keep the exact temporary block of this turn with the user message (later rounds resend it)
                             with self.store.lock:  # read again: a correction may have been stored on it meanwhile
                                 um = self.store.msg(path[-1]["id"]) or path[-1]
                                 self.store.update_message(um["id"], meta={**um["meta"], "ephemeral": used_round["note"]})
+                        return msgs, used_round
+
+                    msgs, used_round = build_round()
+                    # Round 0's note is new; later rounds resend the stored one, which the compactor's measure counts.
+                    added = "\n\n".join(([used_round.get("note") or ""] if _round == 0 else []) + list(also or []))
+                    # Many rounds of tool results can fill the context: every round is measured and compacted if needed.
+                    msgs, max_tokens, rebuilt = self._fit(chat_id, c, tools, kw_main, msgs, build_round, want, phase, added,
+                                                          pending_estimate if _round == 0 else 0)
+                    if rebuilt:
+                        msgs, used_round = rebuilt
+                    if _round == 0:
+                        used_info = {**used_round, "no_time": no_time}
                     base_c, base_r = live["content"], live["reasoning"]
                     state = {"mid": None, "saved": 0.0, "checked": 0.0}
                     round_stop = threading.Event()
@@ -7828,8 +8759,7 @@ def _(
 
                     # After many failed tool calls in a row the model must answer with what it has.
                     force_answer = fails_in_row >= 6
-                    acc = self.llm.chat(msgs, tools=tools, kwargs=self.prompt.kwargs(c), sampling=sampling,
-                                        max_tokens=c["settings"].get("max_tokens") or self._default_max_tokens(c),
+                    acc = self.llm.chat(msgs, tools=tools, kwargs=kw_main, sampling=sampling, max_tokens=max_tokens,
                                         on_delta=on_delta, stop=AnyEvent(self.stop, round_stop),
                                         tool_choice="none" if force_answer else None)
                     live["thinking"] = False
@@ -7878,8 +8808,14 @@ def _(
                             content = clean  # leaked tool text around a whole narration: keep the narration
                         else:
                             garbled, calls = "leak", []
+                    cap = None
                     if len(calls) > self.MAX_CALLS_ROUND or totals["tools"] + len(calls) > self.MAX_CALLS_TURN:
-                        garbled, calls = "tools", []
+                        if TXT.is_narration(content):
+                            # A finished narration with many recording calls (a big group scene) is a good reply: the
+                            # calls within the cap run, the rest get an error result (every call needs one).
+                            cap = max(0, min(self.MAX_CALLS_ROUND, self.MAX_CALLS_TURN - totals["tools"]))
+                        else:  # a flood of calls with nothing written: the model is looping
+                            garbled, calls = "tools", []
                     status = "partial" if acc["finish"] in ("stopped", "length") and not calls else "final"
                     if state["mid"] is None:
                         if content or acc["reasoning"] or calls:
@@ -7892,11 +8828,15 @@ def _(
                         self.store.update_message(prev_round[0], content="")  # the same narration written again: keep one
                     if garbled or not calls:
                         break
-                    for tc in calls:
+                    for k, tc in enumerate(calls):
                         name, args = tc["function"]["name"], tc["function"]["arguments"]
                         if self.stop.is_set():
                             # every tool call needs a result, or the next request has an unanswered call
                             res, failed, media = json.dumps({"error": "cancelled (Stop)"}), True, []
+                        elif cap is not None and k >= cap:
+                            res = json.dumps({"error": f"Not run: too many tool calls at once (only {cap} ran in this round). "
+                                                       f"Record only what matters, in fewer calls."})
+                            failed, media = True, []
                         else:
                             key = (name, re.sub(r"\s+", "", args or ""))
                             seen_calls[key] = seen_calls.get(key, 0) + 1
@@ -7922,10 +8862,14 @@ def _(
                     if c["kind"] in ("rp", "group") and {tc["function"]["name"] for tc in calls} <= self.RECORDING_TOOLS \
                             and TXT.is_narration(content):
                         break  # the narration is written and these calls only recorded it: asking again would repeat it
+            except ContextFull as e:
+                error = str(e)
             except urllib.error.HTTPError as e:
                 error = f"The server rejected the request (HTTP {e.code}): {e.read().decode('utf-8', 'replace')[:400]}"
             except Exception as e:
                 error = f"{type(e).__name__}: {e}"
+            again = dict(extra=extra_in, pending_estimate=pending_estimate, length_override=length_override, group_note=group_note,
+                         seg_after=seg_after, speaker=speaker, no_time=no_time, focus=focus)
             if garbled and not error and not self.stop.is_set():
                 # Roll back: the broken reply becomes a side branch, and the time, status, dice, memories and feelings its
                 # tool calls recorded leave the active branch with it. Then one calmer try; a second break stops here.
@@ -7942,11 +8886,25 @@ def _(
                                                             "tools": "too many tool calls"}[garbled]
                             + "). Write normal narration. Never write tool calls or tool results as text; call tools only "
                               "through functions, and only the ones really needed.")
-                    return self._turn(chat_id, extra=extra_in, pending_estimate=pending_estimate, length_override=length_override,
-                                      group_note=group_note, also=also_in + [note], seg_after=seg_after, speaker=speaker,
-                                      no_time=no_time, safe=True)
+                    return self._turn(chat_id, also=also_in + [note], safe=True, think_off=think_off, **again)
                 final_id, state = None, None
                 error = f"The reply broke twice ({label}) and was set aside. Use Retry."
+            if not error and not garbled and not self.stop.is_set() and not any(
+                    ((self.store.msg(i) or {}).get("content") or "").strip() for i in turn["replies"]):
+                # Nothing written in the whole turn: thinking used up the budget (finish=length), or the model stopped
+                # after its tool calls. Set it aside like a broken reply and ask once more with thinking off.
+                self.store.side_log("empty_reply", {"finish": (acc or {}).get("finish"), "think_off": think_off}, chat_id,
+                                    start_head)
+                if not think_off:
+                    self.store.set_head(chat_id, start_head)
+                    turn["head"] = start_head
+                    self.emit("live", {})
+                    self.emit("toast", {"text": "The reply came back empty; it is being written again with thinking off.",
+                                        "kind": "warn"})
+                    note = "The previous try ended without any reply text. Write the reply now."
+                    return self._turn(chat_id, also=also_in + [note], safe=safe, think_off=True, **again)
+                error = ("The model returned an empty reply twice (the second time with thinking off). Use Retry; if it keeps "
+                         "happening, raise max tokens or lower the thinking level.")
             if final_id is None and state and state.get("mid"):
                 final_id = state["mid"]  # the error came mid-stream: keep what was written as one cut-off reply
                 self.store.update_message(final_id, status="partial")
@@ -7955,11 +8913,11 @@ def _(
                      "stopped": self.stop.is_set(), "model": self.servers.state.get("preset"), "ctx": self.servers.state.get("ctx"),
                      "quant": quant_of(c["preset"]), "yarn": bool((self.servers.state.get("ctx") or 0) > c["preset"]["max_ctx"]),
                      "seed": (c["settings"].get("sampling") or {}).get("seed"),
-                     "sampling": self.prompt.sampling(c), "thinking": self.prompt.kwargs(c), "mtp": self.servers.state.get("mtp")}
+                     "sampling": self.prompt.sampling(c), "thinking": kw_main, "mtp": self.servers.state.get("mtp")}
             live["active"] = False
             self.emit("live", {})
             if final_id is None:
-                final_id = add("assistant", "", meta={"stats": stats, "error": error})
+                final_id = add("assistant", "", meta={"stats": stats, "error": error, **({"focus": focus} if focus else {})})
             else:
                 m = self.store.msg(final_id)
                 meta = {**m["meta"], "stats": stats}
@@ -7969,6 +8927,8 @@ def _(
                     meta["seg_after"] = seg
                 if speaker:
                     meta["speaker"] = speaker
+                if focus:
+                    meta["focus"] = focus  # a strict-mode rewrite of this turn keeps the @Name it centred on
                 self.store.update_message(final_id, meta=meta)
             if not error and not self.stop.is_set() and c["kind"] in ("rp", "group") and not turn["ooc"]:
                 try:
@@ -8031,10 +8991,95 @@ def _(
                 return content
             return content + {"low": 4000, "medium": 8000, "high": 16000, "xhigh": 32000}.get(kw.get("reasoning_effort"), 16000)
 
-        def _group_note(self, chat_id, c):
-            speaker = c["settings"].get("speaker")
+        MIN_REPLY = 1024  # the least room a reply gets next to the prompt; with less, the request is not sent
+
+        def _fit(self, chat_id, c, tools, kw, msgs, rebuild, want, phase, added="", pending_estimate=0):
+            """Fit one request into the context window. What is measured is what is sent, this turn's system note included;
+            compaction runs when that passes the threshold or leaves the reply too little room, and max_tokens is cut to
+            the room that is left (prompt + max_tokens over the window is an HTTP 400 on every turn). rebuild() builds the
+            request again after a compaction. Returns (msgs, max_tokens, what rebuild returned or None). Raises
+            ContextFull when even a compacted request leaves no room for a reply."""
+            maxc = self.llm.max_context()
+            if not maxc:
+                return msgs, want, None
+            cp = self.compactor
+            extra = self.llm.estimate([{"content": added}]) if added else 0
+            last = self.last_used.get(chat_id, 0)
+            # Tokenizing a long history costs time: skip it while the last count plus what this request adds is well below.
+            if last and last + pending_estimate + extra + want < min(0.7, cp.COMPACT_AT - 0.05) * maxc:
+                return msgs, want, None
+            margin = min(1024, max(64, maxc // 100))  # the server's count can differ a little from /tokenize
+            floor = min(want, self.MIN_REPLY, maxc // 8)
+
+            def mark():  # what a compaction changes: the stripping point and the epoch (new summaries)
+                ch = self.store.chat(chat_id) or {}
+                return ch.get("strip_node"), ch.get("epoch")
+
+            rebuilt, failure = None, ""
+            used = self.llm.tokenize(msgs, tools, kw)
+            for force in (False, True):
+                fits = used + floor + margin <= maxc
+                due = used >= cp.COMPACT_AT * maxc or used + want > cp.FULL_AT * maxc
+                if fits and (force or not due):
+                    break
+                if fits and time.time() < self.compact_backoff.get(chat_id, 0):
+                    break  # compaction failed a moment ago: go on uncompacted while the request still fits
+                before = mark()
+                try:
+                    cp.maybe(chat_id, tools, self.tools, phase, force=force, measured=used, extra=extra, reserve=want,
+                             clear_cancel=not self.stop.is_set())
+                    self._compaction_note(chat_id)
+                except Exception as e:
+                    failure = self._compaction_failed(chat_id, e)
+                finally:
+                    phase("")
+                if mark() != before:  # summaries or stripping changed the history: build and measure again
+                    rebuilt = rebuild()
+                    msgs = rebuilt[0]
+                    used = self.llm.tokenize(msgs, tools, kw)
+                if failure or self.stop.is_set():
+                    break
+            self.last_used[chat_id] = used
+            room = maxc - used - margin
+            if room < floor and not self.stop.is_set():
+                raise ContextFull(self._too_long(chat_id, used, maxc, floor, failure))
+            return msgs, max(1, min(want, room)), rebuilt
+
+        def _compaction_failed(self, chat_id, e):
+            """A compaction that raised: logged, retried only after a pause, and the turn goes on without it."""
+            text = f"{type(e).__name__}: {str(e)[:300]}"
+            self.compact_backoff[chat_id] = time.time() + 15 * 60
+            self.store.side_log("compaction_error", {"error": text}, chat_id)
+            self.emit("toast", {"text": f"Compaction failed: {text}. The reply goes on without it; compaction is retried in "
+                                        f"15 minutes (or click Compact).", "kind": "warn", "long": True})
+            return text
+
+        def _too_long(self, chat_id, used, maxc, floor, failure=""):
+            """The error for a request that cannot fit: says whether the last message itself is the problem."""
+            text = (f"This request does not fit in the model's context window: the prompt is about {used:,} tokens of "
+                    f"{maxc:,}, and the reply needs at least {floor:,} more.")
+            if failure:
+                text += f" Compaction failed ({failure})."
+            last = next((m for m in reversed(self.store.path(chat_id)) if m["role"] == "user"), None)
+            size = 0
+            if last:  # images and videos count about 1500 tokens each, as in the estimate before sending
+                size = self.llm.estimate([{"content": last["content"]}])                 + 1500 * len(self.store.attachments([last["id"]]).get(last["id"], []))
+            if size > maxc // 4:
+                text += (f" The last message alone is about {size:,} tokens: shorten it or remove an attachment (edit the "
+                         f"message), then send it again.")
+            else:
+                text += " Shorten or delete long messages, or carry the story over to a new chat."
+            return text
+
+        def _take_speaker(self, chat_id, c):
+            """The @Name the player addressed in a group chat: read once and cleared, so the next turn is open again."""
+            speaker = c["settings"].get("speaker") or ""
             if speaker:
                 self.store.chat_settings(chat_id, speaker=None)
+            return speaker
+
+        def _group_note(self, c, speaker=""):
+            if speaker:
                 return f"Who reacts/speaks this turn: {speaker}. Mark each character's part with **Name** at the start of the paragraph."
             if c["settings"].get("group_mode") == "single":
                 names = [ch["name"] for ch in c["cards"]["character"]]
@@ -8297,8 +9342,9 @@ def _(
             self.store.set_head(chat_id, start)
             self._rewriting = True
             try:
+                # focus: the @Name the original turn centred on (its setting was cleared when that turn took it)
                 self._turn(chat_id, also=also, group_note=not speaker, seg_after=bool(seg), speaker=speaker,
-                           length_override=False if speaker else None)
+                           length_override=False if speaker else None, focus=meta.get("focus") or "")
             finally:
                 self._rewriting = False
 
@@ -8766,8 +9812,20 @@ def _(
                 return None
             # the edited text is a plain answer: a copied tool call without its results would be cut from the prompt
             nid = self.store.add_message(chat_id, m["parent_id"], "assistant", text, m["reasoning"], meta={"edited": True})
+            # The edit replaces the reply on the active branch, so what the reply recorded (time, status, what characters
+            # learned, threads, feelings, fired timeline events, language points) comes along, as with Continue.
+            self._carry_effects(mid, nid)
             self.emit("history", chat_id)
+            self.emit("panels", chat_id)
             return nid
+
+        def _carry_effects(self, old_mid, new_mid):
+            """A copy of a reply that takes the original's place gets the original's recorded effects."""
+            self.store.clone_effects(old_mid, new_mid)
+            for r in self.store.q("SELECT id, text FROM memories WHERE message_id = ?", (new_mid,)):
+                self.mem.emb.enqueue("mem", r["id"], r["text"])
+            for r in self.store.q("SELECT id, text FROM knowledge WHERE message_id = ?", (new_mid,)):
+                EMB.enqueue("know", r["id"], r["text"])
 
         def _edit_user(self, chat_id, mid, text):
             m = self.store.msg(mid)
@@ -8809,11 +9867,7 @@ def _(
                 old_mid = mid
                 mid = self.store.add_message(chat_id, m["parent_id"], "assistant", m["content"], m["reasoning"],
                                              meta={**m["meta"], "continued_from": mid}, status=m["status"])
-                self.store.clone_effects(old_mid, mid)
-                for r in self.store.q("SELECT id, text FROM memories WHERE message_id = ?", (mid,)):
-                    self.mem.emb.enqueue("mem", r["id"], r["text"])
-                for r in self.store.q("SELECT id, text FROM knowledge WHERE message_id = ?", (mid,)):
-                    EMB.enqueue("know", r["id"], r["text"])
+                self._carry_effects(old_mid, mid)
                 m = self.store.msg(mid)
             self.store.set_head(chat_id, mid)
             live = {"active": True, "content": m["content"], "reasoning": "", "tools": [], "phase": "Continuing…", "chat_id": chat_id}
@@ -8879,6 +9933,10 @@ def _(
             minutes = World.minutes(label)
             if minutes <= 0:
                 return
+            if minutes > self.tools.MAX_ADVANCE:  # years of world time in one step break the clock's date arithmetic
+                self.emit("toast", {"text": f"A time skip can be at most {World.fmt_span(self.tools.MAX_ADVANCE)}.",
+                                    "kind": "warn"})
+                return
             self.run(self._time_skip, chat_id, label, minutes, queue_text=label)
 
         def _time_skip(self, chat_id, label, minutes):
@@ -8891,6 +9949,8 @@ def _(
             self.emit("history", chat_id)
             self._tick(chat_id, t0, minutes, f"The player skips time ({label}) and goes about a normal routine.", head=uid)
             self._offscreen_done(chat_id, t0 + timedelta(minutes=minutes))
+            if self.stop.is_set():
+                return  # stopped during the world tick: no empty reply (Continue on the skip writes it later), as in _send
             self._turn(chat_id)  # the time skip note comes from the user message (a reroll gets it too)
 
         def suggest_fame(self, chat_id, stop=None):
@@ -8968,16 +10028,21 @@ def _(
             stop = stop or self.stop
             self.emit("status", "The off-screen world moves…")
             try:
-                self._tick(chat_id, sync, minutes, "That time passed during the player's scene. Move only the characters and parties "
-                                                   "who are NOT in the same scene as the player; do not change the characters in the "
-                                                   "player's scene.", stop=stop)
+                ran = self._tick(chat_id, sync, minutes, "That time passed during the player's scene. Move only the characters and "
+                                                         "parties who are NOT in the same scene as the player; do not change the "
+                                                         "characters in the player's scene.", stop=stop)
             finally:
                 self.emit("status", "")
-            if not stop.is_set():
+            # Cut short by a new message after some calls ran: what they recorded stays, so the span counts as moved. Running
+            # it again would move the same hours twice (the same events, twice the travel).
+            if not stop.is_set() or ran:
                 self._offscreen_done(chat_id, now)
                 self.emit("panels", chat_id)
 
         def _tick(self, chat_id, t0, minutes, why, head=None, stop=None):
+            """The world acts over a span of world time (tool calls only). Returns how many calls ran; a stop is checked
+            between calls, and the calls not run yet are left undone."""
+            stop = stop or self.stop
             c = self.prompt.ctx(chat_id)
             allowed = {"world_event", "status_update", "roll", "tell", "knowledge_add", "thread_close", "thread_open"}
             tools = self.tools.specs(c)  # the chat's full list: same prompt prefix as the turns (cache); allowed limits what runs
@@ -8996,21 +10061,30 @@ def _(
                           "thread_close when they are over):\n" + "\n".join(THREADS.line(r) for r in due[:8]))
             msgs = self.prompt.side(chat_id, instr)
             head = head or self.store.chat(chat_id)["head_id"]
+            ran = 0
             for _ in range(3):
                 acc = self.llm.chat(msgs, tools=tools, kwargs=self.prompt.kwargs(c), sampling=self.prompt.sampling(c),
-                                    max_tokens=12000, stop=stop or self.stop)
+                                    max_tokens=12000, stop=stop)
                 calls = [v for _, v in sorted(acc["calls"].items())]
-                if not calls or (stop or self.stop).is_set() or acc["finish"] == "stopped":
+                if not calls or stop.is_set() or acc["finish"] == "stopped":
                     break
                 msgs.append({"role": "assistant", "content": acc["content"], "tool_calls": [
                     {"id": cl["id"] or f"t{i}", "type": "function", "function": {"name": cl["name"], "arguments": cl["arguments"] or "{}"}}
                     for i, cl in enumerate(calls)]})
                 for i, cl in enumerate(calls):
-                    res, _, _ = self.tools.call(chat_id, head, cl["name"], cl["arguments"], allowed=allowed)
+                    if stop.is_set():  # a new message: the rest of this tick waits (the log shows what was left)
+                        res = json.dumps({"error": "cancelled (a new message arrived)"})
+                    else:
+                        res, _, _ = self.tools.call(chat_id, head, cl["name"], cl["arguments"], allowed=allowed)
+                        ran += 1
                     msgs.append({"role": "tool", "tool_call_id": cl["id"] or f"t{i}", "content": res})
-            self.store.side_log("world_tick", {"why": why, "from": str(t0), "minutes": minutes,
+                if stop.is_set():
+                    break
+            self.store.side_log("world_tick", {"why": why, "from": str(t0), "minutes": minutes, "calls": ran,
+                                               "stopped": stop.is_set(),
                                                "transcript": [m for m in msgs if m["role"] in ("assistant", "tool")]},
                                 chat_id, head)
+            return ran
 
         def _idle_loop(self):
             while not self.dead:
@@ -9099,12 +10173,17 @@ def _(
                     if not every or not scale:
                         return
                     with self.afk_lock:  # the player's next message advances AFK time too: one of them takes each span
-                        sync = (self.store.chat(chat_id) or {}).get("settings", {}).get("world_sync") or time.time()
+                        now_chat = self.store.chat(chat_id) or {}
+                        # The checks above can take minutes: a branch switched meanwhile must not get the AFK time on the
+                        # branch it left. The next idle tick takes the span on the new branch.
+                        if now_chat.get("head_id") != chat["head_id"]:
+                            return
+                        sync = now_chat.get("settings", {}).get("world_sync") or time.time()
                         if not (idle > every * 60 and time.time() - sync > every * 60 and not self.busy):
                             return
-                        minutes = int((time.time() - sync) / 60 * scale)
+                        minutes = min(int((time.time() - sync) / 60 * scale), 60 * 24 * 30)  # as in _catch_up
                         ids = self.store.path_ids(chat_id)
-                        head = chat["head_id"]
+                        head = now_chat["head_id"]
                         t0 = self.world.state(chat_id, ids)["time"]
                         before = self.world.last_event_id(chat_id)
                         self.world.advance(chat_id, head, minutes, "AFK")
@@ -9231,18 +10310,24 @@ def _(
             return self.store.q("SELECT * FROM vocab WHERE due <= ? ORDER BY due LIMIT ?", (time.time(), limit))
 
         def vocab_review(self, vid, grade):
-            """SM-2 style: grade 0 (lupa) .. 3 (mudah)."""
-            v = self.store.one("SELECT * FROM vocab WHERE id = ?", (vid,))
-            if not v:
-                return
-            ease = max(1.3, v["ease"] + (0.1 - (3 - grade) * (0.08 + (3 - grade) * 0.02)))
-            if grade == 0:
-                interval, reps = 0.0, 0
-            else:
-                reps = v["reps"] + 1
-                interval = 1.0 if reps == 1 else 3.0 if reps == 2 else v["interval"] * ease
-            self.store.x("UPDATE vocab SET ease = ?, interval = ?, reps = ?, due = ? WHERE id = ?",
-                         (ease, interval, reps, time.time() + interval * 86400 + (600 if grade == 0 else 0), vid))
+            """SM-2 style: grade 0 (lupa) .. 3 (mudah). Only a due card is graded: every review moves the card at least ten
+            minutes ahead, so a double click (or the same review sent twice) finds it not due and counts once. Returns
+            whether the review counted."""
+            grade = max(0, min(3, int(grade)))
+            with self.store.lock:  # read and write together: two clicks handled side by side still count once
+                v = self.store.one("SELECT * FROM vocab WHERE id = ?", (vid,))
+                now = time.time()
+                if not v or v["due"] > now:
+                    return False
+                ease = max(1.3, v["ease"] + (0.1 - (3 - grade) * (0.08 + (3 - grade) * 0.02)))
+                if grade == 0:
+                    interval, reps = 0.0, 0
+                else:
+                    reps = v["reps"] + 1
+                    interval = 1.0 if reps == 1 else 3.0 if reps == 2 else v["interval"] * ease
+                self.store.x("UPDATE vocab SET ease = ?, interval = ?, reps = ?, due = ? WHERE id = ?",
+                             (ease, interval, reps, now + interval * 86400 + (600 if grade == 0 else 0), vid))
+            return True
 
         def recall_test(self, chat_id, n=5):
             self.run(self._recall_test, chat_id, n)
@@ -9298,11 +10383,11 @@ def _(
                 return
             threading.Thread(target=job, daemon=True).start()
 
-    return (Engine,)
+    return AnyEvent, Engine
 
 
 @app.cell(hide_code=True)
-def _(hashlib, os, re, thinking_kwargs, threading, time):
+def _(hashlib, os, re, thinking_budget, thinking_kwargs, threading, time):
     TRANSLATE_ID = """Translate the roleplay passage below into Indonesian for a reader who follows the story in English.
     Return ONLY JSON: {{"paras": ["...", "..."]}} with exactly {n} items, one per numbered paragraph, in the same order.
 
@@ -9362,15 +10447,27 @@ def _(hashlib, os, re, thinking_kwargs, threading, time):
 
         DEFAULT_REGISTER = "Between friends and peers: gue/lo, or aku/kamu when the moment is tender."
         AUTO_DEPTH = 3  # how many of the newest replies are translated without being asked
+        # A reply that cannot be translated (the model keeps answering something unusable) is tried again later, less and
+        # less often, and then left alone; the other replies go on meanwhile. Asking for it by hand starts afresh.
+        MAX_TRIES = 3
+        BACKOFF = (60, 300)  # seconds before the 2nd and the 3rd try
 
         def __init__(self, engine):
             self.engine = engine
             self.store, self.prompt, self.llm = engine.store, engine.prompt, engine.llm
             self.queue = []
             self.dead = False
+            self.halt = threading.Event()  # set only when this translator is retired (the reader's Stop is for the reply)
             self._seen = None  # (chat, head, rev) last looked at for work
+            self._wake = float("inf")  # when a reply that is waiting out its back-off may be tried again
+            self._tries = {}  # root -> {"h": text hash, "n": failed tries, "next": not before}
+            self._asked = {}  # (chat, root) -> the page's request id, for replies the reader asked for
             if os.environ.get("QCHAT_IDLE", "1") != "0":  # same switch as the engine's idle loop (tests run without it)
                 threading.Thread(target=self._loop, daemon=True).start()
+
+        def retire(self):
+            self.dead = True
+            self.halt.set()
 
         # ---------- what and when ----------
 
@@ -9392,9 +10489,11 @@ def _(hashlib, os, re, thinking_kwargs, threading, time):
             narr = self.prompt.narration_lang(self.prompt.ctx(chat_id)).lower()
             return bool(narr) and not narr.startswith(("indo", "id"))
 
-        def ask(self, chat_id, root):
-            """The reader points at a reply: it goes first."""
+        def ask(self, chat_id, root, req=None):
+            """The reader points at a reply: it goes first. req: the page's request id, answered when it fails."""
             job = (int(chat_id), int(root))
+            self._tries.pop(job[1], None)  # asked by hand: earlier failures do not hold it back
+            self._asked[job] = req
             if job in self.queue:
                 self.queue.remove(job)
             self.queue.insert(0, job)
@@ -9402,7 +10501,30 @@ def _(hashlib, os, re, thinking_kwargs, threading, time):
         def _todo(self, chat_id, depth):
             items = [it for it in self.engine.display(chat_id, 40)["items"] if it["kind"] == "bot" and not it.get("ooc")
                      and it.get("content", "").strip() and not it.get("tr_id") and not it.get("partial")]
-            return [(chat_id, it["root"]) for it in reversed(items[-depth:])]
+            now, out = time.time(), []
+            for it in reversed(items[-depth:]):
+                t = self._tries.get(it["root"])
+                if t and t["h"] == self.digest(it["content"]):  # an edit or a reroll is a new text: tried afresh
+                    if t["n"] >= self.MAX_TRIES:
+                        continue
+                    if now < t["next"]:
+                        self._wake = min(self._wake, t["next"])
+                        continue
+                out.append((chat_id, it["root"]))
+            return out
+
+        def _failed(self, chat_id, root):
+            """One more failed try for this reply's text; the next one waits longer."""
+            item = next((it for it in self.engine.display(chat_id, 200)["items"] if it["kind"] == "bot" and it["root"] == root),
+                        None)
+            h = self.digest((item or {}).get("content") or "")
+            t = self._tries.get(root)
+            n = (t["n"] if t and t["h"] == h else 0) + 1
+            wait = self.BACKOFF[min(n, len(self.BACKOFF)) - 1]
+            self._tries[root] = {"h": h, "n": n, "next": time.time() + wait}
+            if len(self._tries) > 500:  # old replies are never looked at again
+                for k in list(self._tries)[:250]:
+                    self._tries.pop(k, None)
 
         def _next_auto(self):
             chat_id = self.engine.active_chat
@@ -9410,9 +10532,9 @@ def _(hashlib, os, re, thinking_kwargs, threading, time):
             if not chat or self.mode(chat) != "auto":
                 return None
             key = (chat_id, chat.get("head_id"), getattr(self.store, "rev", None))
-            if key == self._seen:
+            if key == self._seen and time.time() < self._wake:
                 return None
-            self._seen = key
+            self._seen, self._wake = key, float("inf")
             if not self.wanted(chat_id):
                 return None
             todo = self._todo(chat_id, self.AUTO_DEPTH)
@@ -9430,7 +10552,7 @@ def _(hashlib, os, re, thinking_kwargs, threading, time):
 
         def _once(self):
             e = self.engine
-            if e.busy or e.bg_busy or e.importing or e.dead or not e.servers.ready():
+            if self.dead or e.busy or e.bg_busy or e.importing or e.dead or not e.servers.ready():
                 return
             if not e.try_bg():  # claim first: finding the next job reads the database for a while
                 return
@@ -9446,10 +10568,31 @@ def _(hashlib, os, re, thinking_kwargs, threading, time):
                 if e.busy:
                     self.queue.insert(0, job)
                     return
-                if not self.translate(*job, stop=e.bg_cancel) and e.bg_cancel.is_set():
+                error = ""
+                try:
+                    ok = self.translate(*job, stop=e.bg_cancel)
+                except Exception as ex:  # the server failed: a failed try like an unusable answer
+                    ok, error = False, f"{type(ex).__name__}: {str(ex)[:200]}"
+                if ok:
+                    self._tries.pop(job[1], None)
+                    self._asked.pop(job, None)
+                elif e.bg_cancel.is_set() and not self.dead:
                     self.queue.insert(0, job)  # a message was sent meanwhile: do it after that turn
+                else:
+                    # given up for now: the next reply's turn (never the same one again at once, every tick)
+                    self._failed(*job)
+                    if job in self._asked:
+                        self._answer_failure(job, self._asked.pop(job), error)
             finally:
                 e.end_bg()
+
+        def _answer_failure(self, job, req, error=""):
+            """A reply the reader asked for could not be translated: the page stops waiting for it."""
+            chat_id, root = job
+            if not error:
+                error = ("Indonesian versions are only made for story chats with English narration."
+                         if not self.wanted(chat_id) else "Couldn't translate this reply. Try again in a moment.")
+            self.engine.emit("translate", {"chat_id": chat_id, "root": root, "req": req, "error": error})
 
         # ---------- the work ----------
 
@@ -9457,12 +10600,13 @@ def _(hashlib, os, re, thinking_kwargs, threading, time):
             msgs = [{"role": "system", "content": "You translate fiction. Answer only with JSON."},
                     {"role": "user", "content": text}]
             acc = self.llm.complete(msgs, kwargs=thinking_kwargs(c["preset"], "off"),
-                                    sampling={"temperature": temperature, "top_p": 0.95}, max_tokens=max_tokens, stop=stop)
+                                    sampling={"temperature": temperature, "top_p": 0.95},
+                                    max_tokens=max_tokens + thinking_budget(c["preset"], "off"), stop=stop or self.halt)
             return self.engine._json(acc["content"]) or {}
 
         def translate(self, chat_id, root, stop=None):
             """Translate one reply (a bot turn, keyed by its first message) and keep it with that message. True when done."""
-            stop = stop or self.engine.stop
+            stop = stop or self.halt
             if not self.wanted(chat_id):
                 return False
             item = next((it for it in self.engine.display(chat_id, 200)["items"] if it["kind"] == "bot" and it["root"] == root), None)
@@ -9556,7 +10700,8 @@ def _(hashlib, os, re, thinking_kwargs, threading, time):
 
         def word_order(self, chat_id, text, lang_label="German", stop=None):
             """Chunks of a foreign line with roles and a literal gloss, and their order in natural English and Indonesian.
-            Kept per sentence: asking again costs nothing (the background breakdown fills the same entries)."""
+            Kept per sentence: asking again costs nothing (the background breakdown fills the same entries).
+            stop: this request's own (the reader's Stop is for the reply and stays set until the next one starts)."""
             text, key = self.wo_key(text)
             if not text:
                 return None
@@ -9564,7 +10709,7 @@ def _(hashlib, os, re, thinking_kwargs, threading, time):
             if cached:
                 return cached
             c = self.prompt.ctx(chat_id)
-            got = self._ask_json(c, WORD_ORDER.format(lang=lang_label, text=text), 2500, stop or self.engine.stop, temperature=0.3)
+            got = self._ask_json(c, WORD_ORDER.format(lang=lang_label, text=text), 2500, stop or self.halt, temperature=0.3)
             data = self.wo_parse(text, got)
             if not data:
                 return None
@@ -9575,7 +10720,19 @@ def _(hashlib, os, re, thinking_kwargs, threading, time):
 
 
 @app.cell(hide_code=True)
-def _(Lang, TXT, Translator, os, random, re, thinking_kwargs, threading, time):
+def _(
+    AnyEvent,
+    Lang,
+    TXT,
+    Translator,
+    os,
+    random,
+    re,
+    thinking_budget,
+    thinking_kwargs,
+    threading,
+    time,
+):
     import difflib
 
     LEARN_ID_STYLE = ("Indonesian means everyday street Indonesian, the way people really talk (nggak, udah, gimana, aja, banget, "
@@ -9674,6 +10831,10 @@ def _(Lang, TXT, Translator, os, random, re, thinking_kwargs, threading, time):
     {text}"""
 
 
+    class LearnError(RuntimeError):
+        """A learning task failed in a way the reader is told as it is (not as "nothing to practice with")."""
+
+
     class Learner:
         """The trilingual learning pack: the reader is Indonesian and learns German and English from the story.
         On request: corrections of the player's foreign lines, help writing a line, one sentence for every subject, a
@@ -9687,6 +10848,8 @@ def _(Lang, TXT, Translator, os, random, re, thinking_kwargs, threading, time):
         AUTO_DEPTH = 3  # how many of the newest replies are studied without being asked
         BATCH = 8       # German sentences per breakdown request
         MAX_WORDS = 8   # new words per reply
+        NEW_CAP = 20    # new cards a day from the background (chat setting learn_new_cap): each one is due at once
+        WAIT_LIMIT = 1800  # seconds a correction waits for the model before it is marked failed
         SKILLS = ("listen", "speak", "read", "write")
         SKILL_SEED = {"en": 50}  # the reader already follows English narration; others start at Lang.DEFAULT_BASE
         SUBJECTS = ("ich", "du", "er", "sie (she)", "es", "wir", "ihr", "sie (they)", "Sie")
@@ -9830,23 +10993,25 @@ def _(Lang, TXT, Translator, os, random, re, thinking_kwargs, threading, time):
             return f"„{t}“" if lang == "de" else f'"{t}"'
 
         @staticmethod
-        def _sqlite_lower(s):
-            return "".join(ch.lower() if "A" <= ch <= "Z" else ch for ch in s)
+        def term_key(term):
+            """A card's term as compared for duplicates: without a leading article, case and spacing ignored. Unicode-aware
+            (SQLite's lower() only knows A-Z, so "Über" and "über" would be two cards)."""
+            t = re.sub(r"\s+", " ", str(term or "")).strip()
+            return re.sub(r"^(der|die|das)\s+", "", t, flags=re.I).casefold()
 
         def _known(self, term):
-            """A card for this term exists (a noun counts with or without its article)."""
-            base = re.sub(r"^(der|die|das)\s+", "", term.strip(), flags=re.I)
-            forms = list(dict.fromkeys(self._sqlite_lower(x) for x in [term.strip(), base] + [f"{a} {base}" for a in
-                                                                                              ("der", "die", "das")]))
-            return bool(self.store.one(f"SELECT id FROM vocab WHERE lower(term) IN ({','.join('?' * len(forms))})", forms))
+            """A card for this term exists (a noun counts with or without its article, in any case)."""
+            want = self.term_key(term)
+            return bool(want) and any(self.term_key(r["term"]) == want for r in self.store.q("SELECT term FROM vocab"))
 
         # ---------- the model ----------
 
         def _ask_json(self, c, text, max_tokens, stop, temperature=0.4):
             msgs = [{"role": "system", "content": self.SYSTEM}, {"role": "user", "content": text}]
+            # a preset that cannot turn thinking off reasons first: its budget comes on top, or the answer would be empty
             acc = self.llm.complete(msgs, kwargs=thinking_kwargs(c["preset"], "off"),
-                                    sampling={"temperature": temperature, "top_p": 0.95}, max_tokens=max_tokens,
-                                    stop=stop or self.halt)
+                                    sampling={"temperature": temperature, "top_p": 0.95},
+                                    max_tokens=max_tokens + thinking_budget(c["preset"], "off"), stop=stop or self.halt)
             return self.engine._json(acc["content"]) or {}
 
         def _ctx(self, chat_id):
@@ -9942,19 +11107,64 @@ def _(Lang, TXT, Translator, os, random, re, thinking_kwargs, threading, time):
                 return
             threading.Thread(target=self._correct_quietly, args=(chat_id, uid), daemon=True).start()
 
-        def _correct_quietly(self, chat_id, uid):
+        @staticmethod
+        def _typed(m):
+            return (m.get("meta") or {}).get("typed", m["content"])
+
+        def _correct_quietly(self, chat_id, uid, delay=0.3):
             # The model servers run one request at a time (and llama.cpp keeps one cached prompt): the reply goes first,
             # the check right after it, so it neither delays the reply nor pushes the story's prompt out of the cache.
-            end = time.time() + 1800
-            time.sleep(0.3)
-            while self.engine.busy and not self.dead and time.time() < end:
-                time.sleep(0.5)
-            if self.dead:
+            # It takes the background slot like all background work: a new turn cancels it (it runs again after that
+            # turn) and loading a database waits for it.
+            m = self.store.msg(uid)
+            if not m or m["role"] != "user":
                 return
-            try:
-                self.correct(chat_id, uid)
-            except Exception:
-                pass
+            want = self._typed(m)  # what is checked: after a database load the same id is another message
+            e = self.engine
+            end = time.time() + self.WAIT_LIMIT
+            time.sleep(delay)
+            while not self.dead and not e.dead:
+                if time.time() > end:
+                    self._correction_failed(chat_id, uid, want, "The model was busy for too long. Try again.")
+                    return
+                if e.busy or e.importing or not e.try_bg():
+                    time.sleep(0.5)
+                    continue
+                stop = AnyEvent(e.bg_cancel, self.halt)
+                try:
+                    self.correct(chat_id, uid, stop=stop, expect=want)
+                    if not stop.is_set():
+                        return  # stored, noted as failed, or nothing to check
+                except Exception as ex:
+                    if not stop.is_set():
+                        self._correction_failed(chat_id, uid, want, f"The check failed ({type(ex).__name__}: {str(ex)[:120]}).")
+                        return
+                finally:
+                    e.end_bg()
+                time.sleep(0.5)  # cancelled by a new turn or a database load: again once it is over
+
+        def retry_correction(self, chat_id, uid):
+            """The reader asks again for a correction that failed: the error goes, the check runs in the background."""
+            m = self.store.msg(uid)
+            if not m or m["role"] != "user" or m["chat_id"] != chat_id:
+                raise LearnError("That message is no longer there.")
+            if not self.foreign_part(self._typed(m))[0]:
+                raise LearnError("There is no German or English in that message to check.")
+            with self.store.lock:
+                m = self.store.msg(uid)
+                meta = {k: v for k, v in (m.get("meta") or {}).items() if k != "correction_error"}
+                self.store.update_message(uid, meta=meta)
+            self.engine.emit("history", chat_id)
+            threading.Thread(target=self._correct_quietly, args=(chat_id, uid, 0), daemon=True).start()
+
+        def _correction_failed(self, chat_id, uid, typed, error):
+            """The check of this message failed: the page offers to try again."""
+            with self.store.lock:
+                m = self.store.msg(uid)
+                if not m or m["chat_id"] != chat_id or self._typed(m) != typed or (m.get("meta") or {}).get("correction"):
+                    return
+                self.store.update_message(uid, meta={**(m.get("meta") or {}), "correction_error": str(error)[:300]})
+            self.engine.emit("history", chat_id)
 
         def _correction(self, lang, original, got):
             """The correction shape from a model answer; None when the answer has no correction."""
@@ -9974,29 +11184,39 @@ def _(Lang, TXT, Translator, os, random, re, thinking_kwargs, threading, time):
                     "natural_id": str(got.get("natural_id") or "").strip(), "why": why[:8],
                     "diff": self.diff(original, corrected)}
 
-        def correct(self, chat_id, uid, stop=None):
+        def correct(self, chat_id, uid, stop=None, expect=None):
             """Check the German or English of one player message; kept in its meta "correction". A correction with
-            mistakes adds a mistake card. Writing points: +2 when it was right, +1 when it had mistakes."""
+            mistakes adds a mistake card. Writing points: +2 when it was right, +1 when it had mistakes.
+            An unusable answer is noted as "correction_error" (the page offers to try again); a stopped one is not.
+            expect: the text the caller means (the message must still say it)."""
             m = self.store.msg(uid)
-            if not m or m["role"] != "user":
+            if not m or m["role"] != "user" or m["chat_id"] != chat_id:
                 return None
-            typed = (m.get("meta") or {}).get("typed", m["content"])
+            typed = self._typed(m)
+            if expect is not None and typed != expect:
+                return None
             lang, original, langs = self.foreign_part(typed)
             if not lang:
                 return None
+            stop = stop or self.halt
             c = self.prompt.ctx(chat_id)
             names = " and ".join(Lang.LABEL.get(x, x) for x in langs)
             prompt = LEARN_CORRECT.format(level=self.level(chat_id, lang, c), lang=Lang.LABEL[lang], langs=names, text=original,
                                           tr_rule='always "" (empty).' if lang == "en" else 'the English of "natural".',
                                           id_style=LEARN_ID_STYLE)
-            data = self._correction(lang, original, self._ask_json(c, prompt, 1500 + len(original) // 2, stop, temperature=0.2))
-            if not data or self.dead:
+            got = self._ask_json(c, prompt, 1500 + len(original) // 2, stop, temperature=0.2)
+            if self.dead or stop.is_set():
+                return None  # cancelled, not failed: done again later
+            data = self._correction(lang, original, got)
+            if not data:
+                self._correction_failed(chat_id, uid, typed, "The model gave no usable correction. Try again.")
                 return None
             with self.store.lock:  # read and write at once: the reply being written stores its note on the same message
                 m = self.store.msg(uid)
-                if not m:
-                    return None
-                self.store.update_message(uid, meta={**(m.get("meta") or {}), "correction": data})
+                if not m or m["chat_id"] != chat_id or self._typed(m) != typed:
+                    return None  # deleted, or the id is another message now (a database was loaded)
+                meta = {k: v for k, v in (m.get("meta") or {}).items() if k != "correction_error"}
+                self.store.update_message(uid, meta={**meta, "correction": data})
             self.skill_add(lang, "write", 2 if data["ok"] else 1, chat_id)
             if not data["ok"]:
                 self.engine.vocab_add(original[:500], data["corrected"], "; ".join(data["why"]), data["natural"], lang, "mistake")
@@ -10139,8 +11359,8 @@ def _(Lang, TXT, Translator, os, random, re, thinking_kwargs, threading, time):
             ref = random.choice(fresh[:8])[0]
             self._recent = (self._recent + [ref])[-20:]
             mean = self.meanings(c, [ref], stop)[0]
-            if not mean["id"]:
-                return None
+            if not mean["id"]:  # there is a line, the model gave no meaning for it: a failure, not "nothing to practice"
+                raise LearnError("Couldn't get the meaning of a story line from the model. Try again.")
             return {"lang": lang, "prompt_id": mean["id"], "ref": ref, "source": "story"}
 
         def challenge_check(self, chat_id, answer, ref, lang, prompt_id="", stop=None):
@@ -10281,9 +11501,7 @@ def _(Lang, TXT, Translator, os, random, re, thinking_kwargs, threading, time):
                     nouns, words = got
                     changed = self._save_part(root, "de", h, nouns=nouns) or changed
                     if chat["settings"].get("learn_vocab", True):
-                        for w in words:
-                            if not self._known(w["lemma"]):
-                                self.engine.vocab_add(w["lemma"], w["id"], w["en"], w["example"], "de", "word")
+                        self._add_words(chat, words)
             if "en" in parts and not stop.is_set():
                 hard = self._hard_words(c, self.english_text(content, assume), stop)
                 if hard is None:
@@ -10295,6 +11513,34 @@ def _(Lang, TXT, Translator, os, random, re, thinking_kwargs, threading, time):
             if not ok and not stop.is_set():
                 self._tries[(root, h)] = self._tries.get((root, h), 0) + 1
             return ok and not stop.is_set()
+
+        def new_cap(self, chat):
+            """How many new cards the background may add a day (chat setting learn_new_cap; 0 adds none)."""
+            try:
+                return max(0, int(((chat or {}).get("settings") or {}).get("learn_new_cap", self.NEW_CAP)))
+            except (TypeError, ValueError):
+                return self.NEW_CAP
+
+        def _add_words(self, chat, words):
+            """New words of a reply as cards, within the day's cap: every new card is due at once, so a long reading
+            session would otherwise bury the reader in reviews."""
+            day = time.strftime("%Y-%m-%d")
+            with self.store.lock:
+                row = self.store.meta_get("learn_new_day") or {}
+                used = int(row.get("n") or 0) if row.get("day") == day else 0
+            room, added = self.new_cap(chat) - used, 0
+            for w in words:
+                if added >= room:
+                    break
+                if not self._known(w["lemma"]) and self.engine.vocab_add(w["lemma"], w["id"], w["en"], w["example"], "de",
+                                                                           "word"):
+                    added += 1
+            if added:
+                with self.store.lock:
+                    row = self.store.meta_get("learn_new_day") or {}
+                    used = int(row.get("n") or 0) if row.get("day") == day else 0
+                    self.store.meta_set("learn_new_day", {"day": day, "n": used + added})
+            return added
 
         def _breakdown(self, chat_id, c, lines, stop):
             """One request per BATCH sentences for all German lines of a reply. Every sentence is kept as a word-order
@@ -10375,7 +11621,7 @@ def _(Lang, TXT, Translator, os, random, re, thinking_kwargs, threading, time):
                     out.append({"word": w, "id": mean})
             return out[:8]
 
-    return (Learner,)
+    return LearnError, Learner
 
 
 @app.cell(hide_code=True)
@@ -10540,27 +11786,33 @@ def _():
       return DOMPurify.sanitize(out.join(""), { ADD_ATTR: ["target"], FORBID_ATTR: ["style"] });
     }
 
-    // Scroll that only follows new content while the user has not scrolled away.
+    // Scroll that only follows new content while the user has not scrolled away. Any scroll this code did not make
+    // (wheel, touch, keys, the scrollbar, Tab focus, find in page, a selection drag) that leaves the bottom stops the
+    // following; coming back to the bottom starts it again.
     function follower(box, onState) {
-      let follow = true, programmatic = false;
+      let follow = true, mine = -1;  // mine: where our own last scroll put the box (its scroll event is not the user's)
       const atBottom = (gap = 8) => box.scrollHeight - box.scrollTop - box.clientHeight <= gap;
       const leave = () => { if (follow) { follow = false; onState && onState(false); } };
+      const to = (top) => { box.scrollTop = top; mine = box.scrollTop; };
       box.addEventListener("wheel", (e) => { if (e.deltaY < 0) leave(); }, { passive: true });
       box.addEventListener("touchmove", leave, { passive: true });
       box.addEventListener("keydown", (e) => { if (["PageUp", "ArrowUp", "Home"].includes(e.key)) leave(); });
       box.addEventListener("pointerdown", (e) => { if (e.offsetX > box.clientWidth) leave(); });
       box.addEventListener("scroll", () => {
-        if (programmatic) { programmatic = false; return; }
+        const ours = mine >= 0 && Math.abs(box.scrollTop - mine) <= 2;
+        mine = -1;
+        if (ours) return;
         if (atBottom()) { if (!follow) { follow = true; onState && onState(true); } }
+        else leave();
       }, { passive: true });
       return {
         get following() { return follow; },
         stick() {
           if (!follow) return;
           const target = box.scrollHeight - box.clientHeight;
-          if (Math.abs(target - box.scrollTop) > 1) { programmatic = true; box.scrollTop = target; }
+          if (Math.abs(target - box.scrollTop) > 1) to(target);
         },
-        jump() { follow = true; onState && onState(true); programmatic = true; box.scrollTop = box.scrollHeight; },
+        jump() { follow = true; onState && onState(true); to(box.scrollHeight); },
         release() { leave(); },
       };
     }
@@ -10736,6 +11988,7 @@ def _():
         </div>
         <div class="qr-world" hidden></div>
         <div class="qr-composer">
+          <div class="qr-conn" hidden role="status"></div>
           <div class="qr-notice" hidden></div>
           <div class="qr-speaker-bar" hidden></div>
           <div class="qr-pending" hidden></div>
@@ -10744,7 +11997,7 @@ def _():
           <form class="qr-form">
             <button type="button" class="qr-icon" data-act="attach" title="Attach files" aria-label="Attach files">${icon("clip")}</button>
             <button type="button" class="qr-icon" data-act="impersonate" title="Draft my reply (impersonate)" aria-label="Draft my reply (impersonate)">${icon("wand")}</button>
-            <textarea class="qr-input" rows="1" aria-label="Message" placeholder="Send a message · Enter to send · Shift+Enter for a new line · /ooc /note /chapter /remember /studio"></textarea>
+            <textarea class="qr-input" rows="1" dir="auto" aria-label="Message" placeholder="Send a message · Enter to send · Shift+Enter for a new line · /ooc /note /chapter /remember /studio"></textarea>
             <button type="button" class="qr-note-chip" data-act="open-tab" data-tab="chat" hidden></button>
             <button type="button" class="qr-icon qr-hw-btn" data-act="help-write" title="Help me write: turn your draft into German or English" aria-label="Help me write">${icon("pen")}</button>
             <button type="button" class="qr-icon qr-mic" data-act="dictate" title="Dictate" aria-label="Dictate" aria-pressed="false">${icon("mic")}</button>
@@ -10757,7 +12010,7 @@ def _():
         <div class="qr-drawer-head"><div class="qr-tabs"></div><button class="qr-icon" data-act="close-drawer" aria-label="Close">${icon("x")}</button></div>
         <div class="qr-drawer-body"></div>
       </aside>
-      <div class="qr-modal" hidden><div class="qr-modal-box"><div class="qr-modal-head"><span class="qr-modal-title"></span>
+      <div class="qr-modal" hidden><div class="qr-modal-box" role="dialog" aria-modal="true"><div class="qr-modal-head"><span class="qr-modal-title"></span>
         <button class="qr-icon" data-act="close-modal" aria-label="Close">${icon("x")}</button></div><div class="qr-modal-body"></div></div></div>
       <div class="qr-toasts"></div>
       <input type="file" class="qr-file-db" accept=".sqlite,.db" hidden>
@@ -10768,12 +12021,16 @@ def _():
       const $ = (q) => el.querySelector(q);
       const scroll = $(".qr-scroll"), list = $(".qr-list"), liveBox = $(".qr-live"), input = $(".qr-input");
       const drawer = $(".qr-drawer"), dbody = $(".qr-drawer-body"), modal = $(".qr-modal");
-      const state = { tab: "chat", pending: [], open: new Set(), trOpen: new Set(), trAsked: new Set(), cardView: null, learn: false, studioCard: null, libFilter: "",
+      // trAsked: the reply version (root → root:content hash) whose translation was asked for; trFail: when it last failed
+      const state = { tab: "chat", pending: [], open: new Set(), trOpen: new Set(), trAsked: new Map(), trFail: new Map(), cardView: null, learn: false, studioCard: null, libFilter: "",
         cards: new Map(),
         // learning: settings changed here before the server echoes them, lines heard (listen first), cloze answers, word
-        // orders by line, the open line card, deck filter, challenge, session, skills, writing help, recorder, voices
-        setOv: {}, heard: new Set(), cloze: new Map(), wo: new Map(), woAsk: new Map(), lc: null, deckKind: "all", ch: null, sess: null,
-        skills: null, hw: null, rec: null, sttWait: new Map(), noVoice: new Set(), playing: null, pitches: new Map(), lsig: "" };
+        // orders by line (asked when, failed why), the open line card, deck filter, challenge, session, skills, writing
+        // help, recorder, voices
+        setOv: {}, heard: new Set(), cloze: new Map(), wo: new Map(), woAsk: new Map(), woErr: new Map(), lc: null, deckKind: "all", ch: null, sess: null,
+        skills: null, hw: null, rec: null, sttWait: new Map(), noVoice: new Set(), playing: null, pitches: new Map(), lsig: "",
+        // the latest request id per answer kind, modals waiting for the one holding input to close, dictation generation
+        req: {}, modalQueue: [], dictGen: 0, guards: new Map() };
       const rootActive = () => el.getRootNode().activeElement || document.activeElement;
       const els = new Map();
       const fol = follower(scroll, (on) => { $(".qr-jump").hidden = on; });
@@ -10782,30 +12039,74 @@ def _():
 
       // Commands carry a sequence number and stay in the outbox until Python acknowledges them. The command traitlet is
       // synced as a value and marimo merges updates that queue up while the kernel is busy (only the last arrives), so
-      // every message repeats all unacknowledged commands; Python skips the ones it already ran.
+      // every message repeats all unacknowledged commands before its last one; Python skips the ones it already ran.
+      // A big command (attachments, a database, a recording) ends its message: the commands after it wait for its ack
+      // instead of carrying its payload again each. A message without an answer is sent again after a while.
       const sid = Math.random().toString(36).slice(2) + Date.now().toString(36);
-      let unacked = [], seq = 0, flushTimer = 0;
-      const flush = () => {
+      const BIG = 64 * 1024;
+      const sizeOf = (v) => (typeof v === "string" ? v.length : Array.isArray(v) ? v.reduce((n, x) => n + sizeOf(x), 0)
+        : v && typeof v === "object" ? Object.values(v).reduce((n, x) => n + sizeOf(x), 0) : 8);
+      let outbox = [], seq = 0, flushTimer = 0, retryTimer = 0, retryMs = 0, connTimer = 0;
+      const acked = new Set();  // run on every ack with its sequence number
+      const flush = (retry = false) => {
         flushTimer = 0;
-        if (!unacked.length) return;
-        model.set("command", { n: Date.now() + Math.random(), sid, batch: unacked.slice() });
-        model.save_changes();
+        if (outbox.length) {
+          const b = outbox.findIndex((o) => o.big);
+          const head = b < 0 ? outbox : outbox.slice(0, b + 1);
+          if (retry || head.some((o) => !o.sent)) {
+            head.forEach((o) => { o.sent = true; });
+            model.set("command", { n: Date.now() + Math.random(), sid, batch: head.map((o) => o.cmd) });
+            model.save_changes();
+          }
+        }
+        armRetry();
       };
+      function armRetry() {
+        if (!outbox.length) { clearTimeout(retryTimer); retryTimer = 0; retryMs = 0; return; }
+        if (retryTimer) return;
+        retryMs = retryMs ? Math.min(retryMs * 2, 120000) : outbox.some((o) => o.big && o.sent) ? 30000 : 8000;
+        retryTimer = setTimeout(() => { retryTimer = 0; flush(true); }, retryMs);
+      }
+      // No answer for a while (connection lost, or the kernel busy with a long task): say so above the message box.
+      function syncConn() {
+        const box = $(".qr-conn");
+        const age = outbox.length ? Date.now() - outbox[0].t : 0;
+        if (box) {
+          box.hidden = age < 6000;
+          if (!box.hidden) box.innerHTML = `${icon("warn")}<span>No answer from the notebook for ${Math.round(age / 1000)} s (connection lost, or a long task running). What you did last goes through when it answers.</span>`;
+        }
+        if (outbox.length && !connTimer) connTimer = setInterval(syncConn, 1000);
+        if (!outbox.length && connTimer) { clearInterval(connTimer); connTimer = 0; }
+      }
+      // returns the command's sequence number (its ack says when Python ran it)
       const send = (action, extra = {}) => {
-        unacked.push({ action, ...extra, _seq: ++seq });
+        const cmd = { action, ...extra, _seq: ++seq };
+        outbox.push({ cmd, big: sizeOf(extra) > BIG, sent: false, t: Date.now() });
         if (!flushTimer) flushTimer = setTimeout(flush, 0);
+        syncConn();
+        return cmd._seq;
       };
       model.on("change:ack", () => {
         const a = model.get("ack") || {};
-        if (a.sid === sid) unacked = unacked.filter((c) => c._seq > a.seq);
+        if (a.sid !== sid) return;
+        outbox = outbox.filter((o) => o.cmd._seq > a.seq);
+        clearTimeout(retryTimer); retryTimer = 0; retryMs = 0;
+        if (outbox.length) outbox[0].t = Math.max(outbox[0].t, Date.now() - 1000);  // the notebook answers: count afresh
+        flush();
+        syncConn();
+        for (const fn of [...acked]) fn(a.seq);
       });
+      // A learning request carries a request id (random start: another tab's ids differ); only the answer to the latest
+      // request of its kind is shown. kind: the aux kind the answer comes back as.
+      let reqN = Math.floor(Math.random() * 1e9);
+      const ask = (action, kind, payload = {}) => { const req = ++reqN; state.req[kind] = req; send(action, { ...payload, req }); return req; };
       // Redrawing a drawer section: while a field in it has focus the redraw waits until focus leaves the section
       // (redrawing under the cursor breaks typing and the phone keyboard). With keep, text typed and not saved yet stays.
       const TEXT_FIELDS = "input:not([type]), input[type=text], textarea";
       const fieldKey = (n) => {
         const row = n.closest("[data-kid],[data-tid],[data-pid],[data-sec],[data-entry]");
         const id = row ? ["kid", "tid", "pid", "sec", "entry"].map((k) => row.dataset[k] ?? "").join("/") : "";
-        return `${id}|${n.className}|${n.dataset.field || ""}`;
+        return `${id}|${n.className}|${n.dataset.field || ""}|${n.dataset.set || ""}|${"system" in n.dataset ? "system" : ""}`;
       };
       const waiting = new Set();
       const redraw = (box, html, keep = false) => {
@@ -10841,12 +12142,82 @@ def _():
         $(".qr-toasts").appendChild(t);
         setTimeout(() => t.remove(), long ? 12000 : 4500);
       };
-      const openModal = (title, html, wizard = false) => { state.wizard = wizard; $(".qr-modal-title").textContent = title; $(".qr-modal-body").innerHTML = html; modal.hidden = false; };
-      const closeModal = () => {
-        state.wizard = false; state.sess = null;
-        if (state.rec && state.rec.box && modal.contains(state.rec.box)) stopRec(true);  // a shadow recording in the modal ends with it
-        modal.hidden = true; $(".qr-modal-body").innerHTML = "";
+      // A failed request: the server may have said so in a toast already; otherwise say it here.
+      const failToast = (text) => { if (!(state.srvToast && Date.now() - state.srvToast < 1500)) toast(text, "warn"); };
+      // Once per key within ms (a double click sends one command).
+      const guard = (key, ms = 2500) => {
+        const now = Date.now();
+        if ((state.guards.get(key) || 0) > now) return false;
+        state.guards.set(key, now + ms);
+        return true;
       };
+      const BUSY_HINT = "Wait for the reply to finish or click Stop first.";
+
+      // ---------- modal ----------
+      // A modal that holds input (typed text, a recording, a session under way, an edit being saved) is not replaced by a
+      // late answer: the answer opens once that modal closes. Escape, the backdrop and the close button ask before typed
+      // text is lost. Focus moves into the modal, stays inside it while it is open, and goes back where it was.
+      const modalBox = $(".qr-modal-box"), modalBody = $(".qr-modal-body");
+      const FOCUSABLE = 'button:not([disabled]), [href], input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';
+      const modalDirty = () => !modal.hidden && [...modalBody.querySelectorAll("input:not(.qr-cmp), textarea, select")].some((n) =>
+        (n.type === "checkbox" || n.type === "radio" ? n.checked !== n.defaultChecked
+          : n.tagName === "SELECT" ? [...n.options].some((o) => o.selected !== o.defaultSelected) : n.value !== n.defaultValue));
+      const recInModal = () => (!!(state.rec && state.rec.box && modal.contains(state.rec.box))
+        || [...state.sttWait.values()].some((w) => w.box && modal.contains(w.box)));
+      const modalHeld = () => !modal.hidden && (modalDirty() || recInModal() || !!state.editSave || !!(state.sess && state.sess.steps[state.sess.i]));
+      // what the modal on screen holds ends with it: its recording, the wait for its text, a save in flight, the session
+      function leaveModal(keepSess) {
+        if (state.rec && state.rec.box && modal.contains(state.rec.box)) stopRec(true);
+        for (const [k, w] of [...state.sttWait]) if (w.box && modal.contains(w.box)) { clearTimeout(w.timer); state.sttWait.delete(k); }
+        state.editSave = null;
+        if (!keepSess) state.sess = null;
+      }
+      function focusModal() {
+        const n = modalBody.querySelector("textarea, input:not([type=checkbox]):not([type=hidden]), select") || modalBody.querySelector(FOCUSABLE)
+          || modalBox.querySelector('[data-act="close-modal"]');
+        if (n) n.focus({ preventScroll: true });
+      }
+      // opts: wizard (the story wizard), kind "session" (a step of the running session)
+      const openModal = (title, html, opts = {}) => {
+        if (modal.hidden) state.modalReturn = rootActive();
+        else leaveModal(opts.kind === "session");
+        state.wizard = !!opts.wizard;
+        $(".qr-modal-title").textContent = title;
+        modalBox.setAttribute("aria-label", title);
+        modalBody.innerHTML = html;
+        modal.hidden = false;
+        if (!modal.contains(rootActive())) focusModal();
+      };
+      const closeModal = () => {
+        leaveModal(false);
+        state.wizard = false;
+        modal.hidden = true; modalBody.innerHTML = "";
+        const back = state.modalReturn;
+        state.modalReturn = null;
+        const next = state.modalQueue.shift();
+        if (next) { next.open(); if (!modal.hidden) { state.modalReturn = back; return; } }
+        if (back && back.isConnected && typeof back.focus === "function") back.focus({ preventScroll: true });
+      };
+      // the user closes it (Escape, backdrop, close button): typed text is only dropped after a yes
+      const askCloseModal = () => {
+        if (modalDirty() && !confirm("Discard what you typed in this window?")) return;
+        closeModal();
+      };
+      // the edit is acknowledged: close, unless the server refused it (its toast arrives before the ack)
+      acked.add((s) => {
+        const p = state.editSave;
+        if (!p || s < p.seq) return;
+        state.editSave = null;
+        if (!p.refused) { closeModal(); return; }
+        p.btn.disabled = false; p.btn.textContent = "Save";
+        if (p.hint) { p.hint.hidden = false; p.hint.querySelector("span").textContent = `${p.refused} Your text stays here.`; }
+      });
+      // An answer that opens a modal: now, or after the modal that holds input closes (newest of a kind kept).
+      function showLate(title, open) {
+        if (!modalHeld()) { open(); return; }
+        state.modalQueue = state.modalQueue.filter((x) => x.title !== title).concat([{ title, open }]).slice(-3);
+        toast(`${title} is ready. It opens when you close this window.`);
+      }
       // Chat settings as the server has them, with the ones changed here applied until the server answers.
       const sets = () => ({ ...(get("chat").settings || {}), ...state.setOv });
       // Preferences of this browser only (not chat settings): the line card, the dictation language.
@@ -10877,12 +12248,13 @@ def _():
           if (q && !c.title.toLowerCase().includes(q) && !(c.story_title || "").toLowerCase().includes(q)) continue;
           (c.kind === "rp" || c.kind === "group" ? groups.Stories : c.kind === "studio" ? groups.Studio : groups.Chat).push(c);
         }
+        // each row opens with its own button, so the list works with Tab and Enter too
         $(".qr-chats").innerHTML = Object.entries(groups).filter(([, v]) => v.length).map(([g, v]) => `
           <div class="qr-group">${g}</div>
-          ${v.map((c) => `<div class="qr-chat ${c.id === cur ? "on" : ""}" data-chat="${c.id}">
-            ${icon(KIND_ICON[c.kind] || "chat")}<span class="qr-chat-t" title="${esc(c.title)}">${esc(c.title)}</span>
-            <button class="qr-icon qr-xs" data-act="rename-chat" data-id="${c.id}" title="Rename">${icon("edit")}</button>
-            <button class="qr-icon qr-xs" data-act="delete-chat" data-id="${c.id}" title="Delete">${icon("trash")}</button></div>`).join("")}`).join("")
+          ${v.map((c) => `<div class="qr-chat ${c.id === cur ? "on" : ""}" data-chat="${Number(c.id)}">
+            <button type="button" class="qr-chat-open" data-act="select-chat" data-id="${Number(c.id)}" ${c.id === cur ? 'aria-current="true"' : ""}>${icon(KIND_ICON[c.kind] || "chat")}<span class="qr-chat-t" title="${esc(c.title)}" dir="auto">${esc(c.title)}</span></button>
+            <button class="qr-icon qr-xs" data-act="rename-chat" data-id="${Number(c.id)}" title="Rename" aria-label="Rename ${esc(c.title)}">${icon("edit")}</button>
+            <button class="qr-icon qr-xs" data-act="delete-chat" data-id="${Number(c.id)}" title="Delete" aria-label="Delete ${esc(c.title)}">${icon("trash")}</button></div>`).join("")}`).join("")
           || `<div class="qr-muted qr-pad">No chats yet.</div>`;
       }
       function renderBackup() {
@@ -10988,11 +12360,16 @@ def _():
       function paraHTML(it) {
         const tr = it.tr_id || null;
         return it.content.split(/\n\s*\n/).map((s) => s.trim()).filter(Boolean).map((p, i) =>
-          `<div class="qr-para">${speakers(md(p, state.learn))}${tr && tr[i] ? `<div class="qr-trid" lang="id">${esc(tr[i])}</div>` : ""}</div>`).join("");
+          `<div class="qr-para" dir="auto">${speakers(md(p, state.learn))}${tr && tr[i] ? `<div class="qr-trid" lang="id" dir="auto">${esc(tr[i])}</div>` : ""}</div>`).join("");
       }
+      // Asked once per version of a reply: Continue or an edit changes the text (and the server drops the old version),
+      // so the new text is asked for again. After a failure pointing at it waits a minute; the button asks at once.
       function askTr(root, loud) {
-        if (state.trAsked.has(root)) return;
-        state.trAsked.add(root);
+        const it = ((model.get("history") || {}).items || []).find((x) => x.kind === "bot" && x.root === root);
+        const key = `${root}:${hashStr(it ? it.content : "")}`;
+        if (state.trAsked.get(root) === key) return;
+        if (!loud && Date.now() - (state.trFail.get(root) || 0) < 60000) return;
+        state.trAsked.set(root, key);
         send("translate", { mid: root });
         if (loud) toast("Translating into Indonesian…");
       }
@@ -11102,7 +12479,7 @@ def _():
             + (it.notes || []).map((n) => `<span class="qr-att warn">${esc(n)}</span>`).join("");
           return `${chap}<div class="qr-msg qr-user ${it.ooc ? "ooc" : ""} ${it.pinned ? "pinned" : ""}" data-id="${it.id}">
             ${atts ? `<div class="qr-atts">${atts}</div>` : ""}
-            <div class="qr-bubble">${it.ooc ? '<span class="qr-ooc">OOC</span>' : ""}${esc(it.content).replace(/\n/g, "<br>")}</div>
+            <div class="qr-bubble" dir="auto">${it.ooc ? '<span class="qr-ooc">OOC</span>' : ""}${esc(it.content).replace(/\n/g, "<br>")}</div>
             ${corrHTML(it)}${actionsBar(it)}</div>`;
         }
         const k = `m${it.root}`;
@@ -11118,7 +12495,7 @@ def _():
         return `${chap}<div class="qr-msg qr-bot ${it.ooc ? "ooc" : ""} ${it.pinned ? "pinned" : ""} ${state.trOpen.has(it.root) ? "tr-open" : ""}" data-id="${it.id}" data-root="${it.root}">
           ${think}${toolChips(it.tools, k)}
           ${dice ? `<div class="qr-dices">${dice}</div>` : ""}
-          <div class="qr-md">${it.ooc ? '<span class="qr-ooc">OOC</span>' : ""}${storyChat() && !it.ooc ? paraHTML(it) : speakers(md(it.content, state.learn))}</div>
+          <div class="qr-md" dir="auto">${it.ooc ? '<span class="qr-ooc">OOC</span>' : ""}${storyChat() && !it.ooc ? paraHTML(it) : speakers(md(it.content, state.learn))}</div>
           ${it.partial ? `<div class="qr-partial">${icon("warn")}Reply cut off. <button class="qr-btn qr-sm" data-act="continue" data-id="${it.id}">Continue</button></div>` : ""}
           ${it.error ? `<div class="qr-error">${esc(it.error)}</div>` : ""}
           ${flags ? `<div class="qr-flags">${flags}<button class="qr-btn qr-sm" data-act="reroll" data-id="${it.id}">${icon("refresh")}Regenerate</button></div>` : ""}
@@ -11171,6 +12548,7 @@ def _():
           const n = [...list.querySelectorAll("input.cz")].find((x) => x.dataset.k === czKey);
           if (n && n !== fa) { n.focus(); try { n.setSelectionRange(czPos, czPos); } catch (e) { /* not a text field */ } }
         }
+        syncBusyBtns();
         reanchorCard();
         fol.stick();
       }
@@ -11183,7 +12561,7 @@ def _():
         $(".qr-empty").hidden = true;
         if (!liveParts) {
           liveBox.innerHTML = `<div class="qr-msg qr-bot qr-live-row">${thinkBlock(rpChat() ? "live-th-rp" : "live-th", "", "Thinking", true)}
-            <div class="qr-live-tools"></div><div class="qr-md"></div><div class="qr-phase qr-muted"></div>
+            <div class="qr-live-tools"></div><div class="qr-md" dir="auto"></div><div class="qr-phase qr-muted"></div>
             <div class="qr-typing"><span></span><span></span><span></span></div></div>`;
           liveParts = { think: liveBox.querySelector(".qr-think"), sum: liveBox.querySelector(".qr-think summary span"),
             count: liveBox.querySelector(".qr-think summary .qr-muted"),
@@ -11218,12 +12596,24 @@ def _():
         line.hidden = !txt;
         line.textContent = txt;
       }
+      // While a reply is written the server refuses what moves the branch or rewrites messages: those buttons look and
+      // say disabled (a click explains why) and an open Edit keeps its text.
+      const BUSY_ACTS = new Set(["edit", "reroll", "swipe", "delete", "branch", "continue"]);
+      const BUSY_SEL = [...BUSY_ACTS].map((a) => `.qr-list [data-act="${a}"]`).join(", ");
+      function syncBusyBtns() {
+        const busy = !!model.get("busy");
+        list.querySelectorAll(BUSY_SEL).forEach((b) => { if (busy) b.setAttribute("aria-disabled", "true"); else b.removeAttribute("aria-disabled"); });
+      }
       function renderBusy() {
         const busy = model.get("busy");
         const b = $(".qr-send");
         b.innerHTML = busy ? icon("stop") : icon("send");
         b.classList.toggle("stop", !!busy);
         b.setAttribute("aria-label", busy ? "Stop" : "Send");
+        el.classList.toggle("busy", !!busy);
+        syncBusyBtns();
+        const hint = modalBody.querySelector(".qr-edit-busy");
+        if (hint && !state.editSave) hint.hidden = !busy;
       }
 
       // ---------- studio pane ----------
@@ -11367,7 +12757,8 @@ def _():
         $(".qr-tabs").innerHTML = Object.keys(TAB_NAMES).map((t) => `<button class="qr-tabbtn ${t === state.tab ? "on" : ""}" data-act="tab" data-tab="${t}">${icon(TAB_ICONS[t])}${TAB_NAMES[t]}</button>`).join("");
         const fn = { chat: tabChat, story: tabStory, cards: tabCards, memory: tabMemory, model: tabModel, learn: tabLearn }[state.tab];
         if (state.tab === "cards" && state.cardView && state.formDirty === state.cardView && dbody.querySelector(".qr-card-form")) return;
-        redraw(dbody, fn, state.tab === "story" || state.tab === "learn");
+        // typed and not saved yet stays (the manual system prompt, the author's note, the story book)
+        redraw(dbody, fn, state.tab === "story" || state.tab === "learn" || state.tab === "chat");
       }
       function tabChat() {
         const c = get("chat"), s = c.settings || {}, boot = get("boot"), srv = get("server");
@@ -11403,8 +12794,8 @@ def _():
           <button class="qr-btn" data-act="export" data-fmt="md">${icon("download")}Export MD</button>
           <button class="qr-btn" data-act="export" data-fmt="html">${icon("download")}Export HTML</button>
           <button class="qr-btn" data-act="export" data-fmt="epub">${icon("download")}Export EPUB</button></div></section>
-        <details class="qr-adv"><summary>Advanced: manual system prompt</summary>
-          <textarea data-system rows="5" placeholder="Usually empty; the prompt is built from the cards.">${esc(c.system || "")}</textarea>
+        <details class="qr-adv" data-key="chat-adv" ${state.open.has("chat-adv") ? "open" : ""}><summary>Advanced: manual system prompt</summary>
+          <textarea data-system rows="5" dir="auto" placeholder="Usually empty; the prompt is built from the cards.">${esc(c.system || "")}</textarea>
           <button class="qr-btn qr-sm" data-act="save-system">Save</button></details>`;
       }
       function propsHTML() {
@@ -11713,13 +13104,16 @@ def _():
       const clozeGap = (q) => { const i = q && q.querySelector("input.cz"); return i ? i.dataset.a : ""; };
       const lfBlocked = (q) => !!sets().listen_first && !q.classList.contains("heard");
       const GENDER_ART = { m: "der", f: "die", n: "das" };
+      // A breakdown asked for less than 30 s ago is still on its way; an older one (no answer came) can be asked again.
+      const WO_WAIT = 30000;
+      const woPending = (k) => state.woAsk.has(k) && Date.now() - state.woAsk.get(k) < WO_WAIT;
+      let woTimer = 0;
       function askWo(text, explicit) {
         const k = normLine(text);
-        if (!k || state.wo.has(k)) return;
-        const t = state.woAsk.get(k);
-        if (t && Date.now() - t < 30000) return;
-        if (!explicit && sets().learn_wo === false) return;  // without the background breakdowns only a click asks the model
+        if (!k || state.wo.has(k) || woPending(k)) return;
+        if (!explicit && (sets().learn_wo === false || state.woErr.has(k))) return;  // without the background breakdowns (or after a failure) only a click asks
         state.woAsk.set(k, Date.now());
+        state.woErr.delete(k);
         send("wordorder", { text: k });
       }
       function openCard(q, pinned, focus) {
@@ -11736,7 +13130,7 @@ def _():
       }
       function focusCard() { const b = lcBox.querySelector('.qr-lc-btns button'); if (b) b.focus({ preventScroll: true }); }
       function closeCard(refocus) {
-        clearTimeout(lcTimer);
+        clearTimeout(lcTimer); clearTimeout(woTimer);
         const c = state.lc;
         state.lc = null;
         lcBox.hidden = true;
@@ -11753,16 +13147,19 @@ def _():
         const shown = gap ? c.text.replace(termRe([gap]), "____") : c.text;
         const idText = wo ? (wo.id || []).map((x) => x.text).join(" ") : "";
         const nouns = gap ? [] : [...new Map([...c.q.querySelectorAll("[data-g]")].map((n) => [n.textContent, n.dataset.g])).entries()];
+        const asking = !wo && !gap && woPending(c.text), err = state.woErr.get(c.text);
+        clearTimeout(woTimer);
+        if (asking) woTimer = setTimeout(() => { if (state.lc && state.lc.text === c.text) renderCard(); }, WO_WAIT - (Date.now() - state.woAsk.get(c.text)) + 50);
         const woPart = gap ? '<div class="qr-muted">Fill the gap first; the word order shows after that.</div>'
           : wo ? `<div class="wo-row qr-lc-chunks">${(wo.chunks || []).map((ch) => `<span class="wo-chip wo-${esc(ch.role || "other")}${ch.gender ? ` g-${esc(ch.gender)}` : ""}"><span>${esc(ch.text)}</span><small>${esc(ch.gloss || "")}${ch.article ? ` · ${esc(ch.article)}` : ""}</small></span>`).join("")}</div>
             <button type="button" class="qr-linkbtn" data-act="lc-wo-full">Full breakdown with English and Indonesian order</button>`
-          : state.woAsk.has(c.text) ? '<div class="qr-muted">Breaking the line down…</div>'
-          : `<button type="button" class="qr-btn qr-sm" data-act="lc-wo" aria-label="Show the word order">${icon("learn")}Word order</button>`;
+          : asking ? '<div class="qr-muted">Breaking the line down…</div>'
+          : `${err ? `<div class="qr-muted">${esc(err)}</div>` : ""}<button type="button" class="qr-btn qr-sm" data-act="lc-wo" aria-label="${err ? "Try the word order again" : "Show the word order"}">${icon("learn")}${err ? "Try again" : "Word order"}</button>`;
         lcBox.innerHTML = `<div class="qr-lc-head"><span class="qr-lc-de" lang="de">${esc(shown)}</span>
             <button type="button" class="qr-icon qr-xs" data-act="lc-close" title="Close" aria-label="Close">${icon("x")}</button></div>
           ${c.en ? `<div class="qr-lc-mean"><span class="qr-lc-tag">EN</span><span>${esc(c.en)}</span></div>` : ""}
           ${idText ? `<div class="qr-lc-mean"><span class="qr-lc-tag">ID</span><span lang="id">${esc(idText)}</span></div>`
-            : state.woAsk.has(c.text) ? '<div class="qr-lc-mean"><span class="qr-lc-tag">ID</span><span class="qr-muted">…</span></div>' : ""}
+            : asking ? '<div class="qr-lc-mean"><span class="qr-lc-tag">ID</span><span class="qr-muted">…</span></div>' : ""}
           ${nouns.length ? `<div class="qr-lc-nouns">${nouns.map(([w, g]) => `<span class="g-${esc(g)}">${GENDER_ART[g] || ""} ${esc(w)}</span>`).join(" · ")}</div>` : ""}
           <div class="qr-lc-wo">${woPart}</div>
           <div class="qr-lc-btns">
@@ -11830,6 +13227,8 @@ def _():
       }
       function corrHTML(it) {
         const c = it.correction;
+        if ((!c || typeof c !== "object") && it.correction_error) return `<div class="qr-corr qr-corr-err" title="${esc(it.correction_error)}">${icon("warn")}<span>Correction failed</span><span aria-hidden="true">·</span>
+          <button type="button" class="qr-linkbtn" data-act="correct" data-id="${Number(it.id)}" aria-label="Correction failed: try again">Try again</button></div>`;
         if (!c || typeof c !== "object") return "";
         const k = `corr-${it.id}`;
         const sum = c.ok ? `${icon("check")}<span>Looks right</span>`
@@ -11839,14 +13238,28 @@ def _():
       }
 
       // ---------- learning: writing help ----------
+      function askHw(t) {
+        if (state.hw) clearTimeout(state.hw.timer);
+        const hw = { loading: true, input: t };
+        hw.req = ask("help_write", "help_write", { text: t });
+        hw.timer = setTimeout(() => { if (state.hw === hw && hw.loading) { state.hw = { error: "No answer came back. Try again.", input: t }; renderHw(); } }, 90000);
+        state.hw = hw;
+        renderHw();
+      }
       function renderHw() {
         const box = $(".qr-hw"), h = state.hw;
         box.hidden = !h;
         if (!h) { box.innerHTML = ""; return; }
         const head = (lang) => `<div class="qr-hw-head"><b>${icon("pen")}Help me write</b>${lang ? `<span class="qr-muted">${LANG_NAMES[lang]}</span>` : ""}
           <button type="button" class="qr-icon qr-xs" data-act="hw-close" title="Close" aria-label="Close the writing help">${icon("x")}</button></div>`;
+        const inp = String(h.input || ""), draft = esc(inp.length > 80 ? `${inp.slice(0, 80)}…` : inp);
         if (h.loading) {
-          box.innerHTML = `${head("")}<div class="qr-muted">Writing options for “${esc(h.input.length > 80 ? `${h.input.slice(0, 80)}…` : h.input)}”…</div>`;
+          box.innerHTML = `${head("")}<div class="qr-muted">Writing options for “${draft}”…</div>`;
+          return;
+        }
+        if (h.error) {
+          box.innerHTML = `${head("")}<div class="qr-muted">${esc(h.error)}</div>
+            <div class="qr-row"><button type="button" class="qr-btn qr-sm" data-act="hw-retry" aria-label="Try the writing help again">${icon("refresh")}Try again</button></div>`;
           return;
         }
         const lang = h.lang === "en" ? "en" : "de";
@@ -11862,7 +13275,8 @@ def _():
 
       // ---------- learning: speaking (recording, dictation, shadowing) ----------
       function stopRec(cancel) { const r = state.rec; if (r) { state.rec = null; r.stop(!!cancel); } }
-      // One recording at a time. o: {lang, purpose, ref, maxMs, onState(idle|starting|rec|wait), onText(text), onPartial?}
+      // One recording at a time. o: {lang, purpose, ref, maxMs, onState(idle|starting|rec|wait), onText(text), onPartial?,
+      // onError?(message), box? (the shadow box it belongs to)}
       function record(o) {
         stopRec(true);
         return sets().stt_engine === "whisper" ? recWhisper(o) : recBrowser(o);
@@ -11898,7 +13312,7 @@ def _():
           o.onState("idle");
           if (!cancelled) o.onText(fin);
         };
-        state.rec = { purpose: o.purpose, r, stop: (cancel) => { cancelled = cancel; try { r.stop(); } catch (e) { /* already stopped */ } } };
+        state.rec = { purpose: o.purpose, box: o.box, r, stop: (cancel) => { cancelled = cancel; try { r.stop(); } catch (e) { /* already stopped */ } } };
         try { r.start(); } catch (e) {
           clearTimeout(timer); state.rec = null;
           toast(`Speech recognition did not start: ${e.message || e}`, "warn"); o.onState("idle"); return false;
@@ -11918,7 +13332,7 @@ def _():
         if (!md || !md.getUserMedia || typeof window.MediaRecorder !== "function") { toast("This browser cannot record audio.", "warn"); o.onState("idle"); return false; }
         const token = { stopped: false, cancel: false };
         let mr = null, stream = null, timer = 0;
-        const me = { purpose: o.purpose, token, stop: (cancel) => { token.stopped = true; token.cancel = cancel; if (mr && mr.state !== "inactive") mr.stop(); } };
+        const me = { purpose: o.purpose, box: o.box, token, stop: (cancel) => { token.stopped = true; token.cancel = cancel; if (mr && mr.state !== "inactive") mr.stop(); } };
         state.rec = me;
         o.onState("starting");
         try { stream = await md.getUserMedia({ audio: true }); } catch (e) {
@@ -11945,7 +13359,11 @@ def _():
           let b64 = "";
           try { b64 = await readB64(new Blob(parts, { type })); } catch (e) { toast("Could not read the recording.", "warn"); o.onState("idle"); return; }
           const key = `${o.purpose}|${o.ref || ""}`;
-          const w = { ...o, timer: setTimeout(() => { if (state.sttWait.get(key) === w) { state.sttWait.delete(key); o.onState("idle"); } }, 120000) };
+          const w = { ...o, timer: setTimeout(() => {
+            if (state.sttWait.get(key) !== w) return;
+            state.sttWait.delete(key); o.onState("idle");
+            if (o.onError) o.onError("No text came back from Whisper. Try again.");
+          }, 120000) };
           state.sttWait.set(key, w);
           send("stt", { b64, mime: type, lang: o.lang, purpose: o.purpose, ref: o.ref || "" });
         };
@@ -11954,12 +13372,20 @@ def _():
         timer = setTimeout(() => { if (mr.state !== "inactive") mr.stop(); }, o.maxMs || 15000);
         return true;
       }
+      // Whisper's answer, text or {error}: only for a recording still waiting (not sent, cancelled or timed out meanwhile).
       function sttDone(d) {
         const key = `${d.purpose}|${d.ref || ""}`, w = state.sttWait.get(key);
-        if (w) { state.sttWait.delete(key); clearTimeout(w.timer); w.onState("idle"); w.onText(String(d.text || "").trim()); return; }
-        if (d.purpose === "dictate" && d.text) insertText(String(d.text).trim());
+        if (!w) return;
+        state.sttWait.delete(key); clearTimeout(w.timer); w.onState("idle");
+        if (d.error) { if (w.onError) w.onError(String(d.error)); else failToast(String(d.error)); return; }
+        w.onText(String(d.text || "").trim());
       }
-      function insertText(t) { const cur = input.value; input.value = cur + (cur && !/\s$/.test(cur) ? " " : "") + t; grow(); }
+      // a dictation still waiting for Whisper ends without its text (the message went, or the chat changed)
+      function dropDictation() {
+        state.dictGen++;
+        const w = state.sttWait.get("dictate|");
+        if (w) { clearTimeout(w.timer); state.sttWait.delete("dictate|"); w.onState("idle"); }
+      }
       function setMic(st) {
         const m = $(".qr-mic");
         m.classList.toggle("rec", st === "rec");
@@ -11970,13 +13396,37 @@ def _():
         m.title = label;
       }
       const syncMic = () => { if (!(state.rec && state.rec.purpose === "dictate")) setMic("idle"); };
+      // Dictation goes in at the caret and afterwards only rewrites the words it put there itself: what is typed meanwhile
+      // stays. Text that arrives after the message was sent is dropped.
       function dictate() {
         if (state.rec && state.rec.purpose === "dictate") { stopRec(false); return; }
-        const base = input.value, sep = base && !/\s$/.test(base) ? " " : "";
-        let live = false;
-        record({ lang: dictLang(), purpose: "dictate", ref: "", maxMs: 60000, onState: setMic,
-          onPartial: (t) => { live = true; input.value = base + sep + t; grow(); },
-          onText: (t) => { if (!t) return; if (live) { input.value = base + sep + t; grow(); } else insertText(t); input.focus(); } });
+        const gen = state.dictGen, d = { at: 0, text: "" };
+        const caret = () => { const s = input.selectionEnd; return typeof s === "number" && s <= input.value.length ? s : input.value.length; };
+        const place = (t) => {
+          if (state.dictGen !== gen) return;
+          t = String(t || "").trim();
+          const v = input.value, old = d.text;
+          let at = old ? d.at : caret();
+          if (old && v.slice(at, at + old.length) !== old) {  // typing before it moved it: the nearest copy
+            const a = v.lastIndexOf(old, at), b = v.indexOf(old, at);
+            at = a < 0 ? b : b < 0 ? a : at - a <= b - at ? a : b;
+          }
+          let len = old.length;
+          if (at < 0) { at = caret(); len = 0; }  // its words were changed by hand: they stay, new words go to the caret
+          const before = v.slice(0, at), after = v.slice(at + len);
+          const ins = t ? `${before && !/\s$/.test(before) ? " " : ""}${t}${/^[\p{L}\p{N}]/u.test(after) ? " " : ""}` : "";
+          const focused = rootActive() === input, s0 = input.selectionStart, s1 = input.selectionEnd;
+          input.value = before + ins + after;
+          d.at = at; d.text = ins;
+          if (focused) {
+            const fix = (p) => (p < at ? p : p > at + len ? p + ins.length - len : at + ins.length);
+            input.setSelectionRange(fix(s0), fix(s1));
+          }
+          grow();
+        };
+        record({ lang: dictLang(), purpose: "dictate", ref: "", maxMs: 60000, onState: setMic, onPartial: place,
+          onText: (t) => { if (t && state.dictGen === gen) { place(t); input.focus(); } },
+          onError: (m) => failToast(`Dictation failed: ${m}`) });
       }
       function shadowHTML(text, lang, en) {
         return `<div class="qr-shadow" data-text="${esc(text)}" data-lang="${lang}">
@@ -12000,9 +13450,10 @@ def _():
         };
         const go = () => {
           if (!box.isConnected) return;
-          record({ lang, purpose: "shadow", ref, maxMs: Math.min(25000, 4000 + words(ref) * 700),
+          record({ lang, purpose: "shadow", ref, box, maxMs: Math.min(25000, 4000 + words(ref) * 700),
             onState: (s) => show(s, { rec: "Recording: say the line now, then tap Stop.", wait: "Turning your recording into text…", starting: "Starting the microphone…" }[s] || ""),
-            onText: (said) => shadowResult(box, ref, lang, said) });
+            onText: (said) => shadowResult(box, ref, lang, said),
+            onError: (m) => { if (box.isConnected) status.textContent = `Could not turn the recording into text: ${m}`; } });
           if (state.rec) state.rec.box = box;
         };
         show("play", "Listen…");
@@ -12079,9 +13530,12 @@ def _():
         const ch = state.ch;
         if (!ch) return "";
         if (ch.loading) return '<div class="qr-ch qr-muted">Picking a line from the story…</div>';
+        if (ch.error) return `<div class="qr-ch"><div class="qr-muted">${esc(ch.error)}</div>
+          <div class="qr-row"><button class="qr-btn qr-sm" data-act="ch-start" data-lang="${ch.lang === "en" ? "en" : "de"}">${icon("refresh")}Try again</button></div></div>`;
         const q = ch.q || {}, lang = q.lang === "en" ? "en" : "de", L = LANG_NAMES[lang], r = ch.result;
         if (!r) return `<div class="qr-ch"><div class="qr-help">Write this in ${L}:</div><div class="qr-ch-prompt" lang="id">${esc(q.prompt_id)}</div>
           <textarea class="qr-ch-answer" rows="2" lang="${lang}" placeholder="Your ${L} version" aria-label="Your answer in ${L}">${esc(ch.answer || "")}</textarea>
+          ${ch.checkErr ? `<div class="qr-muted" role="status">${esc(ch.checkErr)}</div>` : ""}
           <div class="qr-row qr-wrap"><button class="qr-btn qr-sm qr-primary" data-act="ch-check" ${ch.checking ? "disabled" : ""}>${ch.checking ? "Checking…" : "Check"}</button>
             <button class="qr-btn qr-sm" data-act="ch-start" data-lang="${lang}">Another line</button></div></div>`;
         const sc = Math.max(0, Math.min(100, Math.round(Number(r.score) || 0)));
@@ -12150,7 +13604,7 @@ def _():
           ${S.show ? `${mean(st.l)}${shadowHTML(st.l.text, "de", "")}` : ""}`;
         else body = `<div class="qr-help">Last step: shadow this line.</div>${shadowHTML(st.s.text, st.s.lang === "en" ? "en" : "de", "")}
           <div class="qr-row"><button type="button" class="qr-btn qr-sm" data-act="ss-next" aria-label="Finish the session">Finish${icon("right")}</button></div>`;
-        openModal("5-minute session", prog + body);
+        openModal("5-minute session", prog + body, { kind: "session" });
       }
 
       // ---------- pamor (fame) ----------
@@ -12300,7 +13754,7 @@ def _():
           ${["world", "scenario", "persona", "style", "gm"].map((t) => `<label>${esc(types[t] || t)}<select data-role="${t}"><option value="">${t === "style" || t === "gm" ? "default" : "none"}</option>${opt(t)}</select></label>`).join("")}
           <div class="qr-flabel">Characters</div><div class="qr-wz-chars">${(lib.cards || []).filter((c) => c.type === "character").map((c) => `<label class="qr-check"><input type="checkbox" value="${c.id}"> ${esc(c.name)}</label>`).join("") || '<span class="qr-muted">No character cards yet. Make one in Studio or import one.</span>'}</div>
           <label>Opening message #<input class="wz-greet" type="number" min="1" value="1"></label>
-          <div class="qr-row"><button class="qr-btn qr-primary" data-act="wizard-go">${icon("book")}Start</button><button class="qr-btn" data-act="studio">${icon("sparkles")}Build in Studio first</button></div></div>`, true);
+          <div class="qr-row"><button class="qr-btn qr-primary" data-act="wizard-go">${icon("book")}Start</button><button class="qr-btn" data-act="studio">${icon("sparkles")}Build in Studio first</button></div></div>`, { wizard: true });
         if (prev) {
           body.querySelector(".wz-title").value = prev.title;
           body.querySelector(".wz-greet").value = prev.greet;
@@ -12327,10 +13781,18 @@ def _():
       const ro2 = new ResizeObserver(() => { input.placeholder = el.clientWidth < 640 ? "Send a message" : LONG_PH; });
       ro2.observe(el);
       listen("keydown", (e) => {
-        if (e.key !== "Escape") return;
-        if (!modal.hidden) closeModal();
+        if (e.key !== "Escape" || e.isComposing || e.keyCode === 229) return;  // Escape that cancels IME input is not ours
+        if (!modal.hidden) askCloseModal();
         else if (state.lc) closeCard(true);
         else if (state.hw) { state.hw = null; renderHw(); input.focus(); }
+      });
+      // Tab and Shift+Tab stay inside an open modal
+      listen("keydown", (e) => {
+        if (e.key !== "Tab" || modal.hidden) return;
+        const f = [...modalBox.querySelectorAll(FOCUSABLE)].filter((n) => !n.closest("[hidden]") && n.getClientRects().length);
+        if (!f.length) return;
+        const i = f.indexOf(rootActive());
+        if (i < 0 || (e.shiftKey && i === 0) || (!e.shiftKey && i === f.length - 1)) { e.preventDefault(); (e.shiftKey ? f[f.length - 1] : f[0]).focus(); }
       });
       // German lines: Enter or Space opens the line card; a cloze gap checks on Enter; a hard word shows its meaning
       listen("keydown", (e) => {
@@ -12378,13 +13840,15 @@ def _():
       $(".qr-form").addEventListener("submit", async (e) => {
         e.preventDefault();
         const text = input.value.trim();
-        if (model.get("busy") && !text && !state.pending.length) { send("stop"); return; }
+        // While a reply is written the round button is Stop, draft or not; Enter queues the draft.
+        if (model.get("busy") && ((e.submitter && e.submitter.classList.contains("qr-send")) || (!text && !state.pending.length))) { send("stop"); return; }
         if (!text && !state.pending.length) return;
         if (state.sending) return;
         // clear first: a second Enter while big files are read must not send the same message twice
         const pending = state.pending;
         if (state.hw && !state.hw.loading) { state.hw = null; renderHw(); }
         if (state.rec && state.rec.purpose === "dictate") stopRec(true);
+        dropDictation();
         state.sending = true; input.value = ""; state.pending = []; renderPending(); grow();
         try {
           const files = await Promise.all(pending.map(async (f) => ({ name: f.name, mime: f.type || "", b64: await readB64(f) })));
@@ -12462,7 +13926,17 @@ def _():
       dbody.addEventListener("input", (e) => {
         const t = e.target;
         if (t.dataset.smp && t.type === "range") t.nextElementSibling.textContent = t.value;
-        if (t.classList.contains("qr-lib-filter")) { state.libFilter = t.value; clearTimeout(state.lf); state.lf = setTimeout(() => { const pos = t.selectionStart; dbody.innerHTML = tabCards(); const n = dbody.querySelector(".qr-lib-filter"); n.focus(); n.setSelectionRange(pos, pos); }, 200); }
+        if (t.classList.contains("qr-lib-filter")) {
+          state.libFilter = t.value; clearTimeout(state.lf);
+          // only the library list is redrawn, and only while it is still on screen
+          state.lf = setTimeout(() => {
+            if (drawer.hidden || state.tab !== "cards" || !dbody.querySelector(".qr-lib-filter")) return;
+            const f = rootActive(), had = !!(f && f.classList && f.classList.contains("qr-lib-filter")), pos = had ? f.selectionStart : 0;
+            dbody.innerHTML = tabCards();
+            const n = dbody.querySelector(".qr-lib-filter");
+            if (n && had) { n.focus(); n.setSelectionRange(pos, pos); }
+          }, 200);
+        }
       });
       dbody.addEventListener("change", (e) => {
         const t = e.target;
@@ -12486,7 +13960,21 @@ def _():
         else if (t.classList.contains("qr-version-sel") && t.value) { const form = t.closest(".qr-card-form"); send("card_version", { card_id: Number(form.dataset.card), version: Number(t.value) }); }
         else if (t.classList.contains("qr-mem-q")) send("memory", { q: t.value });
       });
-      modal.addEventListener("click", (e) => { if (e.target === modal) closeModal(); });
+      modal.addEventListener("click", (e) => { if (e.target === modal) askCloseModal(); });
+      // Copy: the Clipboard API needs https or localhost; on plain http (a LAN address) a hidden field and the copy
+      // command do it, and when nothing works the toast says so.
+      async function copyText(text) {
+        try { if (navigator.clipboard && navigator.clipboard.writeText) { await navigator.clipboard.writeText(text); return true; } } catch (e) { /* not allowed here: try the old way */ }
+        const ta = document.createElement("textarea"), back = rootActive();
+        ta.value = text; ta.setAttribute("readonly", ""); ta.setAttribute("aria-hidden", "true");
+        ta.style.cssText = "position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;";
+        document.body.appendChild(ta);
+        let ok = false;
+        try { ta.select(); ok = !!document.execCommand("copy"); } catch (e) { ok = false; }
+        ta.remove();
+        if (back && back.isConnected && typeof back.focus === "function") back.focus({ preventScroll: true });
+        return ok;
+      }
 
       listen("click", (e) => {
         const chatRow = e.target.closest(".qr-chat");
@@ -12505,7 +13993,12 @@ def _():
         const act = btn.dataset.act, id = btn.dataset.id ? Number(btn.dataset.id) : null;
         const row = btn.closest("[data-id]");
         const mid = id || (row ? Number(row.dataset.id) : null);
+        // the server refuses these while a reply is written: say why here instead of a click that does nothing
+        if (model.get("busy") && ((BUSY_ACTS.has(act) && list.contains(btn)) || ["goto", "jump-to", "studio-go", "continue-new", "load-db"].includes(act))) {
+          toast(BUSY_HINT, "warn"); return;
+        }
         switch (act) {
+          case "select-chat": send("select", { chat_id: id }); el.classList.remove("side-open"); break;
           case "new": send("new", { kind: btn.dataset.kind }); break;
           case "studio": closeModal(); state.wizard = false; send("studio_start"); break;
           case "story-wizard": storyWizard(); break;
@@ -12523,21 +14016,30 @@ def _():
           case "open-tab": openDrawer(btn.dataset.tab); break;
           case "close-drawer": drawer.hidden = true; break;
           case "tab": if (btn.dataset.tab !== state.tab && state.tab === "cards" && !leaveForm()) break; openDrawer(btn.dataset.tab); break;
-          case "close-modal": closeModal(); state.wizard = false; break;
+          case "close-modal": askCloseModal(); break;
           case "gm-view": { e.preventDefault(); const p = get("panels");
             if (p.gm_view || confirm("GM mode shows every character's plans, attitudes and thoughts (spoilers). Show them?")) send("settings", { gm_view: !p.gm_view }); break; }
           case "toggle-world": state.open.has("world") ? state.open.delete("world") : state.open.add("world"); renderPanels(); break;
           case "time-skip": if (confirm(`Skip ahead ${skipLabel(btn.dataset.label)}?`)) send("time_skip", { label: btn.dataset.label }); break;
-          case "copy": { const it = (model.get("history").items || []).find((x) => x.id === mid || (x.ids || []).includes(mid)); Promise.resolve(navigator.clipboard?.writeText(it ? it.content : "")).then(() => toast("Copied."), () => toast("Could not copy.", "warn")); break; }
+          case "copy": { const it = (model.get("history").items || []).find((x) => x.id === mid || (x.ids || []).includes(mid));
+            copyText(it ? it.content : "").then((ok) => (ok ? toast("Copied.") : toast("Could not copy here. Select the text and press Ctrl+C.", "warn"))); break; }
           case "edit": {
             const it = (model.get("history").items || []).find((x) => x.id === mid || x.answer_id === mid);
             const text = it ? (it.kind === "bot" ? (it.edit_text ?? it.content) : it.content) : "";
-            openModal("Edit message", `<textarea class="qr-edit-text" rows="10">${esc(text)}</textarea>
+            openModal("Edit message", `<textarea class="qr-edit-text" rows="10" dir="auto" aria-label="Message text">${esc(text)}</textarea>
               <div class="qr-help">${it && it.kind === "user" ? "Creates a new branch and regenerates the reply from here." : "Saves a new version of this message."}</div>
-              <button class="qr-btn qr-primary" data-act="edit-save" data-id="${mid}">Save</button>`);
+              <div class="qr-flag qr-edit-busy" role="status" ${model.get("busy") ? "" : "hidden"}>${icon("warn")}<span>A reply is being written. Wait for it to finish or click Stop, then Save. Your text stays here.</span></div>
+              <button class="qr-btn qr-primary" data-act="edit-save" data-id="${Number(mid)}">Save</button>`);
             break;
           }
-          case "edit-save": send("edit", { mid: id, text: el.querySelector(".qr-edit-text").value }); closeModal(); break;
+          // the window closes once Python took the edit; refused (a reply started meanwhile) it stays open with the text
+          case "edit-save": {
+            const ta = modalBody.querySelector(".qr-edit-text"), hint = modalBody.querySelector(".qr-edit-busy");
+            if (!ta || state.editSave) break;
+            if (model.get("busy")) { if (hint) hint.hidden = false; break; }
+            btn.disabled = true; btn.textContent = "Saving…";
+            state.editSave = { seq: send("edit", { mid: id, text: ta.value }), refused: "", btn, hint };
+            break; }
           case "reroll": send("reroll", { mid }); break;
           case "continue": send("continue", { mid }); break;
           case "swipe": send("swipe", { mid: id, dir: Number(btn.dataset.dir) }); break;
@@ -12547,7 +14049,11 @@ def _():
           case "chapter": { const t = prompt("Chapter title:"); if (t) send("chapter", { mid, title: t }); break; }
           case "fact-check": send("fact_check", { mid }); break;
           case "continuity": send("continuity", { mid }); break;
-          case "choose": send("choose", { text: btn.dataset.text }); fol.jump(); break;
+          case "choose": {  // one choice per reply: a double click sends it once
+            const box = btn.closest(".qr-choices"), root = (btn.closest(".qr-msg") || {}).dataset?.root || "";
+            if (!guard(`choose-${root}`, 4000)) break;
+            if (box) box.querySelectorAll('[data-act="choose"], [data-act="choose-edit"]').forEach((b) => { b.disabled = true; });
+            send("choose", { text: btn.dataset.text }); fol.jump(); break; }
           case "tr-toggle": {
             state.trOpen.has(id) ? state.trOpen.delete(id) : state.trOpen.add(id);
             const msg = btn.closest(".qr-msg");
@@ -12574,7 +14080,7 @@ def _():
           case "drama": { const it = itemOf(btn); if (it) playDrama(it); break; }
           case "lc-close": closeCard(true); break;
           case "lc-say": if (state.lc) sayLine(state.lc.q); break;
-          case "lc-switch": if (state.lc) { send("switch_subject", { text: state.lc.text }); toast("Switching the subject…"); } break;
+          case "lc-switch": if (state.lc) { state.swWait = ask("switch_subject", "switch", { text: state.lc.text }); toast("Switching the subject…"); } break;
           case "lc-save": if (state.lc) {
             const c = state.lc, wo = state.wo.get(c.text);
             send("save_card", { kind: "sentence", term: c.text, translation: c.en, note: wo ? (wo.id || []).map((x) => x.text).join(" ") : "", example: "" }); }
@@ -12592,8 +14098,9 @@ def _():
           case "help-write": {
             const t = input.value.trim();
             if (!t) { toast("Write your idea in the message box first, in any language.", "warn"); input.focus(); break; }
-            state.hw = { loading: true, input: t }; renderHw(); send("help_write", { text: t }); break; }
-          case "hw-close": state.hw = null; renderHw(); break;
+            askHw(t); break; }
+          case "hw-retry": if (state.hw && state.hw.input) askHw(state.hw.input); break;
+          case "hw-close": if (state.hw) clearTimeout(state.hw.timer); state.hw = null; renderHw(); break;
           case "hw-insert": {
             const h = state.hw, o = h && (h.options || [])[Number(btn.dataset.i)];
             if (!o) break;
@@ -12601,8 +14108,8 @@ def _():
             grow(); input.focus(); state.hw = null; renderHw(); break; }
           case "dictate": dictate(); break;
           case "deck-kind": state.deckKind = btn.dataset.kind || "all"; renderDrawer(); break;
-          case "session": send("session"); toast("Preparing the session…"); break;
-          case "ss-grade": { const S = state.sess; if (!S) break; send("vocab_review", { vid: id, grade: Number(btn.dataset.grade) }); S.graded++; S.i++; S.show = false; sessRender(); break; }
+          case "session": state.sessWait = ask("session", "session"); toast("Preparing the session…"); break;
+          case "ss-grade": { const S = state.sess; if (!S || !guard("ss-grade", 700)) break; send("vocab_review", { vid: id, grade: Number(btn.dataset.grade) }); S.graded++; S.i++; S.show = false; sessRender(); break; }
           case "ss-listen": {
             const S = state.sess, st = S && S.steps[S.i];
             if (!st || !st.l) break;
@@ -12611,21 +14118,34 @@ def _():
             break; }
           case "ss-show": if (state.sess) { state.sess.show = !state.sess.show; sessRender(); } break;
           case "ss-next": if (state.sess) { state.sess.i++; state.sess.show = false; sessRender(); } break;
-          case "ch-start": state.ch = { loading: true }; send("challenge", { lang: btn.dataset.lang === "en" ? "en" : "de" }); renderDrawer(); break;
+          case "ch-start": {
+            const lang = btn.dataset.lang === "en" ? "en" : "de", ch = { loading: true, lang };
+            if (state.ch) clearTimeout(state.ch.timer);
+            ch.req = ask("challenge", "challenge", { lang });
+            ch.timer = setTimeout(() => { if (state.ch === ch && ch.loading) { state.ch = { error: "No line came back. Try again.", lang }; if (state.tab === "learn") renderDrawer(); } }, 90000);
+            state.ch = ch; renderDrawer(); break; }
           case "ch-check": {
             const ch = state.ch, ta = dbody.querySelector(".qr-ch-answer");
             if (!ch || !ch.q || !ta) break;
             const ans = ta.value.trim();
             if (!ans) { toast("Write your answer first.", "warn"); ta.focus(); break; }
-            ch.answer = ans; ch.checking = true;
+            if (ch.checking) break;
+            ch.answer = ans; ch.checking = true; ch.checkErr = "";
             ta.blur();  // the result redraws this section, which waits while the field has focus
             btn.disabled = true; btn.textContent = "Checking…";
-            send("challenge_check", { answer: ans, ref: ch.q.ref, lang: ch.q.lang, prompt_id: ch.q.prompt_id }); break; }
+            ask("challenge_check", "challenge_result", { answer: ans, ref: ch.q.ref, lang: ch.q.lang, prompt_id: ch.q.prompt_id });
+            clearTimeout(ch.timer);
+            ch.timer = setTimeout(() => { if (state.ch === ch && ch.checking) { ch.checking = false; ch.checkErr = "No answer came back. Try again."; if (state.tab === "learn") renderDrawer(); } }, 90000);
+            break; }
           case "stt-install": send("stt_install"); toast("Installing Whisper in the background. This takes a few minutes the first time."); break;
           case "choose-edit": input.value = btn.dataset.text; grow(); input.focus(); break;
           case "think-follow": { const box = btn.parentElement.querySelector(".qr-think-box"); thinkFollow = true; btn.hidden = true; box.scrollTop = box.scrollHeight; break; }
           case "think-full": { const d = btn.closest(".qr-think"); d.classList.toggle("full"); btn.textContent = d.classList.contains("full") ? "Collapse" : "Show full"; break; }
-          case "quick": send("send", { text: btn.dataset.text }); break;
+          case "quick": {  // a double click sends the request once
+            if (!guard("quick")) break;
+            const box = btn.closest(".qr-studio-quick");
+            if (box) { box.querySelectorAll('[data-act="quick"]').forEach((b) => { b.disabled = true; }); setTimeout(() => box.querySelectorAll('[data-act="quick"]').forEach((b) => { b.disabled = false; }), 2500); }
+            send("send", { text: btn.dataset.text }); break; }
           case "studio-card": state.formDirty = null; state.studioCard = id; send("card_open", { card_id: id }); break;
           case "card-reload": state.formDirty = null; renderStudio(); if (state.tab === "cards") renderDrawer(); break;
           case "studio-finish": {
@@ -12711,7 +14231,7 @@ def _():
           case "prompt-view": send("prompt_view"); break;
           case "recall-test": send("recall_test"); toast("Recall test running…"); break;
           case "export": send("export", { fmt: btn.dataset.fmt }); break;
-          case "save-system": send("settings", { system: dbody.querySelector("[data-system]").value }); break;
+          case "save-system": { const ta = dbody.querySelector("[data-system]"); send("settings", { system: ta.value }); ta.defaultValue = ta.value; break; }
           case "smp-reset": send("settings", { sampling: {} }); break;
           case "mem-del": send("memory_delete", { mid: id }); break;
           case "mem-undo": send("memory_undo", { log_id: id }); break;
@@ -12720,7 +14240,13 @@ def _():
             if (on && run && em !== run && !confirm(`Switch embedder ${run} → ${em}? Every vector is rebuilt in the background; until then search by meaning uses keywords only.`)) break;
             send("model_switch", { preset: dbody.querySelector(".qr-model-sel").value, ctx: Number(dbody.querySelector(".qr-ctx-sel").value), mtp: dbody.querySelector(".qr-mtp").checked, embed: on, embed_model: em }); break; }
           case "model-stop": if (confirm("Stop the model server?")) send("model_stop"); break;
-          case "review": send("vocab_review", { vid: id, grade: Number(btn.dataset.grade) }); break;
+          case "review": {  // one grade per card: the buttons wait for the next card
+            if (!guard(`review-${id}`, 5000)) break;
+            const f = btn.closest(".qr-flash");
+            if (f) f.querySelectorAll('[data-act="review"]').forEach((b) => { b.disabled = true; });
+            send("vocab_review", { vid: id, grade: Number(btn.dataset.grade) }); break; }
+          case "correct": btn.disabled = true; btn.textContent = "Correcting…"; send("correct", { mid: id });
+            setTimeout(() => { if (btn.isConnected) { btn.disabled = false; btn.textContent = "Try again"; } }, 60000); break;
           case "vocab-del": send("vocab_delete", { vid: id }); break;
           case "vocab-add": send("vocab_add", { term: btn.dataset.term, translation: btn.dataset.tr, note: btn.dataset.note, example: btn.dataset.ex }); break;
           case "jump-to": send("jump", { chat_id: Number(btn.dataset.chat), mid: id }); closeModal(); break;
@@ -12744,8 +14270,12 @@ def _():
         if (!a.kind) return;
         const d = a.data;
         // answers for another chat (the user switched meanwhile) are dropped
+        if (a.chat_id != null && a.chat_id !== get("chat").id) return;
         if (["proposals", "threads", "knowledge", "fame"].includes(a.kind) && d && d.chat_id && d.chat_id !== get("chat").id) return;
-        if (a.kind === "fame") { fameModal(d.rows || [], true); return; }
+        // an answer to an older request than the latest of its kind is dropped
+        if (a.req != null && Object.prototype.hasOwnProperty.call(state.req, a.kind) && a.req !== state.req[a.kind]) return;
+        const failed = !!(d && typeof d === "object" && !Array.isArray(d) && d.error);
+        if (a.kind === "fame") { showLate("Fame suggestions", () => fameModal(d.rows || [], true)); return; }
         if (a.kind === "proposals") {
           state.props = d;
           const box = dbody.querySelector(".qr-props");
@@ -12773,58 +14303,94 @@ def _():
         }
         else if (a.kind === "vocab") { state.vocab = d; if (state.tab === "learn") renderDrawer(); }
         else if (a.kind === "skills") { state.skills = d; if (state.tab === "learn") renderDrawer(); }
+        // the challenge panel takes only the answer it waits for (it was not closed or moved on meanwhile)
         else if (a.kind === "challenge") {
-          state.ch = { q: d || {}, result: null };
+          const ch = state.ch;
+          if (!ch || !ch.loading) return;
+          clearTimeout(ch.timer);
+          state.ch = failed ? { error: String(d.error), lang: d.lang || ch.lang } : { q: d || {}, result: null };
           if (state.tab === "learn") { renderDrawer(); const ta = dbody.querySelector(".qr-ch-answer"); if (ta && !drawer.hidden) ta.focus({ preventScroll: true }); }
         }
         else if (a.kind === "challenge_result") {
-          if (state.ch && state.ch.q) { state.ch.result = d; state.ch.checking = false; }
-          else state.ch = { q: { lang: d.lang, prompt_id: "", ref: d.ref }, result: d };
+          const ch = state.ch;
+          if (!ch || !ch.q || !ch.checking) return;
+          clearTimeout(ch.timer);
+          ch.checking = false;
+          if (failed) ch.checkErr = String(d.error); else ch.result = d;
           if (state.tab === "learn") renderDrawer();
         }
-        else if (a.kind === "session") sessStart(d || {});
-        else if (a.kind === "help_write") { state.hw = d || {}; renderHw(); }
-        else if (a.kind === "switch") openModal("Switch the subject", switchHTML(d || {}));
+        else if (a.kind === "session") {
+          if (!state.sessWait) return;
+          state.sessWait = null;
+          if (failed) failToast(String(d.error)); else showLate("5-minute session", () => sessStart(d || {}));
+        }
+        else if (a.kind === "help_write") {
+          const h = state.hw;
+          if (!h || !h.loading) return;  // closed meanwhile: it stays closed
+          clearTimeout(h.timer);
+          state.hw = failed ? { error: String(d.error), input: h.input } : (d || {});
+          renderHw();
+        }
+        else if (a.kind === "switch") {
+          if (!state.swWait) return;
+          state.swWait = null;
+          if (failed) failToast(String(d.error)); else showLate("Switch the subject", () => openModal("Switch the subject", switchHTML(d || {})));
+        }
         else if (a.kind === "stt") sttDone(d || {});
-        else if (a.kind === "branches") openModal("Branch tree", (d.map((b) => `<div class="qr-branch ${b.active ? "on" : ""}"><input type="checkbox" class="qr-cmp" value="${b.id}" title="Select to compare">
+        else if (a.kind === "translate") {  // a translation asked for that failed: it can be asked again
+          const root = Number((d || {}).root);
+          if (!root) return;
+          state.trAsked.delete(root);
+          state.trFail.set(root, Date.now());
+          if (state.trOpen.has(root)) failToast(failed ? String(d.error) : "Couldn't translate this reply. Try again.");
+        }
+        else if (a.kind === "branches") showLate("Branch tree", () => openModal("Branch tree", (d.map((b) => `<div class="qr-branch ${b.active ? "on" : ""}"><input type="checkbox" class="qr-cmp" value="${b.id}" title="Select to compare">
             <span class="qr-badge">${b.depth} ${b.depth === 1 ? "message" : "messages"}</span><span>${esc(b.preview)}</span>${b.head ? '<span class="qr-muted">active</span>' : `<button class="qr-btn qr-sm" data-act="goto" data-id="${b.id}">Open</button>`}</div>`).join("") || "No branches yet.")
-            + (d.length > 1 ? `<button class="qr-btn qr-primary" data-act="compare">${icon("branch")}Compare 2 branches</button>` : ""));
+            + (d.length > 1 ? `<button class="qr-btn qr-primary" data-act="compare">${icon("branch")}Compare 2 branches</button>` : "")));
         else if (a.kind === "compare") {
           const col = (msgs, id) => `<div><div class="qr-row"><b>Branch</b><button class="qr-btn qr-sm" data-act="goto" data-id="${id}">Open</button></div>${msgs.map((m) =>
-            `<div class="qr-cmp-msg ${m.role}"><span class="qr-muted">${m.role === "user" ? "You" : "Narrator"}</span><div class="qr-md">${md(m.content)}</div></div>`).join("")}</div>`;
-          openModal(`Compare branches (split at message ${d.split_at + 1})`, `<div class="qr-cmp-grid">${col(d.a, d.a_id)}${col(d.b, d.b_id)}</div>`);
+            `<div class="qr-cmp-msg ${m.role}"><span class="qr-muted">${m.role === "user" ? "You" : "Narrator"}</span><div class="qr-md" dir="auto">${md(m.content)}</div></div>`).join("")}</div>`;
+          showLate("Compare branches", () => openModal(`Compare branches (split at message ${d.split_at + 1})`, `<div class="qr-cmp-grid">${col(d.a, d.a_id)}${col(d.b, d.b_id)}</div>`));
         }
-        else if (a.kind === "note") openModal("System note for this turn", d.note ? `<pre class="qr-pre">${esc(d.note)}</pre>` : "No note for this turn.");
-        else if (a.kind === "side_logs") openModal("Side task log", (d || []).map((r) => `<details class="qr-lore"><summary><span class="qr-badge">${esc(r.kind)}</span>
-            <span class="qr-muted">${new Date(r.created * 1000).toLocaleString("en-GB")}</span></summary><pre class="qr-pre">${esc(JSON.stringify(r.data, null, 1))}</pre></details>`).join("") || "None yet.");
-        else if (a.kind === "variations") {
+        else if (a.kind === "note") showLate("System note for this turn", () => openModal("System note for this turn", d.note ? `<pre class="qr-pre">${esc(d.note)}</pre>` : "No note for this turn."));
+        else if (a.kind === "side_logs") showLate("Side task log", () => openModal("Side task log", (d || []).map((r) => `<details class="qr-lore"><summary><span class="qr-badge">${esc(r.kind)}</span>
+            <span class="qr-muted">${new Date(r.created * 1000).toLocaleString("en-GB")}</span></summary><pre class="qr-pre">${esc(JSON.stringify(r.data, null, 1))}</pre></details>`).join("") || "None yet."));
+        else if (a.kind === "variations") showLate(`Variations: ${d.label}`, () => {
           state.variations = d;
           openModal(`Variations: ${d.label}`, (d.options || []).map((o, i) => `<div class="qr-variation"><pre class="qr-pre">${esc(typeof o === "string" ? o : JSON.stringify(o, null, 1))}</pre>
             <button class="qr-btn qr-sm qr-primary" data-act="use-variation" data-i="${i}">Use this</button></div>`).join("") || "The model gave no alternatives. Try again.");
-        }
-        else if (a.kind === "prompt") openModal("Prompt sent", `<div class="qr-muted">${fmtN(d.tokens)} tokens (system ${fmtN(d.system_tokens)}) of ${fmtN(d.max)} · epoch ${d.epoch} · ${d.history_messages} history messages</div>
+        });
+        else if (a.kind === "prompt") showLate("Prompt sent", () => openModal("Prompt sent", `<div class="qr-muted">${fmtN(d.tokens)} tokens (system ${fmtN(d.system_tokens)}) of ${fmtN(d.max)} · epoch ${esc(d.epoch)} · ${esc(d.history_messages)} history messages</div>
             <div class="qr-muted">kwargs ${esc(JSON.stringify(d.kwargs))} · sampler ${esc(JSON.stringify(d.sampling))}</div>
-            <h4>System (frozen)</h4><pre class="qr-pre">${esc(d.system)}</pre><h4>Last message + temporary block</h4><pre class="qr-pre">${esc(d.last_user_text)}</pre>`);
-        else if (a.kind === "search") openModal(`Results for "${d.q}"`, (d.results || []).map((r) => `<button class="qr-libitem" data-act="jump-to" data-chat="${r.chat_id}" data-id="${r.id}"><b>${esc(r.title)}</b><span>${esc(r.snippet)}</span></button>`).join("") || "Nothing found.");
+            <h4>System (frozen)</h4><pre class="qr-pre">${esc(d.system)}</pre><h4>Last message + temporary block</h4><pre class="qr-pre">${esc(d.last_user_text)}</pre>`));
+        else if (a.kind === "search") showLate("Search results", () => openModal(`Results for "${d.q}"`, (d.results || []).map((r) => `<button class="qr-libitem" data-act="jump-to" data-chat="${Number(r.chat_id)}" data-id="${Number(r.id)}"><b>${esc(r.title)}</b><span>${esc(r.snippet)}</span></button>`).join("") || "Nothing found."));
         else if (a.kind === "wordorder") {
-          // asked by the line card: it goes into the card (and the cache); asked with the Word order button: the modal
-          const k = normLine(d.text);
-          if (k) state.wo.set(k, d);
+          // asked by the line card: it goes into the card (and the cache); asked with the Word order button: the modal.
+          // Failed or skipped (a newer line was asked for): nothing waits for it any more and it can be asked again.
+          const w = d || {}, k = normLine(w.text);
+          if (failed || w.skipped) {
+            state.woAsk.delete(k);
+            if (failed) state.woErr.set(k, String(w.error));
+            if (state.woModal === k) { state.woModal = null; if (failed) failToast(String(w.error)); }
+            if (state.lc && state.lc.text === k) renderCard();
+            return;
+          }
+          if (k) { state.wo.set(k, w); state.woErr.delete(k); }
           const asked = state.woAsk.has(k);
           state.woAsk.delete(k);
-          if (state.woModal === k || !asked) { state.woModal = null; openModal("Word order", woHTML(d)); }
+          if (state.woModal === k || !asked) { state.woModal = null; showLate("Word order", () => openModal("Word order", woHTML(w))); }
           if (state.lc && state.lc.text === k) renderCard();
         }
-        else if (a.kind === "learn") openModal("Explanation", `<blockquote>${esc(d.text)}</blockquote><p><b>${esc(d.translation || "")}</b></p>
+        else if (a.kind === "learn") showLate("Explanation", () => openModal("Explanation", `<blockquote>${esc(d.text)}</blockquote><p><b>${esc(d.translation || "")}</b></p>
             <button class="qr-btn qr-sm" data-act="wordorder" data-text="${esc(d.text)}">${icon("learn")}Word order</button>
             ${Array.isArray(d.grammar) && d.grammar.length ? `<ul>${d.grammar.map((g) => `<li>${esc(typeof g === "string" ? g : JSON.stringify(g))}</li>`).join("")}</ul>` : ""}
             ${(Array.isArray(d.vocab) ? d.vocab : []).filter((v) => v && typeof v === "object").map((v) => `<div class="qr-memrow"><b>${esc(v.term)}</b><span>${esc(v.translation)} <span class="qr-muted">${esc(v.note || "")}</span></span>
-              <button class="qr-btn qr-sm" data-act="vocab-add" data-term="${esc(v.term)}" data-tr="${esc(v.translation)}" data-note="${esc(v.note || "")}" data-ex="${esc(d.text)}">${icon("plus")}</button></div>`).join("")}`);
-        else if (a.kind === "recall") openModal("Recall test", d.error ? esc(d.error) : `<p><b>${d.score}/${d.total}</b> correct</p>${d.items.map((x) => `<div class="qr-recall ${x.ok ? "ok" : "bad"}">${icon(x.ok ? "check" : "x")}<div><b>${esc(x.q)}</b><br>
-            <span class="qr-muted">expected:</span> ${esc(x.expected)}<br><span class="qr-muted">answer:</span> ${esc(x.got)}</div></div>`).join("")}`);
-        else if (a.kind === "schema") openModal(`Schema: ${d.label || d.type}`, `<div class="qr-help">To add a field, add an object to "fields" (key, label, section, type, core, visibility, help, options, columns). No code changes needed.</div>
-            <textarea class="qr-schema-text" rows="22">${esc(JSON.stringify(d, null, 2))}</textarea><button class="qr-btn qr-primary" data-act="schema-save">Save schema</button>`);
-        else if (a.kind === "scroll_to") setTimeout(() => { const n = list.querySelector(`[data-id="${d}"]`); if (n) { fol.release(); n.scrollIntoView({ block: "center" }); n.classList.add("flash"); } }, 100);
+              <button class="qr-btn qr-sm" data-act="vocab-add" data-term="${esc(v.term)}" data-tr="${esc(v.translation)}" data-note="${esc(v.note || "")}" data-ex="${esc(d.text)}">${icon("plus")}</button></div>`).join("")}`));
+        else if (a.kind === "recall") showLate("Recall test", () => openModal("Recall test", d.error ? esc(d.error) : `<p><b>${esc(d.score)}/${esc(d.total)}</b> correct</p>${d.items.map((x) => `<div class="qr-recall ${x.ok ? "ok" : "bad"}">${icon(x.ok ? "check" : "x")}<div><b>${esc(x.q)}</b><br>
+            <span class="qr-muted">expected:</span> ${esc(x.expected)}<br><span class="qr-muted">answer:</span> ${esc(x.got)}</div></div>`).join("")}`));
+        else if (a.kind === "schema") showLate("Schema", () => openModal(`Schema: ${d.label || d.type}`, `<div class="qr-help">To add a field, add an object to "fields" (key, label, section, type, core, visibility, help, options, columns). No code changes needed.</div>
+            <textarea class="qr-schema-text" rows="22">${esc(JSON.stringify(d, null, 2))}</textarea><button class="qr-btn qr-primary" data-act="schema-save">Save schema</button>`));
+        else if (a.kind === "scroll_to") setTimeout(() => { const n = list.querySelector(`[data-id="${Number(d)}"]`); if (n) { fol.release(); n.scrollIntoView({ block: "center" }); n.classList.add("flash"); } }, 100);
       };
       const onExport = () => {
         const ex = model.get("export") || {};
@@ -12840,7 +14406,14 @@ def _():
         box.hidden = !n.text;
         box.innerHTML = n.text ? `${icon("globe")}<span>${esc(n.text)}</span><button class="qr-icon qr-xs" data-act="notice-close" aria-label="Close">${icon("x")}</button>` : "";
       };
-      const onToast = () => { const t = model.get("toast") || {}; if (t.text) toast(t.text, t.kind || "info", !!t.long); };
+      const onToast = () => {
+        const t = model.get("toast") || {};
+        if (!t.text) return;
+        state.srvToast = Date.now();
+        // an edit waiting for its ack: a refusal (busy) or an error keeps the Edit window open
+        if (state.editSave && (t.kind === "error" || (t.kind === "warn" && /wait for the reply|click stop/i.test(t.text)))) state.editSave.refused = String(t.text);
+        toast(t.text, t.kind || "info", !!t.long);
+      };
       const onCompose = () => { const c = model.get("compose") || {}; if (c.text) { input.value = c.text; grow(); input.focus(); } };
       const onChat = () => {
         const c = get("chat");
@@ -12850,7 +14423,13 @@ def _():
         el.classList.toggle("trhover", (c.settings || {}).tr_hover !== false);
         if (state.lastChat !== c.id) {
           state.lastChat = c.id; state.studioCard = null; state.imageIntent = false; state.know = null; state.threads = null; state.props = null; els.clear(); list.innerHTML = ""; fol.jump();
-          closeCard(); stopRec(true); stopSpeech(); state.playing = null; state.hw = null; renderHw(); state.ch = null;
+          closeCard(); stopRec(true); stopSpeech(); state.playing = null; dropDictation();
+          // what was asked in the old chat no longer has a place to go
+          if (state.hw) clearTimeout(state.hw.timer);
+          if (state.ch) clearTimeout(state.ch.timer);
+          state.hw = null; state.ch = null; state.sessWait = null; state.swWait = null; state.woModal = null; state.modalQueue = [];
+          for (const [k, w] of [...state.sttWait]) { clearTimeout(w.timer); state.sttWait.delete(k); w.onState("idle"); }
+          renderHw();
         }
         applyLearn(); syncMic();
         syncAvatars(); renderSpeakerBar();
@@ -12914,6 +14493,7 @@ def _():
       const cleanup = () => {
         for (const [ev, fn] of Object.entries(handlers)) model.off(ev, fn);
         clearInterval(timer); themeObs.disconnect(); ac.abort(); ro1.disconnect(); ro2.disconnect();
+        clearTimeout(retryTimer); clearInterval(connTimer); clearTimeout(woTimer); acked.clear();
         stopRec(true); stopSpeech(); clearTimeout(lcTimer);
         if (ssv && ssv.removeEventListener) ssv.removeEventListener("voiceschanged", onVoices);
         if (el.__qrCleanup === cleanup) el.__qrCleanup = null;
@@ -12985,7 +14565,8 @@ def _(UI_APP_JS, UI_BASE_JS, UI_PURIFY_JS):
     .qr-chat.on { background:color-mix(in srgb, var(--raise) 70%, var(--text) 8%); }
     .qr-chat-t { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:14px; }
     .qr-chat .qr-icon { visibility:hidden; }
-    .qr-chat:hover .qr-icon, .qr-chat.on .qr-icon { visibility:visible; }
+    .qr-chat:hover .qr-icon, .qr-chat.on .qr-icon, .qr-chat:focus-within .qr-icon { visibility:visible; }
+    .qr-chat-open { flex:1; min-width:0; display:flex; align-items:center; gap:8px; background:transparent; border:0; padding:0; text-align:left; }
     .qr-side-foot { display:flex; flex-direction:column; gap:8px; border-top:1px solid var(--line); padding-top:10px; }
     .qr-side-foot .qr-btn { flex:1; }
     .qr-backup { display:flex; align-items:center; gap:6px; font-size:12px; color:var(--muted); }
@@ -13150,6 +14731,9 @@ def _(UI_APP_JS, UI_BASE_JS, UI_PURIFY_JS):
     .qr-notice { max-width:800px; margin:0 auto 6px; display:flex; align-items:flex-start; gap:8px; font-size:13.5px; background:var(--panel);
       border:1px solid var(--line); border-radius:12px; padding:8px 10px; }
     .qr-notice span { flex:1; }
+    .qr-conn { max-width:800px; margin:0 auto 6px; display:flex; align-items:flex-start; gap:8px; font-size:13px; color:var(--warn);
+      border:1px solid color-mix(in srgb, var(--warn) 45%, var(--line)); border-radius:12px; padding:7px 10px; background:var(--panel); }
+    .qr-conn .qi { width:15px; height:15px; margin-top:2px; }
     .qr-speaker-bar { display:flex; flex-wrap:wrap; align-items:center; gap:6px; max-width:800px; margin:0 auto 6px; font-size:13px; }
     .qr-speaker-bar .qr-chip { display:inline-flex; align-items:center; gap:6px; }
     .qr-speaker-bar .qr-chip.on { outline:1px solid var(--text); }
@@ -13336,6 +14920,12 @@ def _(UI_APP_JS, UI_BASE_JS, UI_PURIFY_JS):
     .qr-corr-k { flex:none; width:82px; font-size:12px; color:var(--muted); }
     .qr-corr-why { margin:6px 0 4px; padding-left:18px; color:var(--muted); }
     .qr-corr .qr-btn { margin-top:6px; }
+    .qr-corr-err { display:flex; align-items:center; gap:6px; color:var(--muted); border-color:color-mix(in srgb, var(--danger) 40%, var(--line)); }
+    .qr-corr-err .qi { width:15px; height:15px; color:var(--danger); }
+    .qr-corr-err .qr-linkbtn { margin-top:0; }
+    .qr-edit-busy { margin:6px 0 10px; }
+    /* while a reply is written: buttons the server refuses look disabled (a click says why) */
+    .qr.busy .qr-list :is([data-act="edit"], [data-act="reroll"], [data-act="swipe"], [data-act="delete"], [data-act="branch"], [data-act="continue"]) { opacity:.4; cursor:not-allowed; }
 
     /* learning: shadowing, switch the subject, Learn tab, session */
     .qr-shadow { border:1px solid var(--line); border-radius:12px; padding:10px 12px; margin:10px 0; }
@@ -13418,6 +15008,7 @@ def _(
     EngineView,
     KNOW,
     LLM_CLIENT,
+    LearnError,
     Learner,
     MEM,
     PRESETS,
@@ -13493,12 +15084,19 @@ def _(
             self._cards_timer = None
             self._cards_ids = set()
             self.dead = False
+            self._req = None  # the page's request id of the command running now (see _run_command)
+            # Views of the open chat are made outside this lock and put on screen inside it, only while that chat is
+            # still the one open (select() bumps the generation).
+            self._view_lock = threading.RLock()
+            self._view_gen = 0
+            self._view_n = 0
+            self._view_shown = {}  # trait -> ticket of the newest view shown
             reg = sys.modules.setdefault("_qchat_runtime", SimpleNamespace(engines=[]))
             old = getattr(reg, "app", None)
             if old is not None:
                 old.dead = True
                 if getattr(old, "tr", None):
-                    old.tr.dead = True
+                    old.tr.retire()
                 if getattr(old, "learner", None):
                     old.learner.retire()
                 if old._after_import in STORE.import_hooks:
@@ -13507,6 +15105,7 @@ def _(
             STORE.import_hooks.append(self._after_import)
             CARDS.on_change = self._cards_changed
             TOOLS.on_call = lambda chat_id, name: self._cards_changed("tool")
+            self._scrub_secrets()
             self.w.boot = self.boot()
             self.w.observe(self.on_command, names="command")
             self.refresh_chats()
@@ -13529,19 +15128,50 @@ def _(
             self.w.chats = [{**c, "story_title": stories.get(c["story_id"], "")} for c in STORE.chats()]
 
         def select(self, chat_id):
-            chat = STORE.chat(chat_id) if chat_id else None
-            self.engine.active_chat = chat_id or 0
-            if not chat:
-                self.w.chat, self.w.history, self.w.panels, self.w.story = {}, {"items": [], "total": 0}, {}, {}
-                return
-            self.limit = EngineView.DISPLAY_LIMIT
-            last = getattr(self, "_last_live", {}) or {}
-            self.w.live = last if last.get("active") and last.get("chat_id") == chat_id else {}
-            self.w.chat = self.chat_info(chat)
-            self.w.story = self.story_info(chat)  # before the history: speaker avatars come from the story's cards
-            self.w.history = self.engine.display(chat_id, self.limit)
-            self.w.panels = self.engine.panels(chat_id)
+            with self._view_lock:  # a view of the chat open before, still being made, is not shown after this
+                self._view_gen += 1
+                chat = STORE.chat(chat_id) if chat_id else None
+                self.engine.active_chat = chat_id or 0
+                if not chat:
+                    self.w.chat, self.w.history, self.w.panels, self.w.story = {}, {"items": [], "total": 0}, {}, {}
+                    return
+                self.limit = EngineView.DISPLAY_LIMIT
+                last = getattr(self, "_last_live", {}) or {}
+                self.w.live = last if last.get("active") and last.get("chat_id") == chat_id else {}
+                self.w.chat = self.chat_info(chat)
+                self.w.story = self.story_info(chat)  # before the history: speaker avatars come from the story's cards
+                self.w.history = self.engine.display(chat_id, self.limit)
+                self.w.panels = self.engine.panels(chat_id)
             self.w.ctx = {"used": self.engine.last_used.get(chat_id, 0), "max": LLM_CLIENT.max_context() if SERVERS.ready() else 0}
+
+        def _view(self, cur, history=False, chat=False, story=False, panels=False):
+            """Fresh data of chat `cur` for the screen. It is made outside the lock (a long story takes a while), then
+            shown only while `cur` is still the open chat and nothing newer was shown: otherwise a late event of chat A
+            would put A's header back while the history shows chat B, and the next message would go to A."""
+            with self._view_lock:
+                gen = self._view_gen
+                self._view_n += 1
+                ticket = self._view_n
+            out = {}
+            if history:
+                out["history"] = self.engine.display(cur, self.limit)
+            if chat or story:
+                row = STORE.chat(cur)
+                if row and chat:
+                    out["chat"] = self.chat_info(row)
+                if row and story:
+                    out["story"] = self.story_info(row)
+            if panels:
+                out["panels"] = self.engine.panels(cur)
+            with self._view_lock:
+                if self._view_gen != gen or self._cur() != cur:
+                    return False
+                # the story before the history: speaker avatars come from the story's cards
+                for k in ("chat", "story", "history", "panels"):
+                    if k in out and ticket > self._view_shown.get(k, 0):
+                        self._view_shown[k] = ticket
+                        setattr(self.w, k, out[k])
+            return True
 
         def chat_info(self, chat):
             return {"id": chat["id"], "title": chat["title"], "kind": chat["kind"], "story_id": chat["story_id"],
@@ -13603,11 +15233,8 @@ def _(
                 if self.w.library:
                     self.w.library = self.library_info()
                 cur = self._cur()
-                chat = STORE.chat(cur) if cur else None
-                if chat:
-                    story = self.story_info(chat)
-                    if self._cur() == cur:
-                        self.w.story = story
+                if cur:
+                    self._view(cur, story=True)
                 # the UI keeps a cache per card id, so each watched card can be sent in turn (last = most recent)
                 for wid in list(getattr(self, "_watched", [])):
                     if wid in ids or None in ids or "tool" in ids:
@@ -13658,18 +15285,12 @@ def _(
                 w.live = snap
             elif kind == "history":
                 if payload == cur:
-                    history = self.engine.display(cur, self.limit)
-                    chat = STORE.chat(cur)
-                    # building the display takes time: the user may have opened another chat meanwhile
-                    if (self.w.chat or {}).get("id") == cur:
-                        w.history = history
-                        if chat:
-                            w.chat = self.chat_info(chat)
-                            w.story = self.story_info(chat)
+                    # building the display takes time: the user may open another chat meanwhile
+                    self._view(cur, history=True, chat=True, story=True)
                 self.refresh_chats()
             elif kind == "panels":
                 if payload == cur:
-                    w.panels = self.engine.panels(cur)
+                    self._view(cur, panels=True)
             elif kind == "busy":
                 w.busy = bool(payload)
             elif kind == "status":
@@ -13687,9 +15308,14 @@ def _(
             elif kind == "queue":
                 w.queue = int(payload or 0)
             elif kind == "settings" and payload == cur:
-                w.chat = self.chat_info(STORE.chat(cur))
+                self._view(cur, chat=True)
             elif kind in ("learn", "recall", "variations"):
-                w.aux = {"n": time.time(), "kind": kind, "data": payload}
+                req, cid = self.__dict__.setdefault("_asked", {}).pop(kind, (None, None))  # the command that asked
+                self._aux(kind, payload, req, cid)
+            elif kind == "translate":  # a translation the reader asked for failed (Translator)
+                p = payload or {}
+                self._aux("translate", {"error": p.get("error") or "Couldn't translate this reply.", "root": p.get("root")},
+                          p.get("req"), p.get("chat_id"))
             elif kind == "notice":
                 if payload and payload.get("chat_id") == cur:
                     w.notice = {"n": time.time(), "text": payload["text"]}
@@ -13710,6 +15336,7 @@ def _(
             """A database was loaded or restored: nothing shown may keep ids from the old file."""
             if not ok:
                 return
+            self._scrub_secrets()  # a backup made before keys were taken out of the server logs
             self.w.card = {}
             self.w.live = {}
             self.w.boot = self.boot()
@@ -13717,6 +15344,18 @@ def _(
                 self.w.library = self.library_info()
             self.refresh_chats()
             self.select(self.w.chats[0]["id"] if self.w.chats else 0)
+
+        @staticmethod
+        def _scrub_secrets():
+            """Server logs stored before the API key was taken out at the source still hold it (and go into backups and
+            exports): take it out of them."""
+            try:
+                for r in STORE.q("SELECT id, data FROM side_log WHERE kind = 'server_log'"):
+                    clean = Sys.redact(r["data"])
+                    if clean != r["data"]:
+                        STORE.x("UPDATE side_log SET data = ? WHERE id = ?", (clean, r["id"]))
+            except Exception:
+                pass
 
         def _ticker(self):
             last_phase = None
@@ -13727,10 +15366,11 @@ def _(
                         st = SERVERS.status()
                         backend = st.get("backend") or ""
                         cmd_file = CFG.LOG_DIR / f"{backend}.cmd"
+                        # the log tail and the command line come without the API key (Sys.tail and _launch redact)
                         STORE.side_log("server_log", {"phase": info["phase"], "preset": st.get("preset"), "ctx": st.get("ctx"),
                                                       "mtp": st.get("mtp"), "warnings": st.get("warnings"),
                                                       "errors": st.get("errors"), "log": Sys.tail(SERVERS.logf.get(backend, ""), 300) if backend else "",
-                                                      "cmd": cmd_file.read_text() if backend and cmd_file.exists() else ""})
+                                                      "cmd": Sys.redact(cmd_file.read_text()) if backend and cmd_file.exists() else ""})
                     last_phase = info["phase"]
                     self.w.server = info
                     self.w.backup = {**BACKUP.status, "dirty": BACKUP.dirty()}
@@ -13760,7 +15400,11 @@ def _(
                     self.w.ack = {"sid": sid, "seq": seen.get(sid, 0), "n": time.time()}
 
         def _run_command(self, cmd):
+            """Run one command of the page. Its "req" (the page's request id) is kept as self._req while it runs, for the
+            answer; the methods never see it."""
             action = cmd.pop("action", "")
+            req = cmd.pop("req", None)
+            self._req = req
             try:
                 fn = getattr(self, "c_" + action, None)
                 if fn is None:
@@ -13771,10 +15415,43 @@ def _(
                 fn(**{k: v for k, v in cmd.items() if k != "n"})
             except Exception as e:
                 self.w.toast = {"n": time.time(), "text": f"{type(e).__name__}: {e}", "kind": "error"}
+                self._answer_failure(action, cmd, f"{type(e).__name__}: {str(e)[:300]}", req)
+            finally:
+                self._req = None
 
         # These move the active branch or replace data a running reply writes into.
         BUSY_BLOCKED = {"reroll", "edit", "swipe", "branch", "goto", "jump", "delete_msg", "continue", "load_db",
                         "studio_finish", "continue_new"}
+
+        # Commands the page waits on (it shows them loading): the aux kind that answers each, and the fields an error
+        # answer echoes (answer field -> command field), so a failure also ends the wait.
+        ANSWERS = {"stt": ("stt", {"purpose": "purpose", "ref": "ref"}), "wordorder": ("wordorder", {"text": "text"}),
+                   "switch_subject": ("switch", {"text": "text"}), "help_write": ("help_write", {"input": "text"}),
+                   "challenge": ("challenge", {"lang": "lang"}),
+                   "challenge_check": ("challenge_result", {"ref": "ref", "lang": "lang"}),
+                   "session": ("session", {}), "translate": ("translate", {"root": "mid"})}
+
+        def _answer_failure(self, action, payload, error, req=None):
+            """A command the page waits on failed before it could answer (bad or missing fields): answer with the error."""
+            if action not in self.ANSWERS:
+                return
+            kind, echo = self.ANSWERS[action]
+            data = {"error": error, **{k: payload.get(f, "") for k, f in echo.items()}}
+            if "root" in data:
+                try:
+                    data["root"] = int(data["root"])
+                except (TypeError, ValueError):
+                    pass
+            try:
+                self._aux(kind, data, req, self._cur())
+            except Exception:
+                pass
+
+        def _aux(self, kind, data, req=None, chat_id=None):
+            """Every answer to the page goes out here. req (the request id it answers) and chat_id (the chat it is for)
+            let the page drop an answer that is no longer wanted: a newer request of that kind, or another chat opened
+            meanwhile. Commands that answer from a thread take both before the thread starts."""
+            self.w.aux = {"n": time.time(), "kind": kind, "data": data, "req": req, "chat_id": chat_id}
 
         def _cur(self):
             return (self.w.chat or {}).get("id")
@@ -13816,7 +15493,8 @@ def _(
 
         def c_load_more(self):
             self.limit += 150
-            self.w.history = self.engine.display(self._cur(), self.limit)
+            if self._cur():
+                self._view(self._cur(), history=True)
 
         def c_settings(self, **updates):
             cid = self._cur()
@@ -13834,39 +15512,44 @@ def _(
 
         # speech to text (local Whisper)
         def c_stt(self, b64, mime="", lang="", purpose="", ref=""):
-            """Transcribe a recording in a thread; the text comes back as aux "stt" with lang, purpose and ref echoed."""
+            """Transcribe a recording in a thread; the text comes back as aux "stt" with lang, purpose and ref echoed.
+            Every failure is a toast and an aux "stt" {error, purpose, ref}, so the page stops waiting."""
+            req, cid = self._req, self._cur()
+
+            def fail(text, kind="warn"):
+                self._toast(text, kind)
+                self._aux("stt", {"error": text, "purpose": purpose, "ref": ref}, req, cid)
             st = STT.status()
             if st["state"] != "ready":
                 if st["state"] == "installing":
-                    return self._toast("Whisper is still being set up. Try again in a moment.", "warn")
+                    return fail("Whisper is still being set up. Try again in a moment.")
                 if st["state"] == "error":
-                    return self._toast(f"Local Whisper failed to set up: {st['error'][:400]}", "error")
+                    return fail(f"Local Whisper failed to set up: {st['error'][:400]}", "error")
                 # installed earlier (another kernel run), not loaded yet: load it, but never install from here
                 if STT.installed() and STT.start(install=False):
-                    return self._toast("Loading Whisper. Try again in a moment.", "warn")
-                return self._toast("Local Whisper isn't set up. Install it in the settings, or use the browser's speech "
-                                   "input.", "warn")
+                    return fail("Loading Whisper. Try again in a moment.")
+                return fail("Local Whisper isn't set up. Install it in the settings, or use the browser's speech input.")
             b64 = "".join(str(b64 or "").split())
             if b64.startswith("data:"):
                 b64 = b64.partition(",")[2]
             limit = f"The recording is too long (over {STT.MAX_BYTES >> 20} MB)."
             if len(b64) > (STT.MAX_BYTES + 2) // 3 * 4:
-                return self._toast(limit, "warn")
+                return fail(limit)
             try:
                 audio = base64.b64decode(b64, validate=True)
             except ValueError:
-                return self._toast("The recording couldn't be read (bad base64).", "error")
+                return fail("The recording couldn't be read (bad base64).", "error")
             if not audio:
-                return self._toast("The recording is empty.", "warn")
+                return fail("The recording is empty.")
             if len(audio) > STT.MAX_BYTES:
-                return self._toast(limit, "warn")
+                return fail(limit)
 
             def job():
                 try:
                     text = STT.transcribe(audio, mime, lang)
                 except Exception as e:
-                    return self._toast(f"Speech recognition failed: {type(e).__name__}: {e}", "error")
-                self.w.aux = {"n": time.time(), "kind": "stt", "data": {"text": text, "lang": lang, "purpose": purpose, "ref": ref}}
+                    return fail(f"Speech recognition failed: {type(e).__name__}: {e}", "error")
+                self._aux("stt", {"text": text, "lang": lang, "purpose": purpose, "ref": ref}, req, cid)
             threading.Thread(target=job, daemon=True).start()
 
         def c_stt_install(self):
@@ -13902,7 +15585,7 @@ def _(
             self.on_event("panels", self._cur())
 
         def c_branches(self):
-            self.w.aux = {"n": time.time(), "kind": "branches", "data": self.engine.branches(self._cur())}
+            self._aux("branches", self.engine.branches(self._cur()), self._req, self._cur())
 
         def c_pin(self, mid, on=True):
             self.engine.pin(int(mid), on)
@@ -13926,6 +15609,7 @@ def _(
                 c = PROMPT.ctx(cid)
                 used = self.engine.compactor.maybe(cid, TOOLS.specs(c), TOOLS, lambda m: self.on_event("status", m), force=True)
                 self.engine.last_used[cid] = used
+                self.engine.compact_backoff.pop(cid, None)  # it worked: idle compaction may try again
                 self.on_event("status", "")
                 self.on_event("history", cid)
                 self.on_event("ctx", {"used": used, "max": LLM_CLIENT.max_context()})
@@ -13945,7 +15629,7 @@ def _(
             rows = STORE.q("SELECT m.id, m.chat_id, c.title, snippet(messages_fts, 0, '[', ']', '…', 14) AS snippet FROM messages_fts "
                            "JOIN messages m ON m.id = messages_fts.rowid JOIN chats c ON c.id = m.chat_id WHERE messages_fts MATCH ? "
                            "ORDER BY bm25(messages_fts) LIMIT 40", (q2,)) if q2 else []
-            self.w.aux = {"n": time.time(), "kind": "search", "data": {"q": q, "results": rows}}
+            self._aux("search", {"q": q, "results": rows}, self._req)
 
         def c_jump(self, chat_id, mid):
             chat_id, mid = int(chat_id), int(mid)
@@ -13953,10 +15637,15 @@ def _(
                 STORE.set_head(chat_id, STORE.deepest(chat_id, mid))
             self.select(chat_id)
             self.limit = 100000
-            self.w.history = self.engine.display(chat_id, self.limit)
-            self.w.aux = {"n": time.time(), "kind": "scroll_to", "data": mid}
+            self._view(chat_id, history=True)
+            self._aux("scroll_to", mid, self._req, chat_id)
+
+        def _asking(self, kind):
+            """A command whose answer the engine sends later (event `kind`): keep its request id and chat for it."""
+            self.__dict__.setdefault("_asked", {})[kind] = (self._req, self._cur())
 
         def c_variations(self, card_id, field):
+            self._asking("variations")
             self.engine.variations(self._cur(), int(card_id), field)
 
         def c_card_field(self, card_id, field, value):
@@ -13967,20 +15656,20 @@ def _(
                 self.w.story = self.story_info(chat)
 
         def c_compare(self, a, b):
-            self.w.aux = {"n": time.time(), "kind": "compare", "data": self.engine.compare(self._cur(), int(a), int(b))}
+            self._aux("compare", self.engine.compare(self._cur(), int(a), int(b)), self._req, self._cur())
 
         def c_notice_clear(self):
             self.w.notice = {}
 
         def c_note_view(self, mid):
             m = STORE.msg(int(mid))
-            self.w.aux = {"n": time.time(), "kind": "note", "data": {"note": (m or {}).get("meta", {}).get("ephemeral", "")}}
+            self._aux("note", {"note": (m or {}).get("meta", {}).get("ephemeral", "")}, self._req, self._cur())
 
         def c_side_logs(self, kind=None):
-            self.w.aux = {"n": time.time(), "kind": "side_logs", "data": STORE.side_logs(self._cur(), kind, 30)}
+            self._aux("side_logs", STORE.side_logs(self._cur(), kind, 30), self._req, self._cur())
 
         def c_prompt_view(self):
-            self.w.aux = {"n": time.time(), "kind": "prompt", "data": self.engine.prompt_view(self._cur())}
+            self._aux("prompt", self.engine.prompt_view(self._cur()), self._req, self._cur())
 
         def c_export(self, fmt="md"):
             name, data = self.engine.export_story(self._cur(), fmt)
@@ -13999,17 +15688,22 @@ def _(
             self.engine.slash(self._cur(), "impersonate", hint)
 
         def c_learn(self, text):
+            self._asking("learn")
             self.engine.learn(self._cur(), text)
 
         def c_vocab_add(self, term, translation="", note="", example=""):
+            term = re.sub(r"\s+", " ", str(term or "")).strip()[:500]
+            if not term:
+                return self._toast("A card needs a term.", "warn")
             c = PROMPT.ctx(self._cur()) if self._cur() else None
             lang = PROMPT.style(c).get("target_lang", "") if c else ""
-            ok = self.engine.vocab_add(term, translation, note, example, lang)
+            # the same check as the learning pack's cards: "Tisch" is "der Tisch", "über" is "Über"
+            ok = not self.learner._known(term) and self.engine.vocab_add(term, translation, note, example, lang)
             self.w.toast = {"n": time.time(), "text": f"'{term}' {'added to the vocabulary list' if ok else 'is already in the list'}."}
 
         def c_vocab(self):
-            self.w.aux = {"n": time.time(), "kind": "vocab", "data": {"due": self.engine.vocab_due(),
-                                                                      "all": STORE.q("SELECT * FROM vocab ORDER BY id DESC LIMIT 300")}}
+            self._aux("vocab", {"due": self.engine.vocab_due(), "all": STORE.q("SELECT * FROM vocab ORDER BY id DESC LIMIT 300")},
+                      self._req)
 
         def c_vocab_review(self, vid, grade):
             self.engine.vocab_review(int(vid), int(grade))
@@ -14020,6 +15714,7 @@ def _(
             self.c_vocab()
 
         def c_recall_test(self):
+            self._asking("recall")
             self.engine.recall_test(self._cur())
 
         def _toast(self, text, kind="info"):
@@ -14042,13 +15737,11 @@ def _(
             rows = MEM.search(q, ctx, limit=50, kinds=("fact", "summary_core")) if q.strip() else STORE.q(
                 "SELECT * FROM memories ORDER BY id DESC LIMIT 100")
             def where(r):
-                if r.get("scope") not in MEM.BRANCHED or "visible" not in ctx:
+                if not cid or "visible" not in ctx:
                     return ""
-                if r.get("message_id") and r["message_id"] not in ctx["visible"]:
-                    return "other"
-                return "" if MEM._visible(r, ctx) else "forgotten"
+                return MEM.where(r, ctx)  # user/card memories of a rolled-back turn count as 'other' too
             rows = [{**r, "other_branch": where(r) == "other", "forgotten_here": where(r) == "forgotten"} for r in rows]
-            self.w.aux = {"n": time.time(), "kind": "memory", "data": {"q": q, "rows": rows, "log": MEM.log(limit=40)}}
+            self._aux("memory", {"q": q, "rows": rows, "log": MEM.log(limit=40)}, self._req, cid)
 
         def c_memory_undo(self, log_id):
             MEM.undo(int(log_id))
@@ -14067,10 +15760,10 @@ def _(
             names = ["player"] + [ch["name"] for ch in (cards or {}).get("character", [])]
             names += [h for h in KNOW.holders(cid) if h not in names]
             holder = holder or names[0]
-            self.w.aux = {"n": time.time(), "kind": "knowledge", "data": {
+            self._aux("knowledge", {
                 "chat_id": cid, "holder": holder, "holders": names, "rows": KNOW.of(cid, holder),
                 "hidden": KNOW.hidden(cid, holder),
-                "persona": ((cards or {}).get("persona") or {}).get("name", "")}}
+                "persona": ((cards or {}).get("persona") or {}).get("name", "")}, self._req, cid)
 
         def c_knowledge_add(self, holder, text, kind="fakta", truth="benar"):
             cid = self._cur()
@@ -14109,17 +15802,17 @@ def _(
         # card proposals
         def c_proposals(self):
             if self._cur():
-                self.w.aux = {"n": time.time(), "kind": "proposals", "data": self.engine.proposals(self._cur())}
+                self._aux("proposals", self.engine.proposals(self._cur()), self._req, self._cur())
 
         def c_proposals_make(self):
-            cid = self._cur()
+            cid, req = self._cur(), self._req
 
             if (STORE.chat(cid) or {}).get("kind") not in ("rp", "group"):
                 return self._toast("Card proposals are only for story chats.", "warn")
 
             def job():
                 self.engine.propose_cards(cid)
-                self.c_proposals()
+                self._aux("proposals", self.engine.proposals(cid), req, cid)
             if self.engine.run(job):
                 self._toast("Drafting proposals…")
 
@@ -14132,21 +15825,40 @@ def _(
 
         # translations
         def c_translate(self, mid):
-            if self._cur():
-                self.tr.ask(self._cur(), int(mid))
+            """The reader asks for the Indonesian version of a reply: it goes first in the Translator's queue. It shows up
+            with the history; a failure answers aux "translate" {error, root}."""
+            cid, req, root = self._cur(), self._req, int(mid)
+
+            def fail(text):
+                self._aux("translate", {"error": text, "root": root}, req, cid)
+            if not cid:
+                return fail("Open a chat first.")
+            if not self.tr.wanted(cid):
+                return fail("This chat gets no Indonesian versions (only story chats with English narration, "
+                            "and only while they are on).")
+            if not SERVERS.ready():
+                return fail("The model server isn't ready yet.")
+            self.tr.ask(cid, root, req=req)
 
         def c_wordorder(self, text):
             """One breakdown at a time, newest request first: lines pointed at in passing are skipped, not queued at the
-            model server ahead of the next turn. Cached lines come back at once."""
-            cid = self._cur()
+            model server ahead of the next turn. Cached lines come back at once. A skipped request answers
+            {text, skipped: true}, a failed one {text, error}, so the page never keeps waiting."""
+            cid, req = self._cur(), getattr(self, "_req", None)
             if not cid:
-                return
+                return self._aux("wordorder", {"text": text, "error": "Open a chat first."}, req)
             lock = self.__dict__.setdefault("_wo_lock", threading.Lock())
             with lock:
-                self._wo_next = (cid, text)
-                if getattr(self, "_wo_running", False):
-                    return  # the running job takes the newest request when it ends
+                replaced = getattr(self, "_wo_next", None)
+                self._wo_next = (cid, text, req)
+                running = getattr(self, "_wo_running", False)
                 self._wo_running = True
+            if replaced:  # a newer request came before this one started
+                self._aux("wordorder", {"text": replaced[1], "skipped": True}, replaced[2], replaced[0])
+            if running:
+                return  # the running job takes the newest request when it ends
+            # its own stop: the reader's Stop is for the reply (and stays set until the next turn), not for this
+            halt = getattr(self.tr, "halt", None)
 
             def job():
                 while True:
@@ -14155,38 +15867,54 @@ def _(
                         if not nxt:
                             self._wo_running = False
                             return
+                    cid, text, req = nxt
                     try:
-                        data = self.tr.word_order(*nxt)
+                        data = self.tr.word_order(cid, text, stop=halt)
                     except Exception:
                         data = None
                     if data:
-                        self.w.aux = {"n": time.time(), "kind": "wordorder", "data": data}
-                    elif getattr(self, "_wo_next", None) is None:
-                        self._toast("Couldn't break this sentence down. Try again.", "warn")
+                        self._aux("wordorder", data, req, cid)
+                        continue
+                    fail = "Couldn't break this sentence down. Try again."
+                    self._aux("wordorder", {"text": text, "error": fail}, req, cid)
+                    if getattr(self, "_wo_next", None) is None:
+                        self._toast(fail, "warn")
             threading.Thread(target=job, daemon=True).start()
 
         # learning pack (German and English, explained in Indonesian)
-        def _learn_job(self, kind, fn, fail):
-            """Run a learning task beside the widget (it asks the model); its result goes to the page as aux `kind`."""
+        def _learn_job(self, kind, fn, fail, echo=None):
+            """Run a learning task beside the widget (it asks the model); its result goes to the page as aux `kind`, and
+            so does a failure ({error, ...echo}): the page stops showing it as loading."""
+            req, cid, echo = self._req, self._cur(), dict(echo or {})
+
             def job():
                 try:
                     data = fn()
                 except Exception as e:
-                    self._toast(f"{fail} ({type(e).__name__}: {e})", "warn")
-                    return
+                    text = str(e) if isinstance(e, LearnError) else f"{fail} ({type(e).__name__}: {str(e)[:200]})"
+                    self._toast(text, "warn")
+                    return self._aux(kind, {"error": text, **echo}, req, cid)
                 if data:
-                    self.w.aux = {"n": time.time(), "kind": kind, "data": data}
+                    self._aux(kind, data, req, cid)
                 else:
                     self._toast(fail, "warn")
+                    self._aux(kind, {"error": fail, **echo}, req, cid)
             threading.Thread(target=job, daemon=True).start()
 
         def c_help_write(self, text, lang=None):
             cid = self._cur()
-            self._learn_job("help_write", lambda: self.learner.help_write(cid, text, lang), "Couldn't write that line. Try again.")
+            self._learn_job("help_write", lambda: self.learner.help_write(cid, text, lang), "Couldn't write that line. Try again.",
+                            {"input": text})
 
         def c_switch_subject(self, text):
             cid = self._cur()
-            self._learn_job("switch", lambda: self.learner.switch_subject(cid, text), "Couldn't switch the subject. Try again.")
+            self._learn_job("switch", lambda: self.learner.switch_subject(cid, text), "Couldn't switch the subject. Try again.",
+                            {"text": text})
+
+        def c_correct(self, mid):
+            """Check a player message again after its correction failed (same background rules: after the reply)."""
+            self.learner.retry_correction(self._cur(), int(mid))
+            self._toast("Checking it again…")
 
         def c_save_card(self, kind, term, translation="", note="", example="", lang=""):
             ok = self.learner.save_card(self._cur(), kind, term, translation, note, example, lang)
@@ -14196,32 +15924,32 @@ def _(
         def c_challenge(self, lang="de"):
             cid = self._cur()
             self._learn_job("challenge", lambda: self.learner.challenge(cid, lang),
-                            "No story line to practice with yet. Play a few turns first.")
+                            "No story line to practice with yet. Play a few turns first.", {"lang": lang})
 
         def c_challenge_check(self, answer, ref, lang, prompt_id=""):
             cid = self._cur()
             self._learn_job("challenge_result", lambda: self.learner.challenge_check(cid, answer, ref, lang, prompt_id),
-                            "Couldn't check the answer. Try again.")
+                            "Couldn't check the answer. Try again.", {"ref": ref, "lang": lang})
 
         def c_session(self):
             cid = self._cur()
             self._learn_job("session", lambda: self.learner.session(cid), "Couldn't put the session together. Try again.")
 
         def c_skills(self):
-            self.w.aux = {"n": time.time(), "kind": "skills", "data": self.learner.skills(self._cur())}
+            self._aux("skills", self.learner.skills(self._cur()), self._req)
 
         def c_skill_add(self, lang, skill, points=1):
-            self.w.aux = {"n": time.time(), "kind": "skills", "data": self.learner.skill_add(lang, skill, points, self._cur())}
+            self._aux("skills", self.learner.skill_add(lang, skill, points, self._cur()), self._req)
 
         # pamor
         def c_fame_suggest(self):
-            cid = self._cur()
+            cid, req = self._cur(), self._req
             if (STORE.chat(cid) or {}).get("kind") not in ("rp", "group"):
                 return self._toast("Fame suggestions are only for story chats.", "warn")
 
             def job():
                 rows = self.engine.suggest_fame(cid)
-                self.w.aux = {"n": time.time(), "kind": "fame", "data": {"chat_id": cid, "rows": rows}}
+                self._aux("fame", {"chat_id": cid, "rows": rows}, req, cid)
             if self.engine.run(job):
                 self._toast("Drafting fame suggestions…")
 
@@ -14248,7 +15976,7 @@ def _(
                 return
             st = WORLD.state(cid, STORE.path_ids(cid))
             rows = THREADS.list(cid, now=st["time"], include_closed=True)
-            self.w.aux = {"n": time.time(), "kind": "threads", "data": {"chat_id": cid, "rows": rows, "kinds": list(Threads.KINDS)}}
+            self._aux("threads", {"chat_id": cid, "rows": rows, "kinds": list(Threads.KINDS)}, self._req, cid)
 
         def c_thread_add(self, kind, title, due="", who=""):
             cid = self._cur()
@@ -14379,12 +16107,12 @@ def _(
             self.w.card = self.card_info(int(card_id))
 
         def c_schema_get(self, type):
-            self.w.aux = {"n": time.time(), "kind": "schema", "data": CARDS.schema(type)}
+            self._aux("schema", CARDS.schema(type), self._req)
 
         def c_schema_save(self, schema):
             sch = CARDS.save_schema(schema if isinstance(schema, dict) else json.loads(schema))
             self.w.boot = self.boot()
-            self.w.aux = {"n": time.time(), "kind": "schema", "data": sch}
+            self._aux("schema", sch, self._req)
             self.w.toast = {"n": time.time(), "text": f"Schema {sch['type']} saved (version {sch['version']})."}
 
         # model

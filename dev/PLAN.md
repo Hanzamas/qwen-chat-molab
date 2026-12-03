@@ -820,3 +820,31 @@ dicatat di bawah sebagai usulan.
       sendiri setelah sekitar 15 detik dalam satu ucapan.
 - [x] Word order satu permintaan sekaligus, yang terbaru menang: menunjuk lima kalimat sambil lalu tidak lagi
       mengantrekan lima panggilan model di depan giliran cerita berikutnya.
+
+### Audit menyeluruh (4 area, sekitar 50 temuan, semua difix; belum dites di GPU/browser asli)
+
+- [x] Turn engine: checker (state/fakta/kontinuitas) melihat balasan yang dicek; edit balasan AI membawa efeknya;
+      angka tool dibatasi (world_advance ≤ 1 tahun, tolak ≤0/NaN); prompt diukur seperti yang dikirim (termasuk
+      catatan per-turn) dan max_tokens dijepit ke sisa window; compaction gagal tidak bikin chat nyangkut (back-off,
+      lanjut tanpa compact kalau muat); off-screen yang dibatalkan tidak dobel; >10 tool call tidak membuang narasi;
+      speaker @Nama ikut ke retry; AFK baca head terbaru; balasan kosong/thinking-only dicoba ulang tanpa thinking;
+      pesan yang terlalu besar dapat error jelas; review kartu double-click dihitung sekali.
+- [x] State dan memori: id memori tidak dipakai ulang (memori hantu); replay status/canon menurut urutan path (flush
+      compaction tidak menimpa giliran baru); nilai stat aneh dan lompatan waktu raksasa tidak merusak prompt;
+      snapshot beku per branch; memori user/card, forget dan fakta dari turn ikut rollback/swipe; pending story tidak
+      terhapus chat lain; id timeline tidak dipakai ulang; vektor lore ikut edit/hapus; migrasi lama atomik;
+      default kartu dipasang ulang setelah Load/Restore; prompt beku dibatasi 35% konteks (yang dipotong muncul di
+      peringatan tab Story); housekeeping side_log/cache; 3 cadangan .before-import.
+- [x] Pekerja latar dan server: translator berhenti setelah 3 kali gagal (back-off); event latar tidak memindah chat;
+      crash vLLM setelah ready terdeteksi (+ batas waktu start); Word order tidak mati setelah Stop; tool web menolak
+      localhost/IP privat/metadata (SSRF) dan lang wiki divalidasi; budget thinking untuk preset tanpa "off";
+      koreksi mengalah ke turn baru, gagalnya bisa dicoba ulang (`correct`); ServerManager selamat saat cell
+      dijalankan ulang; kartu vocab tidak dobel; API key/token disensor di log; batas kartu baru per hari
+      (`learn_new_cap`, 20); lampiran besar berhenti dibaca di batas teks.
+- [x] UI: tombol yang ditolak saat balasan jalan dinonaktifkan dan Edit tidak hilang; hasil telat tidak menimpa modal
+      berisi ketikan; Stop selalu berhenti; semua loading (Whisper, Word order, challenge, help) selesai saat error;
+      jawaban telat/chat lain dibuang (req + chat_id); double-click aman; daftar chat bisa keyboard; dikte tidak
+      menimpa ketikan; scroll tidak ditarik ke bawah saat membaca; Copy jujur tanpa Clipboard API; konfirmasi buang
+      ketikan; fokus modal; indikator kernel tidak menjawab; file besar tidak dikirim ulang; dir="auto".
+- [ ] Belum: DNS rebinding antara cek host dan fetch browser; side request yang mengirim seluruh history (continue,
+      state check, pilihan) masih memakai max_tokens tetap.

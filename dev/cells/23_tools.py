@@ -228,7 +228,7 @@ class ToolBox:
 
     def t_fact_save(self, chat_id, mid, claim, source_url="", source_title="", confidence=0.8, status="terverifikasi"):
         return self.mem.fact_save(claim, source_url, source_title, self._world_id(chat_id),
-                                  self._num(confidence, "confidence", 0.0, 1.0, 0.8), status)
+                                  self._num(confidence, "confidence", 0.0, 1.0, 0.8), status, message_id=mid)
 
     # ---------- memory and history ----------
 

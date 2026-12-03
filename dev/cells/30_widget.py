@@ -569,6 +569,7 @@ class ChatApp:
             c = PROMPT.ctx(cid)
             used = self.engine.compactor.maybe(cid, TOOLS.specs(c), TOOLS, lambda m: self.on_event("status", m), force=True)
             self.engine.last_used[cid] = used
+            self.engine.compact_backoff.pop(cid, None)  # it worked: idle compaction may try again
             self.on_event("status", "")
             self.on_event("history", cid)
             self.on_event("ctx", {"used": used, "max": LLM_CLIENT.max_context()})
@@ -696,11 +697,9 @@ class ChatApp:
         rows = MEM.search(q, ctx, limit=50, kinds=("fact", "summary_core")) if q.strip() else STORE.q(
             "SELECT * FROM memories ORDER BY id DESC LIMIT 100")
         def where(r):
-            if r.get("scope") not in MEM.BRANCHED or "visible" not in ctx:
+            if not cid or "visible" not in ctx:
                 return ""
-            if r.get("message_id") and r["message_id"] not in ctx["visible"]:
-                return "other"
-            return "" if MEM._visible(r, ctx) else "forgotten"
+            return MEM.where(r, ctx)  # user/card memories of a rolled-back turn count as 'other' too
         rows = [{**r, "other_branch": where(r) == "other", "forgotten_here": where(r) == "forgotten"} for r in rows]
         self._aux("memory", {"q": q, "rows": rows, "log": MEM.log(limit=40)}, self._req, cid)
 
