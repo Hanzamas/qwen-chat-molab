@@ -919,3 +919,24 @@ diminta, streak tidak hilang, cerita tidak pernah diblokir. Level B1 Hanz tetap 
 - [x] Kata Inggris "sulit" yang sebenarnya umum (Zipf ≥ 4.5) tidak ditandai.
 - [x] Log kualitas: tiap keputusan gate dihitung (`learn_stats.gates`) dan tampil di "Quality checks" tab Play.
 - [ ] Belum: ambang 90% (boss) dan 85% (cerita) belum diukur terhadap balasan model asli; mungkin perlu disetel.
+
+### Naik band lewat boss + jalur bahasa Inggris (selesai; belum dites di Molab/GPU/browser asli)
+
+Alasan: meter pembaca naik 7-10 poin sehari (A0 → B1 dalam seminggu), padahal kemampuan asli butuh berbulan-bulan.
+
+- [x] XP dari main hanya mengisi bar sampai batas atas band yang sudah terbuka; sisanya dibuang (tetap tercatat di
+      `earned`). Baris lama dimigrasi ke band nilainya, jadi tidak ada yang turun.
+- [x] 5 bintang per band; ★5 = bar penuh → event `boss_ready` ("Boss unlocked!") sekali per band. Bintang dari main
+      memicu perayaan kecil, bintang dari setelan manual tidak.
+- [x] Boss siap begitu bar penuh; gagal → coba lagi besoknya (tanpa penalti). Lulus → band berikut terbuka, nilai ke
+      awal band itu +5. Poin percobaan menjawab dalam bahasa target naik 20 → 25. C1 dapat boss latihan seminggu sekali.
+- [x] "My level" dan "Too easy" tetap bisa menaikkan level tanpa boss.
+- [x] Jalur bahasa Inggris (`learn_game_en`, default nyala kalau cerita bukan bahasa Inggris; sakelar di tab Play):
+      kata Inggris sendiri dan koreksi "ok" memberi XP Inggris; pesan campuran memberi XP ke dua bahasa.
+- [x] Quest merangkai kalimat: 38 pola A2-C1 (because, although, if…would, passive, past perfect, …), dinilai tanpa
+      model, maks 1 quest Inggris aktif.
+- [x] Rebuild: kalimatmu yang sudah dikoreksi dipotong 3-7 bagian dan disusun ulang dengan tap; +0.2 XP, maks 2.0
+      sehari per bahasa.
+- [x] XP "talk" dari skor shadowing ≥ 60 (maks 2.0 sehari per bahasa). Boss bahasa Inggris.
+- [ ] Belum: boss Inggris dari model asli, ketepatan pola terhadap kalimat Inggris asli pembaca, shadowing mengirim
+      skor di browser asli, notebook belum dibuka interaktif.
