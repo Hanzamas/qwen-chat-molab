@@ -36,6 +36,7 @@ class ChatApp:
     def __init__(self):
         self.w = ChatWidget()
         self.engine = Engine(emit=self.on_event)
+        self.tr = Translator(self.engine)
         self.limit = EngineView.DISPLAY_LIMIT
         self._live_t = 0.0
         self._cards_lock = threading.Lock()
@@ -46,6 +47,8 @@ class ChatApp:
         old = getattr(reg, "app", None)
         if old is not None:
             old.dead = True
+            if getattr(old, "tr", None):
+                old.tr.dead = True
             if old._after_import in STORE.import_hooks:
                 STORE.import_hooks.remove(old._after_import)
         reg.app = self
@@ -619,6 +622,26 @@ class ChatApp:
         chat = STORE.chat(self._cur())
         if chat:
             self.w.story = self.story_info(chat)
+
+    # translations
+    def c_translate(self, mid):
+        if self._cur():
+            self.tr.ask(self._cur(), int(mid))
+
+    def c_wordorder(self, text):
+        cid = self._cur()
+
+        def job():
+            try:
+                data = self.tr.word_order(cid, text)
+            except Exception:
+                data = None
+            if data:
+                self.w.aux = {"n": time.time(), "kind": "wordorder", "data": data}
+            else:
+                self._toast("Couldn't break this sentence down. Try again.", "warn")
+        if cid:
+            threading.Thread(target=job, daemon=True).start()
 
     # pamor
     def c_fame_suggest(self):

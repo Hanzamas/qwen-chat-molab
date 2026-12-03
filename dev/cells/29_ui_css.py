@@ -122,6 +122,29 @@ UI_CSS = r"""
 .qr-md .qtr { color:var(--tr); font-style:italic; font-size:.94em; }
 .qr.learn .qr-md .qtr { filter:blur(5px); transition:filter .15s; }
 .qr.learn .qr-md .qtr:hover { filter:none; }
+.qr-para { position:relative; }
+.qr-trid { display:none; color:var(--text); font-size:.95em; line-height:1.6; background:var(--panel); border:1px solid var(--line);
+  border-radius:10px; padding:8px 12px; }
+.qr-para:hover > .qr-trid { display:block; position:absolute; left:0; right:0; top:calc(100% - 6px); z-index:6;
+  box-shadow:0 8px 22px rgba(0,0,0,.18); pointer-events:none; }
+.qr-para:has(.qq:hover) > .qr-trid { display:none; }
+.qr-msg.tr-open .qr-trid { display:block; position:static; box-shadow:none; margin:2px 0 12px; }
+.qr.trhover .qr-md .qtr { display:none; }
+.qr.trhover .qr-md .qq[data-tr] { position:relative; cursor:help; text-decoration:underline dotted color-mix(in srgb, var(--accent) 55%, transparent);
+  text-underline-offset:4px; outline:none; }
+.qr.trhover .qr-md .qq[data-tr]:hover::after, .qr.trhover .qr-md .qq[data-tr]:focus::after { content:attr(data-tr); position:absolute;
+  left:0; bottom:calc(100% + 6px); width:max-content; max-width:min(420px, 80vw); white-space:normal; font-style:normal;
+  color:var(--text); background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:6px 10px; z-index:7;
+  box-shadow:0 8px 22px rgba(0,0,0,.18); pointer-events:none; }
+.wo-h { font-size:12px; color:var(--muted); margin:10px 0 4px; }
+.wo-row { display:flex; flex-wrap:wrap; gap:6px; }
+.wo-chip { display:inline-flex; flex-direction:column; align-items:center; gap:2px; padding:6px 10px; border-radius:8px; font-size:14px;
+  border:1px solid color-mix(in srgb, var(--c, #888780) 45%, transparent); background:color-mix(in srgb, var(--c, #888780) 16%, transparent); }
+.wo-chip small { font-size:11px; color:var(--muted); }
+.wo-key { flex-direction:row; padding:2px 8px; font-size:12px; }
+.wo-legend { margin-top:12px; }
+.wo-verb { --c:#E24B4A; } .wo-subject { --c:#378ADD; } .wo-object { --c:#639922; } .wo-place { --c:#BA7517; } .wo-time { --c:#D4537E; }
+.wo-negation { --c:#7F77DD; } .wo-connector, .wo-other { --c:#888780; }
 .qr.learn .qr-md .qq { cursor:help; text-decoration:underline dotted color-mix(in srgb, var(--accent) 60%, transparent); text-underline-offset:4px; }
 
 /* thinking and tools */

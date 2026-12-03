@@ -84,7 +84,7 @@ function inline(s, learn) {
   t = t.replace(/(^|[\s(])_([^_\n]+)_(?=[\s).,!?;:]|$)/g, "$1<em>$2</em>");
   // dialogue: quoted speech, then a translation in parentheses right after it
   t = t.replace(/(&quot;|“|„|«)([^\n]{1,600}?)(&quot;|”|“|»)(\s*)\(([^()\n]{1,400})\)/g,
-    (m, a, q, b, sp, tr) => `<span class="qq" data-q="${plain(q)}">${a}${q}${b}</span>${sp}<span class="qtr">(${tr})</span>`);
+    (m, a, q, b, sp, tr) => `<span class="qq" data-q="${plain(q)}" data-tr="${plain(tr)}" tabindex="0">${a}${q}${b}</span>${sp}<span class="qtr">(${tr})</span>`);
   return restore(t);
   // a kept link can hold a kept code span: restore until none is left
   function restore(x) {

@@ -102,7 +102,7 @@ function render({ model, el }) {
   const $ = (q) => el.querySelector(q);
   const scroll = $(".qr-scroll"), list = $(".qr-list"), liveBox = $(".qr-live"), input = $(".qr-input");
   const drawer = $(".qr-drawer"), dbody = $(".qr-drawer-body"), modal = $(".qr-modal");
-  const state = { tab: "chat", pending: [], open: new Set(), cardView: null, learn: false, studioCard: null, libFilter: "",
+  const state = { tab: "chat", pending: [], open: new Set(), trOpen: new Set(), trAsked: new Set(), cardView: null, learn: false, studioCard: null, libFilter: "",
     cards: new Map() };
   const rootActive = () => el.getRootNode().activeElement || document.activeElement;
   const els = new Map();
@@ -301,13 +301,27 @@ function render({ model, el }) {
       ${live ? '<button class="qr-btn qr-sm qr-think-follow" data-act="think-follow" hidden>Follow</button>' : ""}
       <button class="qr-btn qr-sm qr-think-full" data-act="think-full">Show full</button></details>`;
   }
+  // Story replies: one block per paragraph with its Indonesian version (on hover, or under it once opened).
+  const storyChat = () => ["rp", "group"].includes(get("chat").kind);
+  function paraHTML(it) {
+    const tr = it.tr_id || null;
+    return it.content.split(/\n\s*\n/).map((s) => s.trim()).filter(Boolean).map((p, i) =>
+      `<div class="qr-para">${speakers(md(p, state.learn))}${tr && tr[i] ? `<div class="qr-trid" lang="id">${esc(tr[i])}</div>` : ""}</div>`).join("");
+  }
+  function askTr(root, loud) {
+    if (state.trAsked.has(root)) return;
+    state.trAsked.add(root);
+    send("translate", { mid: root });
+    if (loud) toast("Translating into Indonesian…");
+  }
+  const trBtn = (it) => storyChat() && !it.ooc ? `<button class="qr-icon qr-xs ${state.trOpen.has(it.root) ? "on" : ""}" data-act="tr-toggle" data-id="${it.root}" title="Indonesian translation">${icon("learn")}</button>` : "";
   function actionsBar(it) {
     const sw = it.swipe && it.swipe[1] > 1
       ? `<span class="qr-swipe"><button class="qr-icon qr-xs" data-act="swipe" data-id="${it.id}" data-dir="-1">${icon("left")}</button>${it.swipe[0]}/${it.swipe[1]}<button class="qr-icon qr-xs" data-act="swipe" data-id="${it.id}" data-dir="1">${icon("right")}</button></span>` : "";
     const b = (act, ic, title, id = it.id) => `<button class="qr-icon qr-xs" data-act="${act}" data-id="${id}" title="${title}">${icon(ic)}</button>`;
     const ba = (act, ic, title) => b(act, ic, title, it.answer_id || it.id);
     if (it.kind === "user") return `<div class="qr-actions">${sw}${it.has_note ? b("note-view", "eye", "System note for this turn") : ""}${b("copy", "copy", "Copy")}${b("edit", "edit", "Edit (creates a branch)")}${b("pin", "pin", it.pinned ? "Unpin" : "Pin")}${b("branch", "branch", "Branch from here")}${b("delete", "trash", "Delete")}</div>`;
-    return `<div class="qr-actions">${sw}${b("copy", "copy", "Copy")}${b("reroll", "refresh", "Regenerate")}${b("continue", "forward", "Continue")}${ba("edit", "edit", "Edit")}${ba("pin", "pin", it.pinned ? "Unpin" : "Pin")}${ba("chapter", "bookmark", "Mark chapter")}${ba("fact-check", "flag", "Fact-check")}${ba("continuity", "users", "Check continuity")}${b("branch", "branch", "Branch from here")}${b("delete", "trash", "Delete")}</div>`;
+    return `<div class="qr-actions">${sw}${trBtn(it)}${b("copy", "copy", "Copy")}${b("reroll", "refresh", "Regenerate")}${b("continue", "forward", "Continue")}${ba("edit", "edit", "Edit")}${ba("pin", "pin", it.pinned ? "Unpin" : "Pin")}${ba("chapter", "bookmark", "Mark chapter")}${ba("fact-check", "flag", "Fact-check")}${ba("continuity", "users", "Check continuity")}${b("branch", "branch", "Branch from here")}${b("delete", "trash", "Delete")}</div>`;
   }
   function statsLine(st) {
     if (!st) return "";
@@ -418,10 +432,10 @@ function render({ model, el }) {
       <div class="qr-problem"><div class="qr-q">${esc(p.question)}</div>
       ${p.options.map((o, oi) => `<div class="qr-opt"><button class="qr-opt-main" data-act="choose" data-text="${esc(o)}">${esc(o)}</button>
         <button class="qr-icon qr-xs" data-act="choose-edit" data-text="${esc(o)}" title="Edit first">${icon("edit")}</button></div>`).join("")}</div>`).join("")}</div>` : "";
-    return `${chap}<div class="qr-msg qr-bot ${it.ooc ? "ooc" : ""} ${it.pinned ? "pinned" : ""}" data-id="${it.id}">
+    return `${chap}<div class="qr-msg qr-bot ${it.ooc ? "ooc" : ""} ${it.pinned ? "pinned" : ""} ${state.trOpen.has(it.root) ? "tr-open" : ""}" data-id="${it.id}" data-root="${it.root}">
       ${think}${toolChips(it.tools, k)}
       ${dice ? `<div class="qr-dices">${dice}</div>` : ""}
-      <div class="qr-md">${it.ooc ? '<span class="qr-ooc">OOC</span>' : ""}${speakers(md(it.content, state.learn))}</div>
+      <div class="qr-md">${it.ooc ? '<span class="qr-ooc">OOC</span>' : ""}${storyChat() && !it.ooc ? paraHTML(it) : speakers(md(it.content, state.learn))}</div>
       ${it.partial ? `<div class="qr-partial">${icon("warn")}Reply cut off. <button class="qr-btn qr-sm" data-act="continue" data-id="${it.id}">Continue</button></div>` : ""}
       ${it.error ? `<div class="qr-error">${esc(it.error)}</div>` : ""}
       ${flags ? `<div class="qr-flags">${flags}<button class="qr-btn qr-sm" data-act="reroll" data-id="${it.id}">${icon("refresh")}Regenerate</button></div>` : ""}
@@ -446,7 +460,8 @@ function render({ model, el }) {
     for (const it of items) {
       const key = `${it.kind}-${it.kind === "bot" ? it.root : it.id}`;
       keep.add(key);
-      const sig = JSON.stringify(it) + (state.learn ? "L" : "") + (state.avSig || "") + (it.root === state.lastBot ? "Z" : "");
+      const sig = JSON.stringify(it) + (state.learn ? "L" : "") + (state.avSig || "") + (it.root === state.lastBot ? "Z" : "")
+        + (state.trOpen.has(it.root) ? "T" : "");
       let node = els.get(key);
       if (!node || node._sig !== sig) {
         const tmp = document.createElement("div");
@@ -677,6 +692,8 @@ function render({ model, el }) {
       <label>Fact checker<select data-set="fact_mode">${[["mati", "Off"], ["latar", "In the background"], ["ketat", "Strict (before the reply ends)"]].map(([v, l]) => `<option value="${v}" ${(s.fact_mode || "latar") === v ? "selected" : ""}>${l}</option>`).join("")}</select></label>
       ${c.kind === "group" ? `<label>Group mode<select data-set="group_mode"><option value="narrator" ${s.group_mode !== "single" ? "selected" : ""}>GM narrator (several characters per reply)</option><option value="single" ${s.group_mode === "single" ? "selected" : ""}>One character per reply</option></select></label>` : ""}
       <label class="qr-check"><input type="checkbox" data-set="learn" ${s.learn ? "checked" : ""}> Language learning mode (translations hidden, click dialogue for an explanation)</label>
+      <label class="qr-check"><input type="checkbox" data-set="tr_hover" ${s.tr_hover !== false ? "checked" : ""}> Show dialogue translations on hover instead of inline</label>
+      <label>Indonesian version of the story<select data-set="tr_id">${[["auto", "Made in the background"], ["demand", "Only when I hover or open it"], ["off", "Off"]].map(([v, l]) => `<option value="${v}" ${(s.tr_id || "auto") === v ? "selected" : ""}>${l}</option>`).join("")}</select></label>
     </section>
     <section><h4>Sampler <button class="qr-btn qr-sm" data-act="smp-reset">Reset to the model card</button></h4>
       ${slider("temperature", "Temperature", 0, 2, 0.05, 1)}${slider("top_p", "Top-p", 0, 1, 0.01, 0.95)}${slider("top_k", "Top-k", 0, 200, 1, 20)}
@@ -737,6 +754,19 @@ function render({ model, el }) {
       <div class="qr-row"><input class="qr-know-new" placeholder="Add something they know or believe"><select class="qr-know-kind">${kinds.map((x) => `<option value="${x}">${lab(x)}</option>`).join("")}</select>
         <button class="qr-btn qr-sm" data-act="know-add">${icon("plus")}Add</button></div>`;
   }
+  // ---------- word order ----------
+  // Chunks of a foreign line colored by what they do; the numbers show where each lands in English and Indonesian.
+  const WO_ROLES = ["verb", "subject", "object", "place", "time", "negation", "connector"];
+  function woHTML(d) {
+    const chunks = d.chunks || [];
+    const roleOf = (k) => (chunks[k - 1] || {}).role || "other";
+    const chip = (text, role, n, sub) => `<span class="wo-chip wo-${esc(role)}"><span>${esc(text)}</span><small>${n}${sub ? ` · ${esc(sub)}` : ""}</small></span>`;
+    return `<div class="wo-h">Original</div><div class="wo-row">${chunks.map((c, i) => chip(c.text, c.role, i + 1, c.gloss)).join("")}</div>
+      <div class="wo-h">English (natural)</div><div class="wo-row">${(d.en || []).map((x) => chip(x.text, roleOf(x.chunk), x.chunk)).join("")}</div>
+      <div class="wo-h">Indonesian (natural)</div><div class="wo-row">${(d.id || []).map((x) => chip(x.text, roleOf(x.chunk), x.chunk)).join("")}</div>
+      <div class="wo-row wo-legend">${WO_ROLES.map((r) => `<span class="wo-chip wo-${r} wo-key">${r}</span>`).join("")}</div>`;
+  }
+
   // ---------- pamor (fame) ----------
   const FAME_LEVELS = ["bintang", "terkenal", "dikenal di lingkungannya", "biasa"], TOP_FAME = ["bintang", "terkenal"];
   function topHTML(st) {
@@ -968,6 +998,13 @@ function render({ model, el }) {
     return true;
   };
   listen("input", markDirty);
+  // pointing at a story paragraph that has no Indonesian version yet asks for one (once per reply)
+  listen("mouseover", (e) => {
+    const p = e.target.closest && e.target.closest(".qr-para");
+    if (!p || p.querySelector(".qr-trid")) return;
+    const root = Number((p.closest(".qr-msg") || {}).dataset?.root);
+    if (root && ((get("chat").settings || {}).tr_id || "auto") !== "off") askTr(root, false);
+  });
   listen("change", (e) => { if (e.target.classList && e.target.classList.contains("fm-fame")) fameCount(); });
   listen("change", markDirty);
   dbody.addEventListener("change", (e) => {
@@ -989,6 +1026,7 @@ function render({ model, el }) {
       const v = t.type === "checkbox" ? t.checked : t.type === "number" ? (t.value === "" ? null : Number(t.value)) : t.value || null;
       send("settings", { [t.dataset.set]: v });
       if (t.dataset.set === "learn") { state.learn = !!v; el.classList.toggle("learn", state.learn); els.clear(); list.innerHTML = ""; renderHistory(); }
+      if (t.dataset.set === "tr_hover") el.classList.toggle("trhover", !!v);
     } else if (t.dataset.smp) {
       const s = { ...((get("chat").settings || {}).sampling || {}) };
       if (t.value === "") delete s[t.dataset.smp]; else s[t.dataset.smp] = Number(t.value);
@@ -1052,6 +1090,15 @@ function render({ model, el }) {
       case "fact-check": send("fact_check", { mid }); break;
       case "continuity": send("continuity", { mid }); break;
       case "choose": send("choose", { text: btn.dataset.text }); fol.jump(); break;
+      case "tr-toggle": {
+        state.trOpen.has(id) ? state.trOpen.delete(id) : state.trOpen.add(id);
+        const msg = btn.closest(".qr-msg");
+        if (msg) msg.classList.toggle("tr-open", state.trOpen.has(id));
+        btn.classList.toggle("on", state.trOpen.has(id));
+        const it = ((model.get("history") || {}).items || []).find((x) => x.root === id);
+        if (state.trOpen.has(id) && it && !it.tr_id) askTr(id, true);
+        break; }
+      case "wordorder": send("wordorder", { text: btn.dataset.text }); toast("Breaking the sentence down…"); break;
       case "choose-edit": input.value = btn.dataset.text; grow(); input.focus(); break;
       case "think-follow": { const box = btn.parentElement.querySelector(".qr-think-box"); thinkFollow = true; btn.hidden = true; box.scrollTop = box.scrollHeight; break; }
       case "think-full": { const d = btn.closest(".qr-think"); d.classList.toggle("full"); btn.textContent = d.classList.contains("full") ? "Collapse" : "Show full"; break; }
@@ -1222,7 +1269,9 @@ function render({ model, el }) {
         <div class="qr-muted">kwargs ${esc(JSON.stringify(d.kwargs))} · sampler ${esc(JSON.stringify(d.sampling))}</div>
         <h4>System (frozen)</h4><pre class="qr-pre">${esc(d.system)}</pre><h4>Last message + temporary block</h4><pre class="qr-pre">${esc(d.last_user_text)}</pre>`);
     else if (a.kind === "search") openModal(`Results for "${d.q}"`, (d.results || []).map((r) => `<button class="qr-libitem" data-act="jump-to" data-chat="${r.chat_id}" data-id="${r.id}"><b>${esc(r.title)}</b><span>${esc(r.snippet)}</span></button>`).join("") || "Nothing found.");
+    else if (a.kind === "wordorder") openModal("Word order", woHTML(d));
     else if (a.kind === "learn") openModal("Explanation", `<blockquote>${esc(d.text)}</blockquote><p><b>${esc(d.translation || "")}</b></p>
+        <button class="qr-btn qr-sm" data-act="wordorder" data-text="${esc(d.text)}">${icon("learn")}Word order</button>
         ${Array.isArray(d.grammar) && d.grammar.length ? `<ul>${d.grammar.map((g) => `<li>${esc(typeof g === "string" ? g : JSON.stringify(g))}</li>`).join("")}</ul>` : ""}
         ${(Array.isArray(d.vocab) ? d.vocab : []).filter((v) => v && typeof v === "object").map((v) => `<div class="qr-memrow"><b>${esc(v.term)}</b><span>${esc(v.translation)} <span class="qr-muted">${esc(v.note || "")}</span></span>
           <button class="qr-btn qr-sm" data-act="vocab-add" data-term="${esc(v.term)}" data-tr="${esc(v.translation)}" data-note="${esc(v.note || "")}" data-ex="${esc(d.text)}">${icon("plus")}</button></div>`).join("")}`);
@@ -1252,6 +1301,7 @@ function render({ model, el }) {
     const c = get("chat");
     const learn = !!((c.settings || {}).learn);
     if (learn !== state.learn) { state.learn = learn; el.classList.toggle("learn", learn); els.clear(); list.innerHTML = ""; }
+    el.classList.toggle("trhover", (c.settings || {}).tr_hover !== false);
     if (state.lastChat !== c.id) { state.lastChat = c.id; state.studioCard = null; state.imageIntent = false; state.know = null; state.threads = null; state.props = null; els.clear(); list.innerHTML = ""; fol.jump(); }
     syncAvatars(); renderSpeakerBar();
     renderTop(); renderChats(); renderStudio(); renderDrawer(); renderHistory();

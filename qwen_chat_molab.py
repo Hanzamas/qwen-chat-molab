@@ -2193,6 +2193,72 @@ def _(datetime, json, re):
 
 @app.cell(hide_code=True)
 def _(re):
+    class SLOP:
+        """Tells of machine-made English prose in story narration: worn words and phrases, "not X but Y" reveals, em dashes,
+        staccato fragment runs, stacked three-item lists, and sentences all of one length. Lists adapted for fiction from
+        avoid-ai-writing (MIT, Conor Bronsdon), humanizer (MIT, Siqi Chen), stop-slop (MIT, Hardik Pandya) and antislop
+        (MIT, Miqdad Badjuber)."""
+
+        WORDS = ("delve", "tapestry", "testament", "palpable", "intricate", "vibrant", "realm", "beacon", "symphony",
+                 "bustling", "enduring", "interplay", "pivotal", "meticulous", "meticulously", "myriad", "plethora",
+                 "multifaceted", "nestled", "breathtaking", "kaleidoscope", "ministrations", "unspoken", "visceral",
+                 "electrifying", "undeniable", "unwavering", "resolute", "camaraderie")
+        PHRASES = (r"a mix of \w+ and \w+", r"barely above a whisper", r"shivers? (?:ran |went )?down (?:his|her|their|your) spine",
+                   r"sent a shiver", r"the weight of (?:it|his|her|their|your|the moment|everything)", r"something shifted",
+                   r"time (?:seemed to )?(?:stood|stand|slowed) still", r"hung (?:heavy )?in the air", r"the air (?:was )?thick with",
+                   r"couldn'?t help but", r"a breath (?:she|he|you|they) didn'?t know", r"for what felt like (?:an eternity|hours)",
+                   r"in that moment", r"(?:eyes|gaze) (?:sparkling|glinting|twinkling) with", r"a smile tugg(?:ed|ing) at",
+                   r"maybe,? just maybe", r"(?:the )?world (?:seemed to )?(?:narrow|narrowed|fade|faded) (?:away|to)",
+                   r"a dance (?:as old as|of)", r"let out a (?:breath|sigh) (?:she|he|you|they) didn'?t", r"it was as if",
+                   r"little did (?:he|she|they|you) know", r"(?:a|the) testament to")
+        NOT_BUT = (re.compile(r"\bnot (?:just |merely |only |simply )?[^.!?\n]{1,60}?,\s*but\b", re.I),
+                   re.compile(r"\b(?:wasn'?t|isn'?t|weren'?t|aren'?t)\s+(?:just |merely |only )?[^.!?\n]{1,50}\.\s+(?:It|He|She|They|This|That)\s+(?:was|is|were|are)\b"),
+                   re.compile(r"\bIt'?s not [^.!?\n]{1,50}\.\s+It'?s\b"))
+        TRIAD = re.compile(r"\b\w+(?: \w+)?, \w+(?: \w+)?,? and \w+", re.I)
+
+        @classmethod
+        def tells(cls, text):
+            """Short labels for what the text shows; [] when it reads clean. Dialogue in quotes is left out of the checks
+            (people talk in clichés), the narration is what counts."""
+            prose = re.sub(r"[\"“„«][^\"”“»\n]{0,600}[\"”“»]", " ", text or "")
+            prose = re.sub(r"\([^()\n]{0,400}\)", " ", prose)
+            low = prose.lower()
+            out = []
+            words = sorted({w for w in cls.WORDS if re.search(r"\b" + w + r"\b", low)})
+            phrases = [m.group(0) for p in cls.PHRASES for m in [re.search(p, low)] if m]
+            if words:
+                out.append("worn words: " + ", ".join(words[:5]))
+            if phrases:
+                out.append("stock phrases: " + "; ".join(f'"{p}"' for p in phrases[:4]))
+            nb = sum(len(r.findall(prose)) for r in cls.NOT_BUT)
+            if nb:
+                out.append(f"'not X but Y' reveals ×{nb}")
+            dashes = prose.count("—") + prose.count(" – ")
+            if dashes:
+                out.append(f"em dashes ×{dashes}")
+            sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", prose) if s.strip()]
+            lens = [len(s.split()) for s in sents]
+            run = best = 0
+            for n in lens:
+                run = run + 1 if n <= 4 else 0
+                best = max(best, run)
+            if best >= 3:
+                out.append("staccato fragment run")
+            triads = len(cls.TRIAD.findall(prose))
+            if triads >= 3:
+                out.append(f"three-item lists ×{triads}")
+            if len(lens) >= 10:
+                mean = sum(lens) / len(lens)
+                var = sum((n - mean) ** 2 for n in lens) / len(lens)
+                if mean and (var ** 0.5) / mean < 0.35:
+                    out.append("sentences all about the same length")
+            return out
+
+    return
+
+
+@app.cell(hide_code=True)
+def _(re):
     def _f(key, label, section, type_="text", core=True, visibility="model", **extra):
         return {"key": key, "label": label, "section": section, "type": type_, "core": core, "visibility": visibility, **extra}
 
@@ -6630,6 +6696,12 @@ def _(Lang, RELATIONS, Relations, TXT, hashlib, io, json, re, time, zipfile):
                     items.append({"kind": "summary", "id": f"s{s['id']}", "text": s["text"], "level": s["level"],
                                   "range": [pos.get(s["from_id"], 0) + 1, n]})
                     cur = None
+            rows = {m["id"]: m for m in path}
+            for it in items:  # an Indonesian version made for exactly this text (an edit or a reroll makes a new one)
+                if it["kind"] == "bot":
+                    tr = ((rows.get(it["root"]) or {}).get("meta") or {}).get("tr_id")
+                    if tr and tr.get("h") == hashlib.sha1((it["content"] or "").encode("utf-8")).hexdigest()[:16]:
+                        it["tr_id"] = tr["paras"]
             limit = limit or self.DISPLAY_LIMIT
             return {"items": items[-limit:], "total": len(items), "chapters": sorted(
                 ({"id": mid, "title": t, "n": pos[mid] + 1} for mid, t in chapters.items() if mid in pos), key=lambda x: x["n"])}
@@ -8857,6 +8929,242 @@ def _(
 
 
 @app.cell(hide_code=True)
+def _(hashlib, os, re, thinking_kwargs, threading, time):
+    TRANSLATE_ID = """Translate the roleplay passage below into Indonesian for a reader who follows the story in English.
+    Return ONLY JSON: {{"paras": ["...", "..."]}} with exactly {n} items, one per numbered paragraph, in the same order.
+
+    How it must sound:
+    - Narration: Indonesian novel prose. Fluid, vivid and idiomatic, the way a good Indonesian novelist writes. Rebuild each
+      sentence the way an Indonesian writer would put it; never translate word for word.
+    - Dialogue: street Indonesian, the way people really talk. {register} Use nggak, udah, gimana, aja, banget, gitu, kayak,
+      cuma, lagi, kasih, bilang, sama, and the particles kok, sih, dong, deh, kan, tuh, nih, ya where a speaker would. Drop
+      pronouns where speech drops them. Formal speakers (a lecturer to a student, officials, polite strangers) say
+      Anda/Bapak/Ibu and fuller words, still natural.
+    - German lines: translate from the German itself, not from the English in parentheses, and leave that English out.
+    - Keep names, places and local terms as they are (Saal 2, WG, Mensa, Hauptbahnhof, Frau, Herr). Keep **Name** speaker
+      tags. Keep the meaning, the tone and every detail; add nothing.
+    - Never write: tersebut, merupakan, "adalah" as filler, "di mana" as a relative word, sebuah/seorang where speech drops
+      them, "melakukan" + noun, "oleh karena itu", "namun demikian", "Anda" between friends, stiff passives, em dashes.
+    {style}
+    Stiff vs natural, for the feel:
+    - Stiff: "Kita membutuhkan seorang partner. Sepertinya Anda adalah satu-satunya yang tidak dikalahkan oleh Weber."
+      Natural: "Kita butuh partner. Kayaknya cuma lo yang nggak dibantai Weber."
+    - Stiff: "Udara di dalam ruangan tersebut terasa berat dengan aroma kayu tua dan kopi pahit."
+      Natural: "Udara di Saal 2 terasa berat oleh bau kayu tua dan kopi pahit."
+    - Stiff: "Dia melakukan pengecekan terhadap jam tangannya dan kemudian berjalan pergi."
+      Natural: "Dia melirik jam tangannya, lalu pergi."
+    {voices}
+    Paragraphs:
+    {paras}"""
+
+    TRANSLATE_FIX = """These Indonesian paragraphs still read stiff or translated. Rewrite each one as natural Indonesian: novel
+    prose for narration, street speech for dialogue (formal speakers stay polite). Same meaning, same names, nothing added.
+    Avoid: tersebut, merupakan, melakukan + noun, "di mana" as a relative word, "Anda" between friends, em dashes.
+    Return ONLY JSON {{"paras": [...]}} with exactly {n} items.
+    {paras}"""
+
+    WORD_ORDER = """Break this {lang} sentence into chunks for a learner and map them to natural English and to natural,
+    casual Indonesian. Return ONLY JSON:
+    {{"chunks": [{{"text": "chunk in {lang}", "role": "verb|subject|object|place|time|negation|connector|other",
+    "gloss": "literal English"}}],
+    "en": [{{"text": "natural English piece", "chunk": 1}}],
+    "id": [{{"text": "natural Indonesian piece", "chunk": 1}}]}}
+    Chunk numbers start at 1 and point into "chunks". "en" and "id" follow the natural word order of those languages, so the
+    numbers show how the order moves. Every chunk appears in "en" and in "id" (one chunk may become two pieces with the same
+    number; a piece that has no chunk of its own uses the number of the chunk it belongs to).
+    Sentence: {text}"""
+
+    # Words that make Indonesian read translated: when a translation is full of them it is written again, once.
+    STIFF_ID = re.compile(r"\b(tersebut|merupakan|melakukan|oleh karena itu|namun demikian|yang mana|terhadap|sebuah|seorang)\b",
+                          re.I)
+    ROLES = ("verb", "subject", "object", "place", "time", "negation", "connector", "other")
+
+
+    class Translator:
+        """Indonesian versions of English story replies, shown when the reader hovers a paragraph. Made in the background
+        while the reader reads (newest replies of the open chat first; a reply the reader points at jumps the queue), and
+        word-order breakdowns of foreign lines, made on request and kept."""
+
+        DEFAULT_REGISTER = "Between friends and peers: gue/lo, or aku/kamu when the moment is tender."
+        AUTO_DEPTH = 3  # how many of the newest replies are translated without being asked
+
+        def __init__(self, engine):
+            self.engine = engine
+            self.store, self.prompt, self.llm = engine.store, engine.prompt, engine.llm
+            self.queue = []
+            self.dead = False
+            self._seen = None  # (chat, head, rev) last looked at for work
+            if os.environ.get("QCHAT_IDLE", "1") != "0":  # same switch as the engine's idle loop (tests run without it)
+                threading.Thread(target=self._loop, daemon=True).start()
+
+        # ---------- what and when ----------
+
+        @staticmethod
+        def paras(text):
+            return [p.strip() for p in re.split(r"\n\s*\n", text or "") if p.strip()]
+
+        @staticmethod
+        def digest(text):
+            return hashlib.sha1((text or "").encode("utf-8")).hexdigest()[:16]
+
+        def mode(self, chat):
+            return ((chat or {}).get("settings") or {}).get("tr_id") or "auto"
+
+        def wanted(self, chat_id):
+            chat = self.store.chat(chat_id) if chat_id else None
+            if not chat or chat["kind"] not in ("rp", "group") or self.mode(chat) == "off":
+                return False
+            narr = self.prompt.narration_lang(self.prompt.ctx(chat_id)).lower()
+            return bool(narr) and not narr.startswith(("indo", "id"))
+
+        def ask(self, chat_id, root):
+            """The reader points at a reply: it goes first."""
+            job = (int(chat_id), int(root))
+            if job in self.queue:
+                self.queue.remove(job)
+            self.queue.insert(0, job)
+
+        def _todo(self, chat_id, depth):
+            items = [it for it in self.engine.display(chat_id, 40)["items"] if it["kind"] == "bot" and not it.get("ooc")
+                     and it.get("content", "").strip() and not it.get("tr_id") and not it.get("partial")]
+            return [(chat_id, it["root"]) for it in reversed(items[-depth:])]
+
+        def _next_auto(self):
+            chat_id = self.engine.active_chat
+            chat = self.store.chat(chat_id) if chat_id else None
+            if not chat or self.mode(chat) != "auto":
+                return None
+            key = (chat_id, chat.get("head_id"), getattr(self.store, "rev", None))
+            if key == self._seen:
+                return None
+            self._seen = key
+            if not self.wanted(chat_id):
+                return None
+            todo = self._todo(chat_id, self.AUTO_DEPTH)
+            if todo:
+                self._seen = None  # more may be left after this one
+            return todo[0] if todo else None
+
+        def _loop(self):
+            while not self.dead and not self.engine.dead:
+                time.sleep(2)
+                try:
+                    self._once()
+                except Exception:
+                    pass
+
+        def _once(self):
+            e = self.engine
+            if e.busy or e.bg_busy or e.importing or e.dead or not e.servers.ready():
+                return
+            job = self.queue.pop(0) if self.queue else self._next_auto()
+            if not job:
+                return
+            e.bg_busy = True
+            e.bg_cancel.clear()
+            try:
+                if e.busy:
+                    self.queue.insert(0, job)
+                    return
+                if not self.translate(*job, stop=e.bg_cancel) and e.bg_cancel.is_set():
+                    self.queue.insert(0, job)  # a message was sent meanwhile: do it after that turn
+            finally:
+                e.bg_busy = False
+
+        # ---------- the work ----------
+
+        def _ask_json(self, c, text, max_tokens, stop, temperature=0.6):
+            msgs = [{"role": "system", "content": "You translate fiction. Answer only with JSON."},
+                    {"role": "user", "content": text}]
+            acc = self.llm.complete(msgs, kwargs=thinking_kwargs(c["preset"], "off"),
+                                    sampling={"temperature": temperature, "top_p": 0.95}, max_tokens=max_tokens, stop=stop)
+            return self.engine._json(acc["content"]) or {}
+
+        def translate(self, chat_id, root, stop=None):
+            """Translate one reply (a bot turn, keyed by its first message) and keep it with that message. True when done."""
+            stop = stop or self.engine.stop
+            if not self.wanted(chat_id):
+                return False
+            item = next((it for it in self.engine.display(chat_id, 200)["items"] if it["kind"] == "bot" and it["root"] == root), None)
+            if not item or not item.get("content", "").strip():
+                return False
+            src = self.paras(item["content"])
+            c = self.prompt.ctx(chat_id)
+            style = (self.prompt.style(c).get("id_style") or "").strip()
+            low = item["content"].lower()
+            voices = []
+            for ch in c["cards"]["character"]:
+                names = [ch["name"]] + list(ch["data"].get("aliases") or [])
+                if any(n and str(n).lower() in low for n in names):
+                    how = str(ch["data"].get("speech_style") or ch["data"].get("role") or "").strip().replace("\n", " ")[:160]
+                    voices.append(f"- {ch['name']}: {how}" if how else f"- {ch['name']}")
+            prompt = TRANSLATE_ID.format(
+                n=len(src), register=self.DEFAULT_REGISTER if not style else "",
+                style=f"The reader wants this flavor: {style}" if style else "",
+                voices=("How the characters in it speak:\n" + "\n".join(voices)) if voices else "",
+                paras="\n\n".join(f"{i + 1}. {p}" for i, p in enumerate(src)))
+            budget = len(item["content"]) // 2 + 1500
+            out = None
+            for attempt in range(2):
+                if stop.is_set():
+                    return False
+                got = self._ask_json(c, prompt + ("" if not attempt else f"\n\nExactly {len(src)} items, one per paragraph."),
+                                     budget, stop)
+                paras = [str(x).strip() for x in (got.get("paras") or []) if str(x).strip()]
+                if len(paras) == len(src):
+                    out = paras
+                    break
+            if not out:
+                return False
+            words = sum(len(p.split()) for p in out)
+            if len(STIFF_ID.findall(" ".join(out))) >= max(3, words // 120) and not stop.is_set():
+                fixed = self._ask_json(c, TRANSLATE_FIX.format(n=len(out), paras="\n\n".join(f"{i + 1}. {p}" for i, p in enumerate(out))),
+                                       budget, stop, temperature=0.7)
+                fixed = [str(x).strip() for x in (fixed.get("paras") or []) if str(x).strip()]
+                if len(fixed) == len(out):
+                    out = fixed
+            m = self.store.msg(root)
+            if not m:
+                return False
+            self.store.update_message(root, meta={**(m.get("meta") or {}), "tr_id": {"h": self.digest(item["content"]), "paras": out}})
+            self.engine.emit("history", chat_id)
+            return True
+
+        def word_order(self, chat_id, text, lang_label="German", stop=None):
+            """Chunks of a foreign line with roles and a literal gloss, and their order in natural English and Indonesian.
+            Kept per sentence: asking again costs nothing."""
+            text = re.sub(r"\s+", " ", str(text or "")).strip()[:400]
+            if not text:
+                return None
+            key = "wo:" + self.digest(text)
+            cached = self.store.meta_get(key)
+            if cached:
+                return cached
+            c = self.prompt.ctx(chat_id)
+            got = self._ask_json(c, WORD_ORDER.format(lang=lang_label, text=text), 2500, stop or self.engine.stop, temperature=0.3)
+            chunks = [{"text": str(x.get("text", "")), "role": x.get("role") if x.get("role") in ROLES else "other",
+                       "gloss": str(x.get("gloss", ""))} for x in (got.get("chunks") or []) if isinstance(x, dict) and x.get("text")]
+            if not chunks:
+                return None
+
+            def side(name):
+                out = []
+                for x in got.get(name) or []:
+                    try:
+                        k = int(x.get("chunk"))
+                    except (TypeError, ValueError, AttributeError):
+                        continue
+                    if 1 <= k <= len(chunks) and str(x.get("text", "")).strip():
+                        out.append({"text": str(x["text"]), "chunk": k})
+                return out
+            data = {"text": text, "chunks": chunks, "en": side("en"), "id": side("id")}
+            self.store.meta_set(key, data)
+            return data
+
+    return (Translator,)
+
+
+@app.cell(hide_code=True)
 def _():
     # DOMPurify 3.2.4 (https://cdn.jsdelivr.net/npm/dompurify@3.2.4/dist/purify.min.js), Apache-2.0 / MPL-2.0.
     # Embedded so the notebook needs no CDN; wrapped so its UMD header returns the library to this module.
@@ -8944,7 +9252,7 @@ def _():
       t = t.replace(/(^|[\s(])_([^_\n]+)_(?=[\s).,!?;:]|$)/g, "$1<em>$2</em>");
       // dialogue: quoted speech, then a translation in parentheses right after it
       t = t.replace(/(&quot;|“|„|«)([^\n]{1,600}?)(&quot;|”|“|»)(\s*)\(([^()\n]{1,400})\)/g,
-        (m, a, q, b, sp, tr) => `<span class="qq" data-q="${plain(q)}">${a}${q}${b}</span>${sp}<span class="qtr">(${tr})</span>`);
+        (m, a, q, b, sp, tr) => `<span class="qq" data-q="${plain(q)}" data-tr="${plain(tr)}" tabindex="0">${a}${q}${b}</span>${sp}<span class="qtr">(${tr})</span>`);
       return restore(t);
       // a kept link can hold a kept code span: restore until none is left
       function restore(x) {
@@ -9143,7 +9451,7 @@ def _():
       const $ = (q) => el.querySelector(q);
       const scroll = $(".qr-scroll"), list = $(".qr-list"), liveBox = $(".qr-live"), input = $(".qr-input");
       const drawer = $(".qr-drawer"), dbody = $(".qr-drawer-body"), modal = $(".qr-modal");
-      const state = { tab: "chat", pending: [], open: new Set(), cardView: null, learn: false, studioCard: null, libFilter: "",
+      const state = { tab: "chat", pending: [], open: new Set(), trOpen: new Set(), trAsked: new Set(), cardView: null, learn: false, studioCard: null, libFilter: "",
         cards: new Map() };
       const rootActive = () => el.getRootNode().activeElement || document.activeElement;
       const els = new Map();
@@ -9342,13 +9650,27 @@ def _():
           ${live ? '<button class="qr-btn qr-sm qr-think-follow" data-act="think-follow" hidden>Follow</button>' : ""}
           <button class="qr-btn qr-sm qr-think-full" data-act="think-full">Show full</button></details>`;
       }
+      // Story replies: one block per paragraph with its Indonesian version (on hover, or under it once opened).
+      const storyChat = () => ["rp", "group"].includes(get("chat").kind);
+      function paraHTML(it) {
+        const tr = it.tr_id || null;
+        return it.content.split(/\n\s*\n/).map((s) => s.trim()).filter(Boolean).map((p, i) =>
+          `<div class="qr-para">${speakers(md(p, state.learn))}${tr && tr[i] ? `<div class="qr-trid" lang="id">${esc(tr[i])}</div>` : ""}</div>`).join("");
+      }
+      function askTr(root, loud) {
+        if (state.trAsked.has(root)) return;
+        state.trAsked.add(root);
+        send("translate", { mid: root });
+        if (loud) toast("Translating into Indonesian…");
+      }
+      const trBtn = (it) => storyChat() && !it.ooc ? `<button class="qr-icon qr-xs ${state.trOpen.has(it.root) ? "on" : ""}" data-act="tr-toggle" data-id="${it.root}" title="Indonesian translation">${icon("learn")}</button>` : "";
       function actionsBar(it) {
         const sw = it.swipe && it.swipe[1] > 1
           ? `<span class="qr-swipe"><button class="qr-icon qr-xs" data-act="swipe" data-id="${it.id}" data-dir="-1">${icon("left")}</button>${it.swipe[0]}/${it.swipe[1]}<button class="qr-icon qr-xs" data-act="swipe" data-id="${it.id}" data-dir="1">${icon("right")}</button></span>` : "";
         const b = (act, ic, title, id = it.id) => `<button class="qr-icon qr-xs" data-act="${act}" data-id="${id}" title="${title}">${icon(ic)}</button>`;
         const ba = (act, ic, title) => b(act, ic, title, it.answer_id || it.id);
         if (it.kind === "user") return `<div class="qr-actions">${sw}${it.has_note ? b("note-view", "eye", "System note for this turn") : ""}${b("copy", "copy", "Copy")}${b("edit", "edit", "Edit (creates a branch)")}${b("pin", "pin", it.pinned ? "Unpin" : "Pin")}${b("branch", "branch", "Branch from here")}${b("delete", "trash", "Delete")}</div>`;
-        return `<div class="qr-actions">${sw}${b("copy", "copy", "Copy")}${b("reroll", "refresh", "Regenerate")}${b("continue", "forward", "Continue")}${ba("edit", "edit", "Edit")}${ba("pin", "pin", it.pinned ? "Unpin" : "Pin")}${ba("chapter", "bookmark", "Mark chapter")}${ba("fact-check", "flag", "Fact-check")}${ba("continuity", "users", "Check continuity")}${b("branch", "branch", "Branch from here")}${b("delete", "trash", "Delete")}</div>`;
+        return `<div class="qr-actions">${sw}${trBtn(it)}${b("copy", "copy", "Copy")}${b("reroll", "refresh", "Regenerate")}${b("continue", "forward", "Continue")}${ba("edit", "edit", "Edit")}${ba("pin", "pin", it.pinned ? "Unpin" : "Pin")}${ba("chapter", "bookmark", "Mark chapter")}${ba("fact-check", "flag", "Fact-check")}${ba("continuity", "users", "Check continuity")}${b("branch", "branch", "Branch from here")}${b("delete", "trash", "Delete")}</div>`;
       }
       function statsLine(st) {
         if (!st) return "";
@@ -9459,10 +9781,10 @@ def _():
           <div class="qr-problem"><div class="qr-q">${esc(p.question)}</div>
           ${p.options.map((o, oi) => `<div class="qr-opt"><button class="qr-opt-main" data-act="choose" data-text="${esc(o)}">${esc(o)}</button>
             <button class="qr-icon qr-xs" data-act="choose-edit" data-text="${esc(o)}" title="Edit first">${icon("edit")}</button></div>`).join("")}</div>`).join("")}</div>` : "";
-        return `${chap}<div class="qr-msg qr-bot ${it.ooc ? "ooc" : ""} ${it.pinned ? "pinned" : ""}" data-id="${it.id}">
+        return `${chap}<div class="qr-msg qr-bot ${it.ooc ? "ooc" : ""} ${it.pinned ? "pinned" : ""} ${state.trOpen.has(it.root) ? "tr-open" : ""}" data-id="${it.id}" data-root="${it.root}">
           ${think}${toolChips(it.tools, k)}
           ${dice ? `<div class="qr-dices">${dice}</div>` : ""}
-          <div class="qr-md">${it.ooc ? '<span class="qr-ooc">OOC</span>' : ""}${speakers(md(it.content, state.learn))}</div>
+          <div class="qr-md">${it.ooc ? '<span class="qr-ooc">OOC</span>' : ""}${storyChat() && !it.ooc ? paraHTML(it) : speakers(md(it.content, state.learn))}</div>
           ${it.partial ? `<div class="qr-partial">${icon("warn")}Reply cut off. <button class="qr-btn qr-sm" data-act="continue" data-id="${it.id}">Continue</button></div>` : ""}
           ${it.error ? `<div class="qr-error">${esc(it.error)}</div>` : ""}
           ${flags ? `<div class="qr-flags">${flags}<button class="qr-btn qr-sm" data-act="reroll" data-id="${it.id}">${icon("refresh")}Regenerate</button></div>` : ""}
@@ -9487,7 +9809,8 @@ def _():
         for (const it of items) {
           const key = `${it.kind}-${it.kind === "bot" ? it.root : it.id}`;
           keep.add(key);
-          const sig = JSON.stringify(it) + (state.learn ? "L" : "") + (state.avSig || "") + (it.root === state.lastBot ? "Z" : "");
+          const sig = JSON.stringify(it) + (state.learn ? "L" : "") + (state.avSig || "") + (it.root === state.lastBot ? "Z" : "")
+            + (state.trOpen.has(it.root) ? "T" : "");
           let node = els.get(key);
           if (!node || node._sig !== sig) {
             const tmp = document.createElement("div");
@@ -9718,6 +10041,8 @@ def _():
           <label>Fact checker<select data-set="fact_mode">${[["mati", "Off"], ["latar", "In the background"], ["ketat", "Strict (before the reply ends)"]].map(([v, l]) => `<option value="${v}" ${(s.fact_mode || "latar") === v ? "selected" : ""}>${l}</option>`).join("")}</select></label>
           ${c.kind === "group" ? `<label>Group mode<select data-set="group_mode"><option value="narrator" ${s.group_mode !== "single" ? "selected" : ""}>GM narrator (several characters per reply)</option><option value="single" ${s.group_mode === "single" ? "selected" : ""}>One character per reply</option></select></label>` : ""}
           <label class="qr-check"><input type="checkbox" data-set="learn" ${s.learn ? "checked" : ""}> Language learning mode (translations hidden, click dialogue for an explanation)</label>
+          <label class="qr-check"><input type="checkbox" data-set="tr_hover" ${s.tr_hover !== false ? "checked" : ""}> Show dialogue translations on hover instead of inline</label>
+          <label>Indonesian version of the story<select data-set="tr_id">${[["auto", "Made in the background"], ["demand", "Only when I hover or open it"], ["off", "Off"]].map(([v, l]) => `<option value="${v}" ${(s.tr_id || "auto") === v ? "selected" : ""}>${l}</option>`).join("")}</select></label>
         </section>
         <section><h4>Sampler <button class="qr-btn qr-sm" data-act="smp-reset">Reset to the model card</button></h4>
           ${slider("temperature", "Temperature", 0, 2, 0.05, 1)}${slider("top_p", "Top-p", 0, 1, 0.01, 0.95)}${slider("top_k", "Top-k", 0, 200, 1, 20)}
@@ -9778,6 +10103,19 @@ def _():
           <div class="qr-row"><input class="qr-know-new" placeholder="Add something they know or believe"><select class="qr-know-kind">${kinds.map((x) => `<option value="${x}">${lab(x)}</option>`).join("")}</select>
             <button class="qr-btn qr-sm" data-act="know-add">${icon("plus")}Add</button></div>`;
       }
+      // ---------- word order ----------
+      // Chunks of a foreign line colored by what they do; the numbers show where each lands in English and Indonesian.
+      const WO_ROLES = ["verb", "subject", "object", "place", "time", "negation", "connector"];
+      function woHTML(d) {
+        const chunks = d.chunks || [];
+        const roleOf = (k) => (chunks[k - 1] || {}).role || "other";
+        const chip = (text, role, n, sub) => `<span class="wo-chip wo-${esc(role)}"><span>${esc(text)}</span><small>${n}${sub ? ` · ${esc(sub)}` : ""}</small></span>`;
+        return `<div class="wo-h">Original</div><div class="wo-row">${chunks.map((c, i) => chip(c.text, c.role, i + 1, c.gloss)).join("")}</div>
+          <div class="wo-h">English (natural)</div><div class="wo-row">${(d.en || []).map((x) => chip(x.text, roleOf(x.chunk), x.chunk)).join("")}</div>
+          <div class="wo-h">Indonesian (natural)</div><div class="wo-row">${(d.id || []).map((x) => chip(x.text, roleOf(x.chunk), x.chunk)).join("")}</div>
+          <div class="wo-row wo-legend">${WO_ROLES.map((r) => `<span class="wo-chip wo-${r} wo-key">${r}</span>`).join("")}</div>`;
+      }
+
       // ---------- pamor (fame) ----------
       const FAME_LEVELS = ["bintang", "terkenal", "dikenal di lingkungannya", "biasa"], TOP_FAME = ["bintang", "terkenal"];
       function topHTML(st) {
@@ -10009,6 +10347,13 @@ def _():
         return true;
       };
       listen("input", markDirty);
+      // pointing at a story paragraph that has no Indonesian version yet asks for one (once per reply)
+      listen("mouseover", (e) => {
+        const p = e.target.closest && e.target.closest(".qr-para");
+        if (!p || p.querySelector(".qr-trid")) return;
+        const root = Number((p.closest(".qr-msg") || {}).dataset?.root);
+        if (root && ((get("chat").settings || {}).tr_id || "auto") !== "off") askTr(root, false);
+      });
       listen("change", (e) => { if (e.target.classList && e.target.classList.contains("fm-fame")) fameCount(); });
       listen("change", markDirty);
       dbody.addEventListener("change", (e) => {
@@ -10030,6 +10375,7 @@ def _():
           const v = t.type === "checkbox" ? t.checked : t.type === "number" ? (t.value === "" ? null : Number(t.value)) : t.value || null;
           send("settings", { [t.dataset.set]: v });
           if (t.dataset.set === "learn") { state.learn = !!v; el.classList.toggle("learn", state.learn); els.clear(); list.innerHTML = ""; renderHistory(); }
+          if (t.dataset.set === "tr_hover") el.classList.toggle("trhover", !!v);
         } else if (t.dataset.smp) {
           const s = { ...((get("chat").settings || {}).sampling || {}) };
           if (t.value === "") delete s[t.dataset.smp]; else s[t.dataset.smp] = Number(t.value);
@@ -10093,6 +10439,15 @@ def _():
           case "fact-check": send("fact_check", { mid }); break;
           case "continuity": send("continuity", { mid }); break;
           case "choose": send("choose", { text: btn.dataset.text }); fol.jump(); break;
+          case "tr-toggle": {
+            state.trOpen.has(id) ? state.trOpen.delete(id) : state.trOpen.add(id);
+            const msg = btn.closest(".qr-msg");
+            if (msg) msg.classList.toggle("tr-open", state.trOpen.has(id));
+            btn.classList.toggle("on", state.trOpen.has(id));
+            const it = ((model.get("history") || {}).items || []).find((x) => x.root === id);
+            if (state.trOpen.has(id) && it && !it.tr_id) askTr(id, true);
+            break; }
+          case "wordorder": send("wordorder", { text: btn.dataset.text }); toast("Breaking the sentence down…"); break;
           case "choose-edit": input.value = btn.dataset.text; grow(); input.focus(); break;
           case "think-follow": { const box = btn.parentElement.querySelector(".qr-think-box"); thinkFollow = true; btn.hidden = true; box.scrollTop = box.scrollHeight; break; }
           case "think-full": { const d = btn.closest(".qr-think"); d.classList.toggle("full"); btn.textContent = d.classList.contains("full") ? "Collapse" : "Show full"; break; }
@@ -10263,7 +10618,9 @@ def _():
             <div class="qr-muted">kwargs ${esc(JSON.stringify(d.kwargs))} · sampler ${esc(JSON.stringify(d.sampling))}</div>
             <h4>System (frozen)</h4><pre class="qr-pre">${esc(d.system)}</pre><h4>Last message + temporary block</h4><pre class="qr-pre">${esc(d.last_user_text)}</pre>`);
         else if (a.kind === "search") openModal(`Results for "${d.q}"`, (d.results || []).map((r) => `<button class="qr-libitem" data-act="jump-to" data-chat="${r.chat_id}" data-id="${r.id}"><b>${esc(r.title)}</b><span>${esc(r.snippet)}</span></button>`).join("") || "Nothing found.");
+        else if (a.kind === "wordorder") openModal("Word order", woHTML(d));
         else if (a.kind === "learn") openModal("Explanation", `<blockquote>${esc(d.text)}</blockquote><p><b>${esc(d.translation || "")}</b></p>
+            <button class="qr-btn qr-sm" data-act="wordorder" data-text="${esc(d.text)}">${icon("learn")}Word order</button>
             ${Array.isArray(d.grammar) && d.grammar.length ? `<ul>${d.grammar.map((g) => `<li>${esc(typeof g === "string" ? g : JSON.stringify(g))}</li>`).join("")}</ul>` : ""}
             ${(Array.isArray(d.vocab) ? d.vocab : []).filter((v) => v && typeof v === "object").map((v) => `<div class="qr-memrow"><b>${esc(v.term)}</b><span>${esc(v.translation)} <span class="qr-muted">${esc(v.note || "")}</span></span>
               <button class="qr-btn qr-sm" data-act="vocab-add" data-term="${esc(v.term)}" data-tr="${esc(v.translation)}" data-note="${esc(v.note || "")}" data-ex="${esc(d.text)}">${icon("plus")}</button></div>`).join("")}`);
@@ -10293,6 +10650,7 @@ def _():
         const c = get("chat");
         const learn = !!((c.settings || {}).learn);
         if (learn !== state.learn) { state.learn = learn; el.classList.toggle("learn", learn); els.clear(); list.innerHTML = ""; }
+        el.classList.toggle("trhover", (c.settings || {}).tr_hover !== false);
         if (state.lastChat !== c.id) { state.lastChat = c.id; state.studioCard = null; state.imageIntent = false; state.know = null; state.threads = null; state.props = null; els.clear(); list.innerHTML = ""; fol.jump(); }
         syncAvatars(); renderSpeakerBar();
         renderTop(); renderChats(); renderStudio(); renderDrawer(); renderHistory();
@@ -10483,6 +10841,29 @@ def _(UI_APP_JS, UI_BASE_JS, UI_PURIFY_JS):
     .qr-md .qtr { color:var(--tr); font-style:italic; font-size:.94em; }
     .qr.learn .qr-md .qtr { filter:blur(5px); transition:filter .15s; }
     .qr.learn .qr-md .qtr:hover { filter:none; }
+    .qr-para { position:relative; }
+    .qr-trid { display:none; color:var(--text); font-size:.95em; line-height:1.6; background:var(--panel); border:1px solid var(--line);
+      border-radius:10px; padding:8px 12px; }
+    .qr-para:hover > .qr-trid { display:block; position:absolute; left:0; right:0; top:calc(100% - 6px); z-index:6;
+      box-shadow:0 8px 22px rgba(0,0,0,.18); pointer-events:none; }
+    .qr-para:has(.qq:hover) > .qr-trid { display:none; }
+    .qr-msg.tr-open .qr-trid { display:block; position:static; box-shadow:none; margin:2px 0 12px; }
+    .qr.trhover .qr-md .qtr { display:none; }
+    .qr.trhover .qr-md .qq[data-tr] { position:relative; cursor:help; text-decoration:underline dotted color-mix(in srgb, var(--accent) 55%, transparent);
+      text-underline-offset:4px; outline:none; }
+    .qr.trhover .qr-md .qq[data-tr]:hover::after, .qr.trhover .qr-md .qq[data-tr]:focus::after { content:attr(data-tr); position:absolute;
+      left:0; bottom:calc(100% + 6px); width:max-content; max-width:min(420px, 80vw); white-space:normal; font-style:normal;
+      color:var(--text); background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:6px 10px; z-index:7;
+      box-shadow:0 8px 22px rgba(0,0,0,.18); pointer-events:none; }
+    .wo-h { font-size:12px; color:var(--muted); margin:10px 0 4px; }
+    .wo-row { display:flex; flex-wrap:wrap; gap:6px; }
+    .wo-chip { display:inline-flex; flex-direction:column; align-items:center; gap:2px; padding:6px 10px; border-radius:8px; font-size:14px;
+      border:1px solid color-mix(in srgb, var(--c, #888780) 45%, transparent); background:color-mix(in srgb, var(--c, #888780) 16%, transparent); }
+    .wo-chip small { font-size:11px; color:var(--muted); }
+    .wo-key { flex-direction:row; padding:2px 8px; font-size:12px; }
+    .wo-legend { margin-top:12px; }
+    .wo-verb { --c:#E24B4A; } .wo-subject { --c:#378ADD; } .wo-object { --c:#639922; } .wo-place { --c:#BA7517; } .wo-time { --c:#D4537E; }
+    .wo-negation { --c:#7F77DD; } .wo-connector, .wo-other { --c:#888780; }
     .qr.learn .qr-md .qq { cursor:help; text-decoration:underline dotted color-mix(in srgb, var(--accent) 60%, transparent); text-underline-offset:4px; }
 
     /* thinking and tools */
@@ -10708,6 +11089,7 @@ def _(
     TOOLS,
     TXT,
     Threads,
+    Translator,
     UI_CSS,
     UI_ESM,
     WORLD,
@@ -10759,6 +11141,7 @@ def _(
         def __init__(self):
             self.w = ChatWidget()
             self.engine = Engine(emit=self.on_event)
+            self.tr = Translator(self.engine)
             self.limit = EngineView.DISPLAY_LIMIT
             self._live_t = 0.0
             self._cards_lock = threading.Lock()
@@ -10769,6 +11152,8 @@ def _(
             old = getattr(reg, "app", None)
             if old is not None:
                 old.dead = True
+                if getattr(old, "tr", None):
+                    old.tr.dead = True
                 if old._after_import in STORE.import_hooks:
                     STORE.import_hooks.remove(old._after_import)
             reg.app = self
@@ -11342,6 +11727,26 @@ def _(
             chat = STORE.chat(self._cur())
             if chat:
                 self.w.story = self.story_info(chat)
+
+        # translations
+        def c_translate(self, mid):
+            if self._cur():
+                self.tr.ask(self._cur(), int(mid))
+
+        def c_wordorder(self, text):
+            cid = self._cur()
+
+            def job():
+                try:
+                    data = self.tr.word_order(cid, text)
+                except Exception:
+                    data = None
+                if data:
+                    self.w.aux = {"n": time.time(), "kind": "wordorder", "data": data}
+                else:
+                    self._toast("Couldn't break this sentence down. Try again.", "warn")
+            if cid:
+                threading.Thread(target=job, daemon=True).start()
 
         # pamor
         def c_fame_suggest(self):
