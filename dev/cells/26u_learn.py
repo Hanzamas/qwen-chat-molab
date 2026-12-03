@@ -659,17 +659,15 @@ class Learner:
         e = self.engine
         if self.dead or e.busy or e.bg_busy or e.importing or e.dead or not e.servers.ready():
             return
-        job = self._next_auto()
-        if not job:
+        if not e.try_bg():  # claim first: finding the next job reads the database for a while
             return
-        e.bg_busy = True
-        e.bg_cancel.clear()
         try:
-            if e.busy:
+            job = self._next_auto()
+            if not job or e.busy:
                 return
             self.study(*job, stop=e.bg_cancel)
         finally:
-            e.bg_busy = False
+            e.end_bg()
 
     def _save_part(self, root, part, h, **values):
         with self.store.lock:  # read and write at once: the Translator writes into the same meta

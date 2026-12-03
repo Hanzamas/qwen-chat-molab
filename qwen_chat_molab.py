@@ -7322,7 +7322,8 @@ def _(
             self.busy = False
             self.stop = threading.Event()
             self.bg_cancel = threading.Event()
-            self.queue = []
+            self.queue = []  # (fn, args, queue_text, chat id)
+            self.job_chat = 0  # the chat the running job works on (0: none or not chat-bound)
             self.last_used = {}
             self.active_chat = 0
             self.last_activity = time.time()
@@ -7351,25 +7352,30 @@ def _(
 
         # ---------- job runner ----------
 
-        def run(self, fn, *args, queue_text=None):
-            """Run fn in a worker thread, one job at a time. A send while busy is queued."""
+        def run(self, fn, *args, queue_text=None, chat=None):
+            """Run fn in a worker thread, one job at a time. A send while busy is queued. chat: the chat the job works
+            on (default: the first argument when it is a chat id), so deleting that chat can stop and drop its work."""
+            if chat is None:
+                chat = args[0] if args and isinstance(args[0], int) and not isinstance(args[0], bool) else 0
             with self.lock:
                 if self.busy:
                     if queue_text is not None:
-                        self.queue.append((fn, args, queue_text))
+                        self.queue.append((fn, args, queue_text, chat))
                         self.emit("toast", {"text": f"Queued ({len(self.queue)})."})
                         self.emit("queue", len(self.queue))
                     else:
                         self.emit("toast", {"text": "Wait for the reply to finish or click Stop first.", "kind": "warn"})
                     return False
                 self.busy = True
-            self.bg_cancel.set()
+                self.job_chat = chat
+                self.bg_cancel.set()  # inside the lock: a background job claiming its slot now sees the cancel
             self.compactor.cancel.set()
             self.stop.clear()
-            threading.Thread(target=self._job, args=(fn, args), daemon=True).start()
+            threading.Thread(target=self._job, args=(fn, args, chat), daemon=True).start()
             return True
 
-        def _job(self, fn, args):
+        def _job(self, fn, args, chat=0):
+            self.job_chat = chat
             self.emit("busy", True)
             try:
                 fn(*args)
@@ -7385,15 +7391,49 @@ def _(
                         dropped = [q[2] for q in self.queue if q[2]]
                         self.queue.clear()
                         self.busy = False
+                        self.job_chat = 0
                 self.emit("queue", len(self.queue))
                 if dropped:  # Stop cancels the queue, but the typed text goes back to the composer
                     self.emit("compose", "\n\n".join(dropped))
                     self.emit("toast", {"text": f"{len(dropped)} queued message(s) cancelled; the text is back in the message box.",
                                         "kind": "warn"})
                 if nxt:
-                    self._job(nxt[0], nxt[1])
+                    self._job(nxt[0], nxt[1], nxt[3])
                 else:
                     self.emit("busy", False)
+
+        def cancel_chat(self, chat_id, wait=5.0):
+            """A chat is being deleted: drop its queued messages and stop its running job, whichever chat is open.
+            Returns False when that job did not end within wait seconds."""
+            chat_id = int(chat_id)
+            with self.lock:
+                before = len(self.queue)
+                self.queue[:] = [q for q in self.queue if q[3] != chat_id]
+                changed = len(self.queue) != before
+            if changed:
+                self.emit("queue", len(self.queue))
+            if not (self.busy and self.job_chat == chat_id):
+                return True
+            self.stop_now()
+            end = time.time() + wait
+            while time.time() < end:
+                if not (self.busy and self.job_chat == chat_id):
+                    return True
+                time.sleep(0.05)
+            return False
+
+        def try_bg(self):
+            """Claim the background slot atomically: one background model job at a time, never during a reply, an
+            import or after shutdown. The caller must call end_bg() when done (in a finally)."""
+            with self.lock:
+                if self.busy or self.bg_busy or self.importing or self.dead:
+                    return False
+                self.bg_busy = True
+                self.bg_cancel.clear()
+            return True
+
+        def end_bg(self):
+            self.bg_busy = False
 
         def forget_chat(self, chat_id):
             """A chat is being deleted: stop background work and drop everything queued for it. Returns False when
@@ -8983,12 +9023,11 @@ def _(
         def _idle_once(self):
             if self.dead or self.importing or self.busy or self.bg_busy or not self.servers.ready():
                 return
-            # Mark busy and clear the cancel flag first, then look again: run() and a Load set their flags after this
-            # point, so neither a send nor a Load can slip between the check and the work.
-            self.bg_busy = True
-            self.bg_cancel.clear()
+            # Claim the slot atomically, then look again: a Load sets its flag outside the engine lock.
+            if not self.try_bg():
+                return
             if self.importing or self.busy or self.dead:
-                self.bg_busy = False
+                self.end_bg()
                 return
             # Embed whatever is new (messages, summaries, lore, events...) every few minutes while idle.
             if EMB.ready() and time.time() - (self.backfilled or 0) > 300:
@@ -9393,11 +9432,16 @@ def _(hashlib, os, re, thinking_kwargs, threading, time):
             e = self.engine
             if e.busy or e.bg_busy or e.importing or e.dead or not e.servers.ready():
                 return
-            job = self.queue.pop(0) if self.queue else self._next_auto()
-            if not job:
+            if not e.try_bg():  # claim first: finding the next job reads the database for a while
                 return
-            e.bg_busy = True
-            e.bg_cancel.clear()
+            try:
+                job = self.queue.pop(0) if self.queue else self._next_auto()
+            except Exception:
+                e.end_bg()
+                raise
+            if not job:
+                e.end_bg()
+                return
             try:
                 if e.busy:
                     self.queue.insert(0, job)
@@ -9405,7 +9449,7 @@ def _(hashlib, os, re, thinking_kwargs, threading, time):
                 if not self.translate(*job, stop=e.bg_cancel) and e.bg_cancel.is_set():
                     self.queue.insert(0, job)  # a message was sent meanwhile: do it after that turn
             finally:
-                e.bg_busy = False
+                e.end_bg()
 
         # ---------- the work ----------
 
@@ -10193,17 +10237,15 @@ def _(Lang, TXT, Translator, os, random, re, thinking_kwargs, threading, time):
             e = self.engine
             if self.dead or e.busy or e.bg_busy or e.importing or e.dead or not e.servers.ready():
                 return
-            job = self._next_auto()
-            if not job:
+            if not e.try_bg():  # claim first: finding the next job reads the database for a while
                 return
-            e.bg_busy = True
-            e.bg_cancel.clear()
             try:
-                if e.busy:
+                job = self._next_auto()
+                if not job or e.busy:
                     return
                 self.study(*job, stop=e.bg_cancel)
             finally:
-                e.bg_busy = False
+                e.end_bg()
 
         def _save_part(self, root, part, h, **values):
             with self.store.lock:  # read and write at once: the Translator writes into the same meta
@@ -13752,12 +13794,11 @@ def _(
             self.select(int(chat_id))
 
         def c_delete_chat(self, chat_id):
-            if self.engine.busy and int(chat_id) in (self._cur(), self.engine.active_chat):
-                self.engine.stop_now()
-                for _ in range(100):  # let the reply end before its chat disappears
-                    if not self.engine.busy:
-                        break
-                    time.sleep(0.05)
+            # stop that chat's reply and drop its queued messages, even when another chat is open now
+            if not self.engine.cancel_chat(int(chat_id)):
+                self.w.toast = {"n": time.time(), "text": "The reply in that chat is still stopping; try deleting again in a moment.",
+                                "kind": "warn"}
+                return
             if not self.engine.forget_chat(int(chat_id)):
                 self.w.toast = {"n": time.time(), "text": "A background task is still running; try deleting again in a moment.",
                                 "kind": "warn"}

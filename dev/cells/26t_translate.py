@@ -127,11 +127,16 @@ class Translator:
         e = self.engine
         if e.busy or e.bg_busy or e.importing or e.dead or not e.servers.ready():
             return
-        job = self.queue.pop(0) if self.queue else self._next_auto()
-        if not job:
+        if not e.try_bg():  # claim first: finding the next job reads the database for a while
             return
-        e.bg_busy = True
-        e.bg_cancel.clear()
+        try:
+            job = self.queue.pop(0) if self.queue else self._next_auto()
+        except Exception:
+            e.end_bg()
+            raise
+        if not job:
+            e.end_bg()
+            return
         try:
             if e.busy:
                 self.queue.insert(0, job)
@@ -139,7 +144,7 @@ class Translator:
             if not self.translate(*job, stop=e.bg_cancel) and e.bg_cancel.is_set():
                 self.queue.insert(0, job)  # a message was sent meanwhile: do it after that turn
         finally:
-            e.bg_busy = False
+            e.end_bg()
 
     # ---------- the work ----------
 

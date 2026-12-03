@@ -345,12 +345,11 @@ class ChatApp:
         self.select(int(chat_id))
 
     def c_delete_chat(self, chat_id):
-        if self.engine.busy and int(chat_id) in (self._cur(), self.engine.active_chat):
-            self.engine.stop_now()
-            for _ in range(100):  # let the reply end before its chat disappears
-                if not self.engine.busy:
-                    break
-                time.sleep(0.05)
+        # stop that chat's reply and drop its queued messages, even when another chat is open now
+        if not self.engine.cancel_chat(int(chat_id)):
+            self.w.toast = {"n": time.time(), "text": "The reply in that chat is still stopping; try deleting again in a moment.",
+                            "kind": "warn"}
+            return
         if not self.engine.forget_chat(int(chat_id)):
             self.w.toast = {"n": time.time(), "text": "A background task is still running; try deleting again in a moment.",
                             "kind": "warn"}
