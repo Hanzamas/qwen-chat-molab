@@ -17,6 +17,9 @@ _WORK = tempfile.mkdtemp(prefix="qchat-test-")
 os.environ.update(QCHAT_WORK=_WORK, QCHAT_BASE_URL=f"http://127.0.0.1:{_SRV.server_address[1]}/v1", HF_TOKEN="",
                   QCHAT_EMBED_URL="http://127.0.0.1:9", QCHAT_IDLE="0",
                   QCHAT_STATE_CHECK="0", QCHAT_LANG_REWRITE="0")
+# The widget's commands run where they arrive and history events show at once (test_speed_widget.py turns the
+# command worker and the coalescing on where it tests them).
+os.environ.update(QCHAT_CMD_THREAD="0", QCHAT_HIST_GAP="0")
 
 
 @pytest.fixture(scope="session")

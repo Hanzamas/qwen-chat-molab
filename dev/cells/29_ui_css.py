@@ -224,6 +224,16 @@ UI_CSS = r"""
 .qr-conn { max-width:800px; margin:0 auto 6px; display:flex; align-items:flex-start; gap:8px; font-size:13px; color:var(--warn);
   border:1px solid color-mix(in srgb, var(--warn) 45%, var(--line)); border-radius:12px; padding:7px 10px; background:var(--panel); }
 .qr-conn .qi { width:15px; height:15px; margin-top:2px; }
+.qr-conn span { flex:1; }
+.qr-conn .qr-btn { flex:none; align-self:center; }
+.qr-conn.quiet { color:var(--muted); border-color:var(--line); align-items:center; }
+.qr-conn-dot { flex:none !important; width:8px; height:8px; border-radius:50%; background:var(--warn); animation:qr-pulse 1.4s infinite; }
+.qr-xfer { display:flex; flex-direction:column; gap:5px; font-size:12px; color:var(--muted); }
+.qr-xfer-bar { height:5px; border-radius:999px; background:var(--raise); overflow:hidden; }
+.qr-xfer-bar i { display:block; height:100%; width:0; background:var(--accent); transition:width .3s ease; }
+.qr-xfer-bar.busy i { width:35%; animation:qr-slide 1.3s ease-in-out infinite; }
+@keyframes qr-slide { 0% { transform:translateX(-100%); } 100% { transform:translateX(290%); } }
+@media (prefers-reduced-motion: reduce) { .qr-conn-dot, .qr-xfer-bar.busy i { animation:none; } }
 .qr-speaker-bar { display:flex; flex-wrap:wrap; align-items:center; gap:6px; max-width:800px; margin:0 auto 6px; font-size:13px; }
 .qr-speaker-bar .qr-chip { display:inline-flex; align-items:center; gap:6px; }
 .qr-speaker-bar .qr-chip.on { outline:1px solid var(--text); }

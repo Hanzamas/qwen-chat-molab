@@ -45,6 +45,8 @@ function render({ model, el }) {
       <div class="qr-backup"></div>
       <div class="qr-row"><button class="qr-btn qr-sm" data-act="save-db">${icon("download")}Save</button>
         <button class="qr-btn qr-sm" data-act="load-db">${icon("upload")}Load</button></div>
+      <div class="qr-xfer" role="status" aria-live="polite" hidden><span class="qr-xfer-t"></span>
+        <div class="qr-xfer-bar" role="progressbar" aria-label="Progress" aria-valuemin="0" aria-valuemax="100"><i></i></div></div>
     </div>
   </aside>
   <section class="qr-main">
@@ -125,14 +127,32 @@ function render({ model, el }) {
   // Commands carry a sequence number and stay in the outbox until Python acknowledges them. The command traitlet is
   // synced as a value and marimo merges updates that queue up while the kernel is busy (only the last arrives), so
   // every message repeats all unacknowledged commands before its last one; Python skips the ones it already ran.
-  // A big command (attachments, a database, a recording) ends its message: the commands after it wait for its ack
-  // instead of carrying its payload again each. A message without an answer is sent again after a while.
+  // A big command (attachments, a piece of a database, a recording) ends its message: the commands after it wait for
+  // its ack instead of carrying its payload again each. A message without an answer is sent again after a while.
   const sid = Math.random().toString(36).slice(2) + Date.now().toString(36);
   const BIG = 64 * 1024;
   const sizeOf = (v) => (typeof v === "string" ? v.length : Array.isArray(v) ? v.reduce((n, x) => n + sizeOf(x), 0)
     : v && typeof v === "object" ? Object.values(v).reduce((n, x) => n + sizeOf(x), 0) : 8);
   let outbox = [], seq = 0, flushTimer = 0, retryTimer = 0, retryMs = 0, connTimer = 0;
   const acked = new Set();  // run on every ack with its sequence number
+  // This browser's storage (drafts, what goes again after a reload). Any access may fail (a private window, a sandboxed
+  // frame): everything works without it.
+  const stor = (kind) => { try { return window[kind] || null; } catch (e) { return null; } };
+  const sget = (kind, k) => { try { const st = stor(kind); return st ? st.getItem(k) : null; } catch (e) { return null; } };
+  const sset = (kind, k, v) => { try { const st = stor(kind); if (!st) return false; st.setItem(k, v); return true; } catch (e) { return false; } };
+  const sdel = (kind, k) => { try { const st = stor(kind); if (st) st.removeItem(k); } catch (e) { /* nothing was kept */ } };
+  // Heartbeat: Python bumps "beat" every 2 s from a thread of its own. Beat on time and a command unanswered for a
+  // while: the notebook is busy with it ("Working…"). No beat for a while: the connection is lost; unanswered commands
+  // go again every 2 s, and after a longer silence the page reloads itself (a fresh connection), keeping the draft and
+  // the unanswered commands, which go once more after the reload.
+  const LOST_MS = 8000, RELOAD_MS = 25000, WORKING_MS = 6000;
+  let hasBeat = model.get("beat") != null, beatAt = Date.now(), visibleSince = Date.now(), conn = "";
+  const beatAge = () => Date.now() - beatAt;
+  const isLost = () => hasBeat && beatAge() >= LOST_MS;
+  const post = (s, batch) => {
+    try { model.set("command", { n: Date.now() + Math.random(), sid: s, batch }); model.save_changes(); }
+    catch (e) { /* no connection: the retry sends it again */ }
+  };
   const flush = (retry = false) => {
     flushTimer = 0;
     if (outbox.length) {
@@ -140,28 +160,96 @@ function render({ model, el }) {
       const head = b < 0 ? outbox : outbox.slice(0, b + 1);
       if (retry || head.some((o) => !o.sent)) {
         head.forEach((o) => { o.sent = true; });
-        model.set("command", { n: Date.now() + Math.random(), sid, batch: head.map((o) => o.cmd) });
-        model.save_changes();
+        post(sid, head.map((o) => o.cmd));
       }
     }
     armRetry();
   };
-  function armRetry() {
+  // Unanswered commands go again every 2 s while the connection is lost (a big one every 15 s); otherwise after 8 s,
+  // then 16, 32… up to 2 minutes (a big one first after 30 s).
+  function armRetry(now = false) {
     if (!outbox.length) { clearTimeout(retryTimer); retryTimer = 0; retryMs = 0; return; }
-    if (retryTimer) return;
-    retryMs = retryMs ? Math.min(retryMs * 2, 120000) : outbox.some((o) => o.big && o.sent) ? 30000 : 8000;
+    if (retryTimer && !now) return;
+    clearTimeout(retryTimer);
+    const big = outbox.some((o) => o.big);
+    retryMs = isLost() ? (big ? 15000 : 2000)
+      : retryMs ? Math.min(retryMs * 2, 120000) : outbox.some((o) => o.big && o.sent) ? 30000 : 8000;
     retryTimer = setTimeout(() => { retryTimer = 0; flush(true); }, retryMs);
   }
-  // No answer for a while (connection lost, or the kernel busy with a long task): say so above the message box.
+  // The line above the message box: working on it (quiet), connection lost (with Reload), the kernel not answering.
+  // A notebook without a heartbeat gets the old notice after 6 s without an answer.
   function syncConn() {
     const box = $(".qr-conn");
     const age = outbox.length ? Date.now() - outbox[0].t : 0;
+    const was = conn;
+    if (hasBeat) {
+      if (isLost()) { maybeReload(); conn = state.gaveUp ? "dead" : "lost"; }
+      else conn = age >= WORKING_MS ? "working" : "";
+    } else conn = age >= 6000 ? "slow" : "";
+    if (conn === "lost" && was !== "lost" && was !== "dead") armRetry(true);
     if (box) {
-      box.hidden = age < 6000;
-      if (!box.hidden) box.innerHTML = `${icon("warn")}<span>No answer from the notebook for ${Math.round(age / 1000)} s (connection lost, or a long task running). What you did last goes through when it answers.</span>`;
+      const reload = `<button type="button" class="qr-btn qr-sm" data-act="reload-page">Reload</button>`;
+      const html = conn === "working" ? `<i class="qr-conn-dot" aria-hidden="true"></i><span>Working…</span>`
+        : conn === "lost" ? `${icon("warn")}<span>Connection to the notebook lost. Reconnecting…</span>${reload}`
+        : conn === "dead" ? `${icon("warn")}<span>The notebook kernel is not answering. Restart it in Molab.</span>${reload}`
+        : conn === "slow" ? `${icon("warn")}<span>No answer from the notebook for ${Math.round(age / 1000)} s (connection lost, or a long task running). What you did last goes through when it answers.</span>`
+        : "";
+      box.hidden = !html;
+      box.classList.toggle("quiet", conn === "working");
+      if (box._html !== html) { box._html = html; box.innerHTML = html; }
     }
-    if (outbox.length && !connTimer) connTimer = setInterval(syncConn, 1000);
-    if (!outbox.length && connTimer) { clearInterval(connTimer); connTimer = 0; }
+    const need = hasBeat || outbox.length;
+    if (need && !connTimer) connTimer = setInterval(syncConn, 1000);
+    if (!need && connTimer) { clearInterval(connTimer); connTimer = 0; }
+  }
+  // The page reloads itself after a long silence: only while it is on screen (and has been for a moment), never over a
+  // window holding typed text, at most once in 2 minutes; after two reloads within 5 minutes it stops and says so.
+  // Without session storage it cannot count its reloads, so then it never reloads by itself (the Reload button stays).
+  function reloadLog() {
+    const raw = sget("sessionStorage", "qr-reloads");
+    if (raw === null) { if (!sset("sessionStorage", "qr-reloads-probe", "1")) return null; sdel("sessionStorage", "qr-reloads-probe"); }
+    let log = [];
+    try { log = JSON.parse(raw || "[]"); } catch (e) { log = []; }
+    return (Array.isArray(log) ? log : []).filter((t) => typeof t === "number" && Date.now() - t < 300000);
+  }
+  function maybeReload() {
+    if (state.reloading || beatAge() < RELOAD_MS) return;
+    if (document.visibilityState === "hidden" || Date.now() - visibleSince < 10000 || modalDirty()) return;
+    const log = reloadLog();
+    if (!log) return;
+    if (log.length >= 2) { state.gaveUp = true; return; }
+    if (log.length && Date.now() - log[log.length - 1] < 120000) return;
+    if (!sset("sessionStorage", "qr-reloads", JSON.stringify(log.concat([Date.now()])))) return;
+    state.reloading = true;
+    keepForReload();
+    reloadPage();
+  }
+  // What a reload must not lose: the draft of the open chat and the commands not acknowledged yet (big ones are
+  // dropped, a file is too large to keep: the page asks for it again after the reload).
+  function keepForReload() {
+    const cid = get("chat").id;
+    if (cid) saveDraft(cid, input.value);
+    const cmds = outbox.filter((o) => !o.big).map((o) => o.cmd), big = outbox.length - cmds.length;
+    if (cmds.length || big) sset("localStorage", "qr-replay", JSON.stringify({ sid, t: Date.now(), cmds, big }));
+  }
+  function reloadPage() {
+    if (typeof window.__qrReload === "function") { window.__qrReload(); return; }  // a test stands in for the reload
+    try { window.top.location.reload(); } catch (e) { try { window.location.reload(); } catch (e2) { /* nothing left to try */ } }
+  }
+  // After a reload: the commands the page before it had not seen acknowledged go once more, under that page's id
+  // (Python skips what it ran already); a dropped file is asked for again. Cleared on that id's ack, or after 10 min.
+  function replayKept() {
+    const raw = sget("localStorage", "qr-replay");
+    if (!raw) return;
+    let r = null;
+    try { r = JSON.parse(raw); } catch (e) { r = null; }
+    if (!r || typeof r.sid !== "string" || !r.sid || r.sid === sid || !(Date.now() - Number(r.t || 0) < 600000)) { sdel("localStorage", "qr-replay"); return; }
+    const cmds = (Array.isArray(r.cmds) ? r.cmds : []).filter((c) => c && typeof c === "object" && typeof c.action === "string" && Number.isFinite(c._seq));
+    if (r.big) toast("A file you sent just before the page reloaded did not arrive. Please add it again.", "warn", true);
+    if (!cmds.length) { sdel("localStorage", "qr-replay"); return; }
+    if (r.big) sset("localStorage", "qr-replay", JSON.stringify({ ...r, big: 0 }));  // asked once
+    state.replay = { sid: r.sid, last: Math.max(...cmds.map((c) => c._seq)) };
+    post(r.sid, cmds);
   }
   // returns the command's sequence number (its ack says when Python ran it)
   const send = (action, extra = {}) => {
@@ -171,8 +259,10 @@ function render({ model, el }) {
     syncConn();
     return cmd._seq;
   };
-  model.on("change:ack", () => {
+  const onAck = () => {
     const a = model.get("ack") || {};
+    const r = state.replay;
+    if (r && a.sid === r.sid) { if (a.seq >= r.last) { state.replay = null; sdel("localStorage", "qr-replay"); } return; }
     if (a.sid !== sid) return;
     outbox = outbox.filter((o) => o.cmd._seq > a.seq);
     clearTimeout(retryTimer); retryTimer = 0; retryMs = 0;
@@ -180,7 +270,19 @@ function render({ model, el }) {
     flush();
     syncConn();
     for (const fn of [...acked]) fn(a.seq);
-  });
+  };
+  model.on("change:ack", onAck);
+  // a beat: the notebook is there. Back after a silence: what is unanswered goes again at once.
+  const onBeat = () => {
+    const wasLost = isLost();
+    hasBeat = true; beatAt = Date.now(); state.gaveUp = false;
+    if (wasLost && outbox.length) { clearTimeout(retryTimer); retryTimer = 0; retryMs = 0; flush(true); }
+    syncConn();
+  };
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState !== "hidden") visibleSince = Date.now();
+    syncConn();
+  }, { signal: ac.signal });
   // A learning request carries a request id (random start: another tab's ids differ); only the answer to the latest
   // request of its kind is shown. kind: the aux kind the answer comes back as.
   let reqN = Math.floor(Math.random() * 1e9);
@@ -408,6 +510,33 @@ function render({ model, el }) {
       </div>`;
   }
 
+  // ---------- history ----------
+  // The page's copy of the history; everything here reads it (not the trait). Python sends the history whole (a chat
+  // opened, Load earlier, a jump, on request) or as a patch of the last one sent: {patch, base, rev, order (every
+  // item's key), upd (changed items), total, chapters}. A patch that does not fit (one got lost, a new page) is
+  // dropped and the whole history asked for (history_full).
+  let hist = { items: [], total: 0, chapters: [] }, histRev = null, histChat = null, fullAt = 0;
+  const keyOf = (it) => it.key || `${it.kind}-${it.kind === "bot" ? it.root : it.id}`;
+  const sigOf = new WeakMap();  // item -> its JSON
+  function askFull() { if (Date.now() - fullAt < 4000) return; fullAt = Date.now(); send("history_full"); }
+  // takes the trait's history; false when nothing changed on the page (a patch that did not fit)
+  function takeHistory() {
+    const h = model.get("history") || {};
+    if (!h.patch) {
+      hist = { ...h, items: Array.isArray(h.items) ? h.items : [], total: h.total || 0 };
+      histRev = h.rev ?? null; histChat = h.chat_id ?? null; fullAt = 0;
+      return true;
+    }
+    if (histRev === null || h.base !== histRev || (h.chat_id ?? null) !== histChat) { askFull(); return false; }
+    const by = new Map(hist.items.map((it) => [keyOf(it), it]));
+    for (const it of Array.isArray(h.upd) ? h.upd : []) by.set(keyOf(it), it);
+    const items = [];
+    for (const k of Array.isArray(h.order) ? h.order : []) { const it = by.get(k); if (!it) { askFull(); return false; } items.push(it); }
+    hist = { items, total: h.total ?? items.length, chapters: h.chapters || [], rev: h.rev, chat_id: h.chat_id };
+    histRev = h.rev;
+    return true;
+  }
+
   // ---------- messages ----------
   function toolChips(tools, key) {
     if (!tools || !tools.length) return "";
@@ -450,7 +579,7 @@ function render({ model, el }) {
   // Asked once per version of a reply: Continue or an edit changes the text (and the server drops the old version),
   // so the new text is asked for again. After a failure pointing at it waits a minute; the button asks at once.
   function askTr(root, loud) {
-    const it = ((model.get("history") || {}).items || []).find((x) => x.kind === "bot" && x.root === root);
+    const it = hist.items.find((x) => x.kind === "bot" && x.root === root);
     const key = `${root}:${hashStr(it ? it.content : "")}`;
     if (state.trAsked.get(root) === key) return;
     if (!loud && Date.now() - (state.trFail.get(root) || 0) < 60000) return;
@@ -587,7 +716,7 @@ function render({ model, el }) {
       ${facts}${choices}${statsLine(it.stats)}${actionsBar(it)}</div>`;
   }
   function renderHistory() {
-    const h = model.get("history") || { items: [] };
+    const h = hist;
     $(".qr-toc-btn").hidden = !(h.chapters || []).length;
     const items = h.items || [];
     const lastBot = [...items].reverse().find((x) => x.kind === "bot");
@@ -606,9 +735,12 @@ function render({ model, el }) {
     const fa = rootActive(), czKey = fa && fa.classList && fa.classList.contains("cz") && list.contains(fa) ? fa.dataset.k : null;
     const czPos = czKey ? fa.selectionStart : 0;
     for (const it of items) {
-      const key = `${it.kind}-${it.kind === "bot" ? it.root : it.id}`;
+      const key = keyOf(it);
       keep.add(key);
-      const sig = JSON.stringify(it) + (state.learn ? "L" : "") + (state.avSig || "") + (it.root === state.lastBot ? "Z" : "")
+      // an item a patch left alone keeps its object, so its JSON is not made again
+      let js = sigOf.get(it);
+      if (js === undefined) { js = JSON.stringify(it); sigOf.set(it, js); }
+      const sig = js + (state.learn ? "L" : "") + (state.avSig || "") + (it.root === state.lastBot ? "Z" : "")
         + (state.trOpen.has(it.root) ? "T" : "") + state.lsig;
       let node = els.get(key);
       if (!node || node._sig !== sig) {
@@ -849,7 +981,7 @@ function render({ model, el }) {
     const c = get("chat"), s = c.settings || {}, boot = get("boot"), srv = get("server");
     if (!c.id) return `<p class="qr-muted">Open or create a chat first.</p>`;
     const preset = (boot.presets || []).find((x) => x.name === srv.preset) || (boot.presets || [])[0] || { thinking: [] };
-    const locked = (model.get("history") || {}).total > 1;
+    const locked = hist.total > 1;
     const smp = s.sampling || {};
     const slider = (k, label, min, max, step, def) => `<label class="qr-slider">${label}<input type="range" data-smp="${k}" min="${min}" max="${max}" step="${step}" value="${smp[k] ?? def}"><output>${smp[k] ?? def}</output></label>`;
     return `<section><h4>This chat</h4>
@@ -948,10 +1080,10 @@ function render({ model, el }) {
     state.lsig = lsig;
     return true;
   }
-  const findItem = (id) => ((model.get("history") || {}).items || []).find((x) => x.id === id);
+  const findItem = (id) => hist.items.find((x) => x.id === id);
   const itemOf = (n) => {
     const root = Number(((n && n.closest(".qr-msg")) || {}).dataset?.root);
-    return root ? ((model.get("history") || {}).items || []).find((x) => x.kind === "bot" && x.root === root) : null;
+    return root ? hist.items.find((x) => x.kind === "bot" && x.root === root) : null;
   };
 
   // ---------- learning: listening (speechSynthesis) ----------
@@ -1915,6 +2047,24 @@ function render({ model, el }) {
   });
   const grow = () => { input.style.height = "auto"; input.style.height = `${Math.min(input.scrollHeight, 240)}px`; };
   input.addEventListener("input", grow);
+  // Drafts, per chat: kept as they are typed (in memory, and in this browser's storage when there is some), put back
+  // when the chat opens again or the page reloads.
+  const drafts = new Map();
+  let draftTimer = 0;
+  function saveDraft(cid, text) {
+    if (!cid) return;
+    const t = String(text || "");
+    drafts.set(String(cid), t);
+    if (t.trim()) sset("localStorage", `qr-draft:${cid}`, t); else sdel("localStorage", `qr-draft:${cid}`);
+  }
+  const loadDraft = (cid) => (!cid ? "" : drafts.has(String(cid)) ? drafts.get(String(cid)) : sget("localStorage", `qr-draft:${cid}`) || "");
+  input.addEventListener("input", () => {
+    const cid = get("chat").id, t = input.value;
+    if (!cid) return;
+    drafts.set(String(cid), t);
+    clearTimeout(draftTimer);
+    draftTimer = setTimeout(() => saveDraft(cid, t), 400);
+  });
   input.addEventListener("keydown", (e) => {
     if (e.key !== "Enter" || e.shiftKey || e.isComposing || e.keyCode === 229) return;  // 229: Enter that ends IME input
     e.preventDefault();
@@ -1934,13 +2084,15 @@ function render({ model, el }) {
     if (state.hw && !state.hw.loading) { state.hw = null; renderHw(); }
     if (state.rec && state.rec.purpose === "dictate") stopRec(true);
     dropDictation();
+    const cid = get("chat").id;
     state.sending = true; input.value = ""; state.pending = []; renderPending(); grow();
+    clearTimeout(draftTimer); saveDraft(cid, "");
     try {
       const files = await Promise.all(pending.map(async (f) => ({ name: f.name, mime: f.type || "", b64: await readB64(f) })));
       send("send", { text, files });
       fol.jump();
     } catch (err) {
-      input.value = text; state.pending = pending; renderPending(); grow();
+      input.value = text; state.pending = pending; renderPending(); grow(); saveDraft(cid, text);
       toast(`Could not read the attachment: ${err}`, "error");
     } finally { state.sending = false; }
   });
@@ -1957,9 +2109,9 @@ function render({ model, el }) {
     if (!(d instanceof HTMLDetailsElement) || !d.dataset.key) return;
     d.open ? state.open.add(d.dataset.key) : state.open.delete(d.dataset.key);
   }, true);
-  $(".qr-file-db").addEventListener("change", async (e) => {
+  $(".qr-file-db").addEventListener("change", (e) => {
     const f = e.target.files?.[0]; e.target.value = "";
-    if (f && confirm("Load this file? Every current chat, card and memory is replaced by its contents.")) send("load_db", { b64: await readB64(f) });
+    if (f && confirm("Load this file? Every current chat, card and memory is replaced by its contents.")) upStart(f);
   });
   $(".qr-file-att").addEventListener("change", (e) => {
     addFiles([...(e.target.files || [])]);
@@ -2090,7 +2242,8 @@ function render({ model, el }) {
       case "toggle-side": el.classList.toggle("side-open"); break;
       case "rename-chat": { e.stopPropagation(); const t = prompt("Chat name:", (model.get("chats") || []).find((c) => c.id === id)?.title || ""); if (t) send("rename", { chat_id: id, title: t }); break; }
       case "delete-chat": e.stopPropagation(); if (confirm("Delete this chat and all its messages? This cannot be undone.")) send("delete_chat", { chat_id: id }); break;
-      case "save-db": send("save_db"); break;
+      case "save-db": downStart(); break;
+      case "reload-page": keepForReload(); reloadPage(); break;
       case "load-db": $(".qr-file-db").click(); break;
       case "attach": $(".qr-file-att").click(); break;
       case "unpend": state.pending.splice(Number(btn.dataset.i), 1); renderPending(); break;
@@ -2106,10 +2259,10 @@ function render({ model, el }) {
         if (p.gm_view || confirm("GM mode shows every character's plans, attitudes and thoughts (spoilers). Show them?")) send("settings", { gm_view: !p.gm_view }); break; }
       case "toggle-world": state.open.has("world") ? state.open.delete("world") : state.open.add("world"); renderPanels(); break;
       case "time-skip": if (confirm(`Skip ahead ${skipLabel(btn.dataset.label)}?`)) send("time_skip", { label: btn.dataset.label }); break;
-      case "copy": { const it = (model.get("history").items || []).find((x) => x.id === mid || (x.ids || []).includes(mid));
+      case "copy": { const it = hist.items.find((x) => x.id === mid || (x.ids || []).includes(mid));
         copyText(it ? it.content : "").then((ok) => (ok ? toast("Copied.") : toast("Could not copy here. Select the text and press Ctrl+C.", "warn"))); break; }
       case "edit": {
-        const it = (model.get("history").items || []).find((x) => x.id === mid || x.answer_id === mid);
+        const it = hist.items.find((x) => x.id === mid || x.answer_id === mid);
         const text = it ? (it.kind === "bot" ? (it.edit_text ?? it.content) : it.content) : "";
         openModal("Edit message", `<textarea class="qr-edit-text" rows="10" dir="auto" aria-label="Message text">${esc(text)}</textarea>
           <div class="qr-help">${it && it.kind === "user" ? "Creates a new branch and regenerates the reply from here." : "Saves a new version of this message."}</div>
@@ -2130,7 +2283,7 @@ function render({ model, el }) {
       case "swipe": send("swipe", { mid: id, dir: Number(btn.dataset.dir) }); break;
       case "delete": if (confirm("Delete this message and every reply after it on this branch?")) send("delete_msg", { mid }); break;
       case "branch": send("branch", { mid }); break;
-      case "pin": { const it = (model.get("history").items || []).find((x) => x.id === mid || x.answer_id === mid); send("pin", { mid, on: !(it && it.pinned) }); break; }
+      case "pin": { const it = hist.items.find((x) => x.id === mid || x.answer_id === mid); send("pin", { mid, on: !(it && it.pinned) }); break; }
       case "chapter": { const t = prompt("Chapter title:"); if (t) send("chapter", { mid, title: t }); break; }
       case "fact-check": send("fact_check", { mid }); break;
       case "continuity": send("continuity", { mid }); break;
@@ -2144,7 +2297,7 @@ function render({ model, el }) {
         const msg = btn.closest(".qr-msg");
         if (msg) msg.classList.toggle("tr-open", state.trOpen.has(id));
         btn.classList.toggle("on", state.trOpen.has(id));
-        const it = ((model.get("history") || {}).items || []).find((x) => x.root === id);
+        const it = hist.items.find((x) => x.root === id);
         if (state.trOpen.has(id) && it && !it.tr_id) askTr(id, true);
         break; }
       case "wordorder": {
@@ -2279,7 +2432,7 @@ function render({ model, el }) {
       case "detach": send("story_detach", { card_id: id, role: btn.dataset.role }); break;
       case "canon-save": { const box = btn.closest(".qr-canon"), ta = box.querySelector("textarea"), sec = box.dataset.sec || box.querySelector(".qr-canon-new").value.trim();
         if (sec) { send("canon", { section: sec, text: ta.value }); ta.defaultValue = ta.value; if (!box.dataset.sec) { ta.value = ta.defaultValue = ""; box.querySelector(".qr-canon-new").value = ""; } } break; }
-      case "toc": { const h = model.get("history") || {}, cid = get("chat").id;
+      case "toc": { const h = hist, cid = get("chat").id;
         openModal("Chapters", (h.chapters || []).map((c) => `<button class="qr-libitem" data-act="jump-to" data-chat="${cid}" data-id="${c.id}">${icon("bookmark")}<b>${esc(c.title)}</b><span class="qr-muted">message ${c.n}</span></button>`).join("") || "No chapters yet. Mark one with /chapter or the chapter button on a reply."); break; }
       case "speaker": send("settings", { speaker: btn.dataset.name || null }); break;
       case "props-make": send("proposals_make"); break;
@@ -2305,7 +2458,7 @@ function render({ model, el }) {
           truth: row.querySelector(".qr-know-truth").value });
         ta.defaultValue = ta.value; break; }
       case "know-del": if (!state.know) break;
-        if (!(model.get("history") || {}).total && !confirm("This chat has no messages yet, so this memory is deleted for good. Continue?")) break;
+        if (!hist.total && !confirm("This chat has no messages yet, so this memory is deleted for good. Continue?")) break;
         send("knowledge_delete", { kid: Number(btn.closest("[data-kid]").dataset.kid), holder: state.know.holder }); break;
       case "know-restore": if (state.know) send("knowledge_restore", { kid: Number(btn.closest("[data-kid]").dataset.kid), holder: state.know.holder }); break;
       case "nf-save": { const ta = dbody.querySelector(".qr-nf"); send("never_forget", { items: ta.value.split("\n") }); ta.defaultValue = ta.value; break; }
@@ -2422,6 +2575,13 @@ function render({ model, el }) {
       if (failed) failToast(String(d.error)); else showLate("Switch the subject", () => openModal("Switch the subject", switchHTML(d || {})));
     }
     else if (a.kind === "stt") sttDone(d || {});
+    else if (a.kind === "load") {  // the database upload: begun (its id), failed, or loaded
+      const u = state.up, x = d || {};
+      if (!u || (x.id && u.id && x.id !== u.id)) return;
+      if (failed) { upFail(String(x.error)); return; }
+      if (!u.id && x.id) { u.id = x.id; renderXfer(); upNext(); }
+      else if (x.done && u.finishing) { state.up = null; renderXfer(); }
+    }
     else if (a.kind === "translate") {  // a translation asked for that failed: it can be asked again
       const root = Number((d || {}).root);
       if (!root) return;
@@ -2477,14 +2637,102 @@ function render({ model, el }) {
         <textarea class="qr-schema-text" rows="22">${esc(JSON.stringify(d, null, 2))}</textarea><button class="qr-btn qr-primary" data-act="schema-save">Save schema</button>`));
     else if (a.kind === "scroll_to") setTimeout(() => { const n = list.querySelector(`[data-id="${Number(d)}"]`); if (n) { fol.release(); n.scrollIntoView({ block: "center" }); n.classList.add("flash"); } }, 100);
   };
+  function saveBlob(blob, name) {
+    const url = URL.createObjectURL(blob);
+    const a = Object.assign(document.createElement("a"), { href: url, download: name || "export" });
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
+  }
+  const b64Bytes = (b64) => { const s = atob(b64), out = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i); return out; };
   const onExport = () => {
     const ex = model.get("export") || {};
     if (!ex.b64) return;
-    const bytes = Uint8Array.from(atob(ex.b64), (c) => c.charCodeAt(0));
-    const url = URL.createObjectURL(new Blob([bytes], { type: "application/octet-stream" }));
-    const a = Object.assign(document.createElement("a"), { href: url, download: ex.name || "export" });
-    document.body.appendChild(a); a.click(); a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 5000);
+    saveBlob(new Blob([b64Bytes(ex.b64)], { type: "application/octet-stream" }), ex.name || "export");
+  };
+
+  // ---------- database Save and Load, in pieces ----------
+  // Load: load_begin answers an id, then one piece of about 1 MB per command, each after the ack of the one before,
+  // then load_finish. Save: Python sends a consistent copy through "xfer" one piece at a time and waits for this page's
+  // xfer_ack of each; the pieces become one file here. A bar under the buttons shows how far it is.
+  const CHUNK = 1024 * 1024;
+  function renderXfer() {
+    const box = $(".qr-xfer"), u = state.up, d = state.down;
+    let text = "", pct = -1;
+    if (u) {
+      if (!u.id) text = "Loading the database: starting…";
+      else if (u.finishing) text = "Loading the database: importing…";
+      else { pct = Math.round((u.i / u.n) * 100); text = `Loading the database: ${pct}%`; }
+    } else if (d) {
+      if (!d.n) text = "Saving the database: making a copy…";
+      else { pct = Math.round((d.got / d.n) * 100); text = `Saving the database: ${pct}%`; }
+    }
+    box.hidden = !text;
+    box.querySelector(".qr-xfer-t").textContent = text;
+    const bar = box.querySelector(".qr-xfer-bar");
+    bar.classList.toggle("busy", pct < 0);
+    bar.querySelector("i").style.width = pct < 0 ? "" : `${pct}%`;
+    if (pct < 0) bar.removeAttribute("aria-valuenow"); else bar.setAttribute("aria-valuenow", String(pct));
+    const sb = el.querySelector('[data-act="save-db"]'), lb = el.querySelector('[data-act="load-db"]');
+    if (sb) sb.disabled = !!d;
+    if (lb) lb.disabled = !!u;
+  }
+  function upStart(f) {
+    if (state.up) { toast("A database is already being loaded.", "warn"); return; }
+    if (!f.size) { toast("That file is empty.", "warn"); return; }
+    const n = Math.max(1, Math.ceil(f.size / CHUNK));
+    state.up = { file: f, size: f.size, n, i: 0, id: null, seq: 0, finishing: false };
+    ask("load_begin", "load", { name: f.name, size: f.size, chunks: n });
+    renderXfer();
+  }
+  async function upNext() {
+    const u = state.up;
+    if (!u || !u.id || u.seq || u.finishing) return;
+    if (u.i >= u.n) { u.finishing = true; ask("load_finish", "load", { id: u.id }); renderXfer(); return; }
+    const i = u.i;
+    u.seq = -1;  // reading this piece
+    let b64;
+    try { b64 = await readB64(u.file.slice(i * CHUNK, Math.min(u.size, (i + 1) * CHUNK))); }
+    catch (err) { if (state.up === u) upFail(`Could not read the file: ${err}`); return; }
+    if (state.up !== u) return;  // given up meanwhile
+    u.seq = send("load_chunk", { id: u.id, i, b64 });
+  }
+  function upFail(text) { state.up = null; renderXfer(); failToast(text); }
+  // a piece was taken (its ack; a failure answers before it): the next one goes
+  acked.add((s) => { const u = state.up; if (!u || !(u.seq > 0) || s < u.seq) return; u.seq = 0; u.i++; renderXfer(); upNext(); });
+  function downStart() {
+    if (state.down) return;
+    const d = state.down = { id: null, n: 0, got: 0, parts: null, name: "" };
+    d.timer = setTimeout(() => { if (state.down === d && !d.n) { state.down = null; renderXfer(); toast("The database copy did not arrive. Try Save again.", "warn"); } }, 120000);
+    send("save_db");
+    renderXfer();
+  }
+  // one piece of a database download (only this page's: sid); with the last one the file is put together and saved
+  const onXfer = () => {
+    const x = model.get("xfer") || {};
+    if (!x.id || x.sid !== sid) return;
+    const d = state.down;
+    if (x.error) {
+      if (d) { clearTimeout(d.timer); state.down = null; renderXfer(); }
+      failToast(String(x.error)); return;
+    }
+    if (!Number.isInteger(x.i) || !Number.isInteger(x.n) || x.i < 0 || x.i >= x.n || typeof x.b64 !== "string") return;
+    let dd = d;
+    if (!dd || dd.id !== x.id) {
+      if (x.i !== 0) return;  // a download this page did not see begin
+      if (dd) clearTimeout(dd.timer);
+      dd = state.down = { id: x.id, n: x.n, got: 0, parts: new Array(x.n), name: String(x.name || "qwen-chat.sqlite") };
+    } else if (!dd.n) { clearTimeout(dd.timer); Object.assign(dd, { id: x.id, n: x.n, parts: new Array(x.n), name: String(x.name || "qwen-chat.sqlite") }); }
+    if (!dd.parts[x.i]) {
+      try { dd.parts[x.i] = b64Bytes(x.b64); } catch (err) { state.down = null; renderXfer(); toast("The database download arrived damaged. Try Save again.", "error"); return; }
+      dd.got++;
+    }
+    send("xfer_ack", { id: x.id, i: x.i });
+    renderXfer();
+    if (dd.got === dd.n) {
+      state.down = null; renderXfer();
+      saveBlob(new Blob(dd.parts, { type: "application/octet-stream" }), dd.name);
+      toast("Database saved.");
+    }
   };
   const onNotice = () => {
     const n = model.get("notice") || {}, box = $(".qr-notice");
@@ -2507,6 +2755,10 @@ function render({ model, el }) {
     if (learn !== state.learn) { state.learn = learn; el.classList.toggle("learn", learn); els.clear(); list.innerHTML = ""; }
     el.classList.toggle("trhover", (c.settings || {}).tr_hover !== false);
     if (state.lastChat !== c.id) {
+      // the draft stays with its chat: kept for the old one, the new one's put back
+      const prev = state.lastChat;
+      if (prev) { clearTimeout(draftTimer); saveDraft(prev, input.value); }
+      if (prev !== undefined || !input.value) { input.value = loadDraft(c.id); grow(); }
       state.lastChat = c.id; state.studioCard = null; state.imageIntent = false; state.know = null; state.threads = null; state.props = null; els.clear(); list.innerHTML = ""; fol.jump();
       closeCard(); stopRec(true); stopSpeech(); state.playing = null; dropDictation();
       // what was asked in the old chat no longer has a place to go
@@ -2541,7 +2793,8 @@ function render({ model, el }) {
   let raf = 0;
   const onLive = () => { if (!raf) raf = requestAnimationFrame(() => { raf = 0; renderLive(); }); };
   const handlers = {
-    "change:chats": renderChats, "change:chat": onChat, "change:history": () => { renderHistory(); refreshStory(); if (get("chat").kind === "studio" && state.studioCard) send("card_open", { card_id: state.studioCard }); },
+    "change:chats": renderChats, "change:chat": onChat,
+    "change:history": () => { if (!takeHistory()) return; renderHistory(); refreshStory(); if (get("chat").kind === "studio" && state.studioCard) send("card_open", { card_id: state.studioCard }); },
     "change:live": onLive, "change:busy": renderBusy, "change:status": renderStatusLine, "change:queue": renderStatusLine,
     "change:toast": onToast, "change:ctx": renderTop, "change:panels": () => { renderPanels(); renderTop(); renderSpeakerBar(); },
     "change:server": () => {
@@ -2567,6 +2820,7 @@ function render({ model, el }) {
       if (state.tab === "story" && state.props) send("proposals");
     },
     "change:aux": onAux, "change:notice": onNotice, "change:export": onExport, "change:compose": onCompose, "change:boot": renderDrawer,
+    "change:beat": onBeat, "change:xfer": onXfer,
   };
   for (const [ev, fn] of Object.entries(handlers)) model.on(ev, fn);
   const timer = setInterval(renderBackup, 30000);
@@ -2574,11 +2828,15 @@ function render({ model, el }) {
   const onVoices = () => state.noVoice.clear();
   const ssv = synth();
   if (ssv && ssv.addEventListener) { try { ssv.getVoices(); ssv.addEventListener("voiceschanged", onVoices); } catch (e) { /* no voices */ } }
-  onChat(); renderBusy(); renderLive(); renderPanels(); renderBackup(); renderStatusLine();
+  takeHistory();
+  onChat(); renderBusy(); renderLive(); renderPanels(); renderBackup(); renderStatusLine(); renderXfer();
+  replayKept(); syncConn();
   const cleanup = () => {
     for (const [ev, fn] of Object.entries(handlers)) model.off(ev, fn);
+    model.off("change:ack", onAck);
     clearInterval(timer); themeObs.disconnect(); ac.abort(); ro1.disconnect(); ro2.disconnect();
-    clearTimeout(retryTimer); clearInterval(connTimer); clearTimeout(woTimer); acked.clear();
+    clearTimeout(retryTimer); clearInterval(connTimer); clearTimeout(woTimer); clearTimeout(draftTimer); acked.clear();
+    if (state.down) clearTimeout(state.down.timer);
     stopRec(true); stopSpeech(); clearTimeout(lcTimer);
     if (ssv && ssv.removeEventListener) ssv.removeEventListener("voiceschanged", onVoices);
     if (el.__qrCleanup === cleanup) el.__qrCleanup = null;

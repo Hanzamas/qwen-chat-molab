@@ -1,4 +1,5 @@
 import anywidget as _aw
+import queue as _queue
 import traitlets as _tl
 
 
@@ -28,6 +29,62 @@ class ChatWidget(_aw.AnyWidget):
     queue = _tl.Int(0).tag(sync=True)
     notice = _tl.Dict({}).tag(sync=True)
     rev = _tl.Int(0).tag(sync=True)  # bumped when data shown on request (memory list) may have changed
+    beat = _tl.Int(0).tag(sync=True)  # bumped every 2 s by a thread of its own: the page sees the notebook is there
+    xfer = _tl.Dict({}).tag(sync=True)  # a database download, one piece at a time: {id, sid, i, n, name, size, b64}
+
+
+class _Throttle:
+    """Calls fn at most once per `gap` seconds. A call when nothing ran lately runs at once, in the caller's thread;
+    calls during the gap, or while fn runs, fold into one more run at the end of the gap (the trailing edge), so the
+    newest state always shows. gap <= 0: every call runs at once."""
+
+    def __init__(self, fn, gap):
+        self.fn, self.gap = fn, gap
+        self.lock = threading.Lock()
+        self.last = -1e9
+        self.timer = None
+        self.running = False
+        self.again = False
+
+    def __call__(self):
+        if self.gap <= 0:
+            return self.fn()
+        with self.lock:
+            if self.running or self.timer is not None:
+                self.again = True
+                return
+            wait = self.last + self.gap - time.monotonic()
+            if wait > 0:
+                self._arm(wait)
+                return
+            self.running = True
+        self._run()
+
+    def _arm(self, wait):  # with the lock held
+        self.timer = threading.Timer(wait, self._fire)
+        self.timer.daemon = True
+        self.timer.start()
+
+    def _fire(self):
+        with self.lock:
+            self.timer = None
+            self.running = True
+        self._run()
+
+    def _run(self):
+        with self.lock:
+            self.again = False
+            self.last = time.monotonic()
+        try:
+            self.fn()
+        except Exception:
+            pass
+        finally:
+            with self.lock:
+                self.running = False
+                if self.again and self.timer is None:
+                    self.again = False
+                    self._arm(max(0.0, self.last + self.gap - time.monotonic()))
 
 
 class ChatApp:
@@ -51,7 +108,21 @@ class ChatApp:
         self._view_gen = 0
         self._view_n = 0
         self._view_shown = {}  # trait -> ticket of the newest view shown
+        # The history the page has (the last one sent: chat, rev, items by key, order): what changed goes as a patch.
+        # Revs start from the clock, so a page of an earlier run never matches one by chance.
+        self._hist_rev = int(time.time() * 1000)
+        self._hist_state = None
+        self._hist_chats = set()  # chats with a history event not shown yet
+        self._hist_soon = _Throttle(self._history_now, float(os.environ.get("QCHAT_HIST_GAP", "0.25")))
+        self._sid = None  # the page (its session id) whose command runs now
+        self._early = set()  # (sid, seq) of commands acted on at once on arrival (see _act_now)
+        self._cmd_q = None
+        self._up_lock, self._up = threading.Lock(), None  # a database upload: its pieces go into a temp file
+        self._xfer_lock, self._xfer = threading.Lock(), None  # a database download under way
         reg = sys.modules.setdefault("_qchat_runtime", SimpleNamespace(engines=[]))
+        # commands already run, per page: kept across re-runs of this cell, so a reloaded page that sends again what it
+        # had not seen acknowledged never runs anything twice
+        self._seen = reg.__dict__.setdefault("seen", {})
         old = getattr(reg, "app", None)
         if old is not None:
             old.dead = True
@@ -67,12 +138,16 @@ class ChatApp:
         TOOLS.on_call = lambda chat_id, name: self._cards_changed("tool")
         self._scrub_secrets()
         self.w.boot = self.boot()
+        # QCHAT_CMD_THREAD=0: commands run in the thread that receives them (the tests); otherwise in a worker
+        if os.environ.get("QCHAT_CMD_THREAD", "1") != "0":
+            self._start_commands()
         self.w.observe(self.on_command, names="command")
         self.refresh_chats()
         chats = self.w.chats
         if chats:
             self.select(chats[0]["id"])
         threading.Thread(target=self._ticker, daemon=True).start()
+        threading.Thread(target=self._beat_loop, daemon=True, name="qchat-beat").start()
 
     # ---------- state out ----------
 
@@ -93,21 +168,24 @@ class ChatApp:
             chat = STORE.chat(chat_id) if chat_id else None
             self.engine.active_chat = chat_id or 0
             if not chat:
-                self.w.chat, self.w.history, self.w.panels, self.w.story = {}, {"items": [], "total": 0}, {}, {}
+                self.w.chat = {}
+                self._put_history(None, {"items": [], "total": 0}, full=True)
+                self.w.panels, self.w.story = {}, {}
                 return
             self.limit = EngineView.DISPLAY_LIMIT
             last = getattr(self, "_last_live", {}) or {}
             self.w.live = last if last.get("active") and last.get("chat_id") == chat_id else {}
             self.w.chat = self.chat_info(chat)
             self.w.story = self.story_info(chat)  # before the history: speaker avatars come from the story's cards
-            self.w.history = self.engine.display(chat_id, self.limit)
+            self._put_history(chat_id, self.engine.display(chat_id, self.limit), full=True)
             self.w.panels = self.engine.panels(chat_id)
         self.w.ctx = {"used": self.engine.last_used.get(chat_id, 0), "max": LLM_CLIENT.max_context() if SERVERS.ready() else 0}
 
-    def _view(self, cur, history=False, chat=False, story=False, panels=False):
+    def _view(self, cur, history=False, chat=False, story=False, panels=False, full=False):
         """Fresh data of chat `cur` for the screen. It is made outside the lock (a long story takes a while), then
         shown only while `cur` is still the open chat and nothing newer was shown: otherwise a late event of chat A
-        would put A's header back while the history shows chat B, and the next message would go to A."""
+        would put A's header back while the history shows chat B, and the next message would go to A.
+        full: the history goes whole (Load earlier, a jump), not as a patch of what the page has."""
         with self._view_lock:
             gen = self._view_gen
             self._view_n += 1
@@ -130,8 +208,56 @@ class ChatApp:
             for k in ("chat", "story", "history", "panels"):
                 if k in out and ticket > self._view_shown.get(k, 0):
                     self._view_shown[k] = ticket
-                    setattr(self.w, k, out[k])
+                    if k == "history":
+                        self._put_history(cur, out[k], full)
+                    else:
+                        setattr(self.w, k, out[k])
+                elif k == "history" and k in out and full:  # a newer view went out meanwhile: send that one whole
+                    self._history_full(cur)
         return True
+
+    def _put_history(self, cid, data, full=False):
+        """Send a history of chat cid (EngineView.display) to the page. Whole when asked (a chat opened, Load earlier,
+        a jump, the page asked) or when the page has another chat; otherwise only what changed since the last one sent:
+        {patch, base (the rev it applies to), rev, order (every item's key), upd (the changed items), total, chapters}.
+        Nothing changed: nothing goes. Call with the view lock held: the sends make one chain of revs."""
+        with self._view_lock:
+            items = data.get("items") or []
+            keys = [it.get("key") or f"{it['kind']}-{it['root'] if it['kind'] == 'bot' else it['id']}" for it in items]
+            meta = {"total": data.get("total", len(items)), "chapters": data.get("chapters") or []}
+            st = self._hist_state
+            if not full and st and st["chat"] == cid:
+                upd = [it for k, it in zip(keys, items) if st["items"].get(k) != it]
+                if not upd and keys == st["order"] and meta == st["meta"]:
+                    return
+                self._hist_rev += 1
+                payload = {"patch": True, "base": st["rev"], "rev": self._hist_rev, "chat_id": cid, "order": keys,
+                           "upd": upd, **meta}
+            else:
+                self._hist_rev += 1
+                payload = {**data, **meta, "items": items, "rev": self._hist_rev, "chat_id": cid}
+            self._hist_state = {"chat": cid, "rev": self._hist_rev, "items": dict(zip(keys, items)), "order": keys,
+                                "meta": meta}
+            self.w.history = payload
+
+    def _history_full(self, cid):
+        """The history the page should have, whole again (from the last one sent, nothing is rebuilt)."""
+        with self._view_lock:
+            st = self._hist_state
+            if not st or st["chat"] != cid:
+                return False
+            self._put_history(cid, {"items": [st["items"][k] for k in st["order"]], **st["meta"]}, full=True)
+            return True
+
+    def _history_now(self):
+        """The coalesced history events (see on_event): the chats list, and the open chat when it had one."""
+        with self._view_lock:
+            chats, self._hist_chats = self._hist_chats, set()
+        cur = self._cur()
+        if cur and cur in chats:
+            # building the display takes time: the user may open another chat meanwhile
+            self._view(cur, history=True, chat=True, story=True)
+        self.refresh_chats()
 
     def chat_info(self, chat):
         return {"id": chat["id"], "title": chat["title"], "kind": chat["kind"], "story_id": chat["story_id"],
@@ -244,10 +370,12 @@ class ChatApp:
             self._live_t = now
             w.live = snap
         elif kind == "history":
+            # They come in bursts (a reply, its translation, corrections, breakdowns): at most about four views a
+            # second go out, and the last change always does (_Throttle, _history_now)
             if payload == cur:
-                # building the display takes time: the user may open another chat meanwhile
-                self._view(cur, history=True, chat=True, story=True)
-            self.refresh_chats()
+                with self._view_lock:
+                    self._hist_chats.add(cur)
+            self._hist_soon()
         elif kind == "panels":
             if payload == cur:
                 self._view(cur, panels=True)
@@ -334,18 +462,44 @@ class ChatApp:
                 last_phase = info["phase"]
                 self.w.server = info
                 self.w.backup = {**BACKUP.status, "dirty": BACKUP.dirty()}
+                self._upload_gc()
             except Exception:
                 pass
             time.sleep(3)
+        self._upload_gc(0)
+
+    BEAT_S = 2.0
+
+    def _beat_loop(self):
+        """The heartbeat: a thread of its own (a slow command or a stuck ticker never holds it), so the page can tell a
+        busy notebook (beat goes on) from a lost connection (beat stops)."""
+        while not self.dead:
+            try:
+                self.w.beat = (self.w.beat + 1) % 1_000_000_000
+            except Exception:
+                pass
+            time.sleep(self.BEAT_S)
 
     # ---------- commands in ----------
 
     def on_command(self, change):
+        """A message of the page. It arrives on the kernel's message thread, which must stay free (a slow command there
+        holds up every other message, Stop included): the message only goes into the queue of the command worker,
+        which runs the commands one at a time in order (_run_batch). Stop and download acks act at once too."""
+        cmd = dict(change["new"] or {})
+        q = self.__dict__.get("_cmd_q")
+        if q is None:  # QCHAT_CMD_THREAD=0
+            return ChatApp._run_batch(self, cmd)
+        self._act_now(cmd)
+        q.put(cmd)
+
+    def _run_batch(self, cmd):
         """A message repeats every command the page has not seen acknowledged (marimo can merge queued updates and
         deliver only the last): run the new ones, skip those already run, then acknowledge."""
-        cmd = dict(change["new"] or {})
         sid = cmd.get("sid")
         seen = self.__dict__.setdefault("_seen", {})
+        early = self.__dict__.get("_early")
+        self._sid = sid
         try:
             for one in cmd.get("batch") or [cmd]:
                 one = dict(one)
@@ -354,10 +508,52 @@ class ChatApp:
                     if s <= seen.get(sid, 0):
                         continue
                     seen[sid] = s  # before it runs: a command that fails is not run again
+                    if early:
+                        early.discard((sid, s))
                 self._run_command(one)
         finally:
+            self._sid = None
             if sid:
                 self.w.ack = {"sid": sid, "seq": seen.get(sid, 0), "n": time.time()}
+
+    # Acted on in the receiving thread as soon as they arrive, then run again in order (both harmless twice): Stop must
+    # not wait behind a slow command (and still stops what a command queued before it starts), and a download waits
+    # for its acks, which must never queue behind the worker.
+    AT_ONCE = {"stop", "xfer_ack"}
+
+    def _act_now(self, cmd):
+        sid, seen = cmd.get("sid"), self._seen
+        for one in cmd.get("batch") or [cmd]:
+            if not isinstance(one, dict) or one.get("action") not in self.AT_ONCE:
+                continue
+            s = one.get("_seq")
+            if sid and s is not None:
+                if s <= seen.get(sid, 0) or (sid, s) in self._early:
+                    continue  # already run, or acted on when an earlier message carried it
+                self._early.add((sid, s))
+            try:
+                if one["action"] == "stop":
+                    self.engine.stop_now()
+                else:
+                    self.c_xfer_ack(one.get("id"), one.get("i"))
+            except Exception:
+                pass
+
+    def _start_commands(self):
+        """The command worker: commands of the page run there, one at a time, in the order they came."""
+        q = self._cmd_q = _queue.Queue()
+        threading.Thread(target=self._cmd_loop, args=(q,), daemon=True, name="qchat-commands").start()
+
+    def _cmd_loop(self, q):
+        while not self.dead and self._cmd_q is q:  # ends when the app is retired (a re-run made a new one)
+            try:
+                cmd = q.get(timeout=0.5)
+            except _queue.Empty:
+                continue
+            try:
+                self._run_batch(cmd)
+            except Exception:
+                pass
 
     def _run_command(self, cmd):
         """Run one command of the page. Its "req" (the page's request id) is kept as self._req while it runs, for the
@@ -454,7 +650,15 @@ class ChatApp:
     def c_load_more(self):
         self.limit += 150
         if self._cur():
-            self._view(self._cur(), history=True)
+            self._view(self._cur(), history=True, full=True)
+
+    def c_history_full(self):
+        """The page's history does not fit a patch (one got lost, or the page is new): it gets the history whole."""
+        cur = self._cur()
+        if not cur:
+            return self._put_history(None, {"items": [], "total": 0}, full=True)
+        if not self._history_full(cur):
+            self._view(cur, history=True, full=True)
 
     def c_settings(self, **updates):
         cid = self._cur()
@@ -510,7 +714,7 @@ class ChatApp:
             except Exception as e:
                 return fail(f"Speech recognition failed: {type(e).__name__}: {e}", "error")
             self._aux("stt", {"text": text, "lang": lang, "purpose": purpose, "ref": ref}, req, cid)
-        threading.Thread(target=job, daemon=True).start()
+        ChatApp._spawn(job)
 
     def c_stt_install(self):
         if STT.start():
@@ -573,7 +777,7 @@ class ChatApp:
             self.on_event("status", "")
             self.on_event("history", cid)
             self.on_event("ctx", {"used": used, "max": LLM_CLIENT.max_context()})
-        self.engine.run(job)
+        self.engine.run(ChatApp._laned(job))
 
     def c_apply_now(self):
         PROMPT.new_epoch(self._cur())
@@ -597,7 +801,7 @@ class ChatApp:
             STORE.set_head(chat_id, STORE.deepest(chat_id, mid))
         self.select(chat_id)
         self.limit = 100000
-        self._view(chat_id, history=True)
+        self._view(chat_id, history=True, full=True)
         self._aux("scroll_to", mid, self._req, chat_id)
 
     def _asking(self, kind):
@@ -635,12 +839,170 @@ class ChatApp:
         name, data = self.engine.export_story(self._cur(), fmt)
         self.w.export = {"n": time.time(), "name": name, "b64": base64.b64encode(data).decode()}
 
+    # ---------- database download and upload, in pieces ----------
+
+    XFER_CHUNK = 1 << 20     # bytes per piece of a download
+    XFER_RESEND = 10.0       # a piece without an ack for this long goes again
+    XFER_TIMEOUT = 60.0      # no ack for this long: the download is given up
+    UPLOAD_MAX = 4 << 30     # the largest database the page may upload
+    UPLOAD_PIECE_MAX = 8 << 20
+    UPLOAD_IDLE = 600.0      # an upload without a piece for this long is dropped (its temp file deleted)
+
     def c_save_db(self):
-        # A local download is not the Hugging Face backup: it must not mark the backup as up to date.
-        self.w.export = {"n": time.time(), "name": time.strftime("qwen-chat-%Y%m%d-%H%M%S.sqlite"),
-                         "b64": base64.b64encode(STORE.export_bytes()).decode()}
+        """Download the database. A thread makes a consistent copy (SQLite backup API) and sends it through the xfer
+        trait one piece at a time, each after the page acknowledged the one before (xfer_ack, acted on as it arrives:
+        the command worker never waits for it). Only the page that asked takes the pieces (sid).
+        A local download is not the Hugging Face backup: it must not mark the backup as up to date."""
+        with self._xfer_lock:
+            if self._xfer:
+                return self._toast("A database download is already under way.", "warn")
+            x = self._xfer = {"id": secrets.token_hex(8), "sid": self._sid, "acked": -1, "cond": threading.Condition()}
+        threading.Thread(target=self._save_job, args=(x,), daemon=True, name="qchat-save").start()
+
+    def _save_job(self, x):
+        path = CFG.WORK / f"qchat-save-{x['id']}.sqlite"
+        name = time.strftime("qwen-chat-%Y%m%d-%H%M%S.sqlite")
+        try:
+            STORE.backup_to(path)
+            size = path.stat().st_size
+            n = max(1, -(-size // self.XFER_CHUNK))
+            with open(path, "rb") as f:
+                for i in range(n):
+                    piece = {"id": x["id"], "sid": x["sid"], "i": i, "n": n, "name": name, "size": size,
+                             "b64": base64.b64encode(f.read(self.XFER_CHUNK)).decode()}
+                    self.w.xfer = {**piece, "t": time.time()}
+                    start = sent = time.time()
+                    with x["cond"]:
+                        while x["acked"] < i:
+                            if self.dead:
+                                raise RuntimeError("the notebook cell was run again")
+                            now = time.time()
+                            if now - start > self.XFER_TIMEOUT:
+                                raise TimeoutError("the page stopped answering")
+                            if now - sent > self.XFER_RESEND:  # lost on the way: once more (t makes it a change)
+                                self.w.xfer = {**piece, "t": now}
+                                sent = now
+                            x["cond"].wait(0.25)
+            self.w.xfer = {}  # done: the page has every piece (and the trait lets go of the last one)
+        except Exception as e:
+            why = str(e) if isinstance(e, (TimeoutError, RuntimeError)) else f"{type(e).__name__}: {str(e)[:300]}"
+            text = f"The database download failed: {why}"
+            try:
+                self.w.xfer = {"id": x["id"], "sid": x["sid"], "error": text, "t": time.time()}
+                self._toast(text, "error")
+            except Exception:
+                pass
+        finally:
+            path.unlink(missing_ok=True)
+            with self._xfer_lock:
+                if self._xfer is x:
+                    self._xfer = None
+
+    def c_xfer_ack(self, id, i):
+        """The page has piece i of download id."""
+        x = self._xfer
+        if not x or x["id"] != id:
+            return
+        with x["cond"]:
+            x["acked"] = max(x["acked"], int(i))
+            x["cond"].notify_all()
+
+    def _upload_drop(self):
+        with self._up_lock:
+            u, self._up = self._up, None
+        if u:
+            u["path"].unlink(missing_ok=True)
+
+    def _upload_gc(self, idle=None):
+        u = self._up
+        if u and time.time() - u["t"] > (self.UPLOAD_IDLE if idle is None else idle):
+            self._upload_drop()
+
+    def _upload_fail(self, uid, req, e):
+        """An upload command failed: that upload is dropped (not a newer one) and the page leaves its loading state."""
+        with self._up_lock:
+            u = self._up if uid and self._up and self._up["id"] == uid else None
+            if u:
+                self._up = None
+        if u:
+            u["path"].unlink(missing_ok=True)
+        self._aux("load", {"id": uid, "error": f"{type(e).__name__}: {str(e)[:300]}"}, req)
+
+    def c_load_begin(self, name="", size=0, chunks=0):
+        """Load a database, in pieces: load_begin {name, size, chunks} answers aux "load" {id}; then load_chunk
+        {id, i, b64} for i = 0..chunks-1, each after the ack of the one before; then load_finish {id} imports it. The
+        pieces go into a temp file, deleted on success, on failure and when a new upload begins. Every failure answers
+        {id, error}. (A command field "n" never reaches a method: _run_command drops it.)"""
+        req = self._req
+        self._upload_drop()
+        try:
+            size, n = int(size), int(chunks)
+            if size <= 0 or n <= 0:
+                raise ValueError("The file is empty.")
+            if size > self.UPLOAD_MAX:
+                raise ValueError(f"The file is too large (over {self.UPLOAD_MAX >> 30} GB).")
+            if self.engine.busy:
+                raise RuntimeError("Wait for the reply to finish (or click Stop) before loading a database.")
+            uid = secrets.token_hex(8)
+            path = CFG.WORK / f"qchat-upload-{uid}.part"
+            path.write_bytes(b"")
+            with self._up_lock:
+                self._up = {"id": uid, "path": path, "name": str(name)[:200], "size": size, "n": n, "next": 0,
+                            "written": 0, "t": time.time()}
+        except Exception as e:
+            self._upload_fail(None, req, e)
+            raise
+        self._aux("load", {"id": uid, "next": 0}, req)
+
+    def c_load_chunk(self, id, i, b64):
+        req = self._req
+        try:
+            with self._up_lock:
+                u = self._up
+                if not u or u["id"] != id:
+                    raise ValueError("This upload is no longer running (a newer one began, or the notebook restarted). "
+                                     "Load the file again.")
+                i = int(i)
+                if i < u["next"]:
+                    return  # written already (the message came twice)
+                if i != u["next"]:
+                    raise ValueError("A piece of the upload went missing. Load the file again.")
+                b64 = "".join(str(b64 or "").split())
+                if len(b64) > (self.UPLOAD_PIECE_MAX + 2) // 3 * 4:
+                    raise ValueError("A piece of the upload is too large.")
+                data = base64.b64decode(b64, validate=True)
+                if u["written"] + len(data) > u["size"]:
+                    raise ValueError("The upload is larger than the file announced.")
+                with open(u["path"], "ab") as f:
+                    f.write(data)
+                u["written"] += len(data)
+                u["next"], u["t"] = i + 1, time.time()
+        except Exception as e:
+            self._upload_fail(id, req, e)
+            raise
+
+    def c_load_finish(self, id):
+        req = self._req
+        try:
+            with self._up_lock:
+                u = self._up
+                if not u or u["id"] != id:
+                    raise ValueError("This upload is no longer running. Load the file again.")
+                if u["next"] != u["n"] or u["written"] != u["size"]:
+                    raise ValueError("The upload is incomplete. Load the file again.")
+                self._up = None  # taken: from here on this command deletes the temp file
+            try:
+                STORE.import_bytes(u["path"].read_bytes())  # the import hook resets chats, cards and the library view
+            finally:
+                u["path"].unlink(missing_ok=True)
+        except Exception as e:
+            self._upload_fail(id, req, e)
+            raise
+        self.w.toast = {"n": time.time(), "text": "Database loaded. The old file was kept as .before-import."}
+        self._aux("load", {"id": id, "done": True}, req)
 
     def c_load_db(self, b64):
+        """A database in one piece (the page uploads in pieces: load_begin)."""
         STORE.import_bytes(base64.b64decode(b64))  # the import hook resets chats, cards and the library view
         self.w.toast = {"n": time.time(), "text": "Database loaded. The old file was kept as .before-import."}
 
@@ -680,14 +1042,31 @@ class ChatApp:
     def _toast(self, text, kind="info"):
         self.w.toast = {"n": time.time(), "text": text, "kind": kind}
 
+    @staticmethod
+    def _laned(fn):
+        """fn, run on the reader's lane: model requests it makes go to the server ahead of background work (they are
+        what the reader waits for: word order, writing help, a challenge, a check asked for)."""
+        def run(*args, **kw):
+            with LLM_CLIENT.lane(LLM.ASKED):
+                return fn(*args, **kw)
+        return run
+
+    @staticmethod
+    def _spawn(fn):
+        """A thread of its own for work the reader asked for, on the reader's lane (_laned). Static, as the command
+        handlers it serves also run on stand-ins for the app."""
+        t = threading.Thread(target=ChatApp._laned(fn), daemon=True)
+        t.start()
+        return t
+
     def c_continuity(self, mid):
         if (STORE.chat(self._cur()) or {}).get("kind") not in ("rp", "group"):
             return self._toast("The continuity check is only for story chats.", "warn")
-        if self.engine.run(self.engine._continuity_check, self._cur(), int(mid), True):
+        if self.engine.run(ChatApp._laned(self.engine._continuity_check), self._cur(), int(mid), True):
             self._toast("Checking continuity…")
 
     def c_fact_check(self, mid):
-        if self.engine.run(self.engine._fact_check, self._cur(), int(mid), True):
+        if self.engine.run(ChatApp._laned(self.engine._fact_check), self._cur(), int(mid), True):
             self._toast("Checking facts…")
 
     # memory
@@ -773,7 +1152,7 @@ class ChatApp:
         def job():
             self.engine.propose_cards(cid)
             self._aux("proposals", self.engine.proposals(cid), req, cid)
-        if self.engine.run(job):
+        if self.engine.run(ChatApp._laned(job)):
             self._toast("Drafting proposals…")
 
     def c_proposal(self, pid, accept):
@@ -839,7 +1218,7 @@ class ChatApp:
                 self._aux("wordorder", {"text": text, "error": fail}, req, cid)
                 if getattr(self, "_wo_next", None) is None:
                     self._toast(fail, "warn")
-        threading.Thread(target=job, daemon=True).start()
+        ChatApp._spawn(job)
 
     # learning pack (German and English, explained in Indonesian)
     def _learn_job(self, kind, fn, fail, echo=None):
@@ -859,7 +1238,7 @@ class ChatApp:
             else:
                 self._toast(fail, "warn")
                 self._aux(kind, {"error": fail, **echo}, req, cid)
-        threading.Thread(target=job, daemon=True).start()
+        ChatApp._spawn(job)
 
     def c_help_write(self, text, lang=None):
         cid = self._cur()
@@ -910,7 +1289,7 @@ class ChatApp:
         def job():
             rows = self.engine.suggest_fame(cid)
             self._aux("fame", {"chat_id": cid, "rows": rows}, req, cid)
-        if self.engine.run(job):
+        if self.engine.run(ChatApp._laned(job)):
             self._toast("Drafting fame suggestions…")
 
     def c_fame_save(self, items):

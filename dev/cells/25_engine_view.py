@@ -32,7 +32,8 @@ class EngineView:
                 cur = None
                 sib = [k["id"] for k in kids.get(m["parent_id"], []) if k["role"] == "user"]
                 a = att_meta.get(m["id"])
-                items.append({"kind": "user", "id": m["id"], "n": n, "content": m["meta"].get("typed", m["content"]),
+                items.append({"kind": "user", "id": m["id"], "key": f"user-{m['id']}", "n": n,
+                              "content": m["meta"].get("typed", m["content"]),
                               "ooc": bool(m["ooc"]), "pinned": bool(m["pinned"]), "time_skip": m["meta"].get("time_skip"),
                               "attachments": (a["names"].split("|") if a else []), "notes": m["meta"].get("notes") or [],
                               "has_note": bool(m["meta"].get("ephemeral")),
@@ -43,7 +44,9 @@ class EngineView:
                 if cur is None:
                     parent = m["parent_id"]
                     sib = [k["id"] for k in kids.get(parent, []) if k["role"] == "assistant"]
-                    cur = {"kind": "bot", "id": m["id"], "root": m["id"], "n": n, "ids": [], "content": "", "reasoning": "",
+                    # key: the item's name across views (a patch of the page's history names items by it)
+                    cur = {"kind": "bot", "id": m["id"], "root": m["id"], "key": f"bot-{m['id']}", "n": n, "ids": [],
+                           "content": "", "reasoning": "",
                            "tools": [], "stats": None, "flags": [], "choices": None, "dice": [], "pinned": False,
                            "partial": False, "ooc": False, "fact_warnings": [], "continuity": [],
                            "swipe": [sib.index(m["id"]) + 1 if m["id"] in sib else 1, max(1, len(sib))]}
@@ -80,7 +83,8 @@ class EngineView:
             if m["id"] in chapters:
                 items[-1]["chapter"] = chapters[m["id"]]
             for s in sums.get(m["id"], []):
-                items.append({"kind": "summary", "id": f"s{s['id']}", "text": s["text"], "level": s["level"],
+                items.append({"kind": "summary", "id": f"s{s['id']}", "key": f"summary-s{s['id']}", "text": s["text"],
+                              "level": s["level"],
                               "range": [pos.get(s["from_id"], 0) + 1, n]})
                 cur = None
         rows = {m["id"]: m for m in path}
