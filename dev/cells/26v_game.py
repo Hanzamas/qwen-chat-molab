@@ -453,9 +453,10 @@ class GameMixin:
         return cache[lang]
 
     @classmethod
-    def own_words(cls, text, lang, inserted=()):
+    def own_words(cls, text, lang, inserted=(), names=()):
         """How many words of `lang` the reader typed themselves in a message: text they inserted from suggestions or
-        phrase chips does not count, translations in parentheses do not count, Indonesian never counts. A sentence
+        phrase chips does not count, translations in parentheses do not count, the story's names (`names`, lowercase
+        words as Reader.names gives them) do not count, Indonesian never counts. A sentence
         in `lang` counts its words; elsewhere only words of `lang` count: the phrase kit's, and any the frequency lists
         clearly put in `lang` ("Aku bilang danke", "Aku pesan Kaffee")."""
         t = str(text or "")
@@ -477,7 +478,7 @@ class GameMixin:
         for seg in segs:
             is_lang = TXT.lang_of(seg) == lang
             for w in TXT.words(seg):
-                if w.isdigit() or w in cls.INTERNATIONAL:
+                if w.isdigit() or w in cls.INTERNATIONAL or w in names:
                     continue
                 if is_lang:
                     n += w not in other or w in lex
@@ -498,7 +499,7 @@ class GameMixin:
         if not lang or not m or m["role"] != "user" or m["chat_id"] != chat_id:
             return False
         typed = self._typed(m)
-        n = self.own_words(typed, lang, (m.get("meta") or {}).get("inserted") or [])
+        n = self.own_words(typed, lang, (m.get("meta") or {}).get("inserted") or [], Reader.names(c["cards"]))
         if n:
             self._gain(chat_id, lang, min(self.WORD_XP_MAX, self.WORD_XP * n), "own words")
             if n >= 3:

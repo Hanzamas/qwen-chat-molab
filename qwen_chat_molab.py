@@ -66,6 +66,7 @@ def _():
     import urllib.parse
     import urllib.request
     import zipfile
+    import zlib
     from datetime import datetime, timedelta
     from pathlib import Path
     from types import SimpleNamespace
@@ -92,6 +93,7 @@ def _():
         timedelta,
         urllib,
         zipfile,
+        zlib,
     )
 
 
@@ -2524,7 +2526,7 @@ def _(BACKUP, bk_interval, bk_now, bk_repo, bk_restore, bk_token, ctl_hf, mo):
 
 
 @app.cell(hide_code=True)
-def _(datetime, json, re):
+def _(Freq, datetime, json, re):
     class TXT:
         """Text utilities: search queries, counting, similarity, and the RP quality checks."""
 
@@ -2855,11 +2857,31 @@ def _(datetime, json, re):
 
         @staticmethod
         def lang_of(text):
-            """The language with the most stopwords in the text ('' when none is seen)."""
+            """The language with the most stopwords in the text. When no stopword is seen, or two languages tie, each word
+            votes for the language whose frequency list clearly has it (Freq.word_lang), so a short line like "Kaffee
+            bitte!" is found too. '' when neither decides."""
             w = TXT.words(text)
             counts = {lang: sum(1 for x in w if x in stop) for lang, stop in TXT.STOP.items()}
             best = max(counts, key=counts.get) if w else ""
-            return best if counts.get(best) else ""
+            top = counts.get(best) or 0
+            tied = [lang for lang, n in counts.items() if n == top]
+            if w and (not top or len(tied) > 1):
+                votes = {}
+                for x in w:
+                    lang = Freq.word_lang(x)
+                    if lang and (not top or lang in tied):
+                        votes[lang] = votes.get(lang, 0) + 1
+                if votes:
+                    most = max(votes.values())
+                    won = [lang for lang, n in votes.items() if n == most]
+                    if len(won) == 1:
+                        return won[0]
+            return best if top else ""
+
+        @staticmethod
+        def lines_in(text, lang):
+            """The quoted lines in `lang`, as written inside their quotes."""
+            return [m.group(1) for m in TXT.QUOTE.finditer(text or "") if TXT.lang_of(m.group(1)) == lang]
 
         @staticmethod
         def dialogue_lines(text, lang):
@@ -2982,6 +3004,1284 @@ def _(re):
             return out
 
     return (SLOP,)
+
+
+@app.cell(hide_code=True)
+def _(FREQ_DATA, base64, re, threading, zlib):
+    class Freq:
+        """How common words are in German, English and Indonesian (FREQ_DATA: wordfreq's lists, Zipf 4.0 and up, about 7,000
+        words each): a word's Zipf value and rank, which language a lone word belongs to, how much of a text the most common
+        words cover, and how rare a word is for a learner. The lists are decoded once, on first use, under a lock.
+        Self-contained: it uses no other helper of the notebook, so any cell may use it."""
+
+        LANGS = ("de", "en", "id")
+        COMMON, UNCOMMON = 500, 2000  # ranks: "common" up to 500, "uncommon" up to 2000, "rare" beyond
+        FUNCTION = 100                # in a multiword term, words this common (articles, pronouns) do not decide its rarity
+        MIN_ZIPF, MARGIN = 4.0, 0.5   # word_lang: at least this common, and this much more common than in any other list
+        TOKEN = re.compile(r"[^\W\d_]+(?:['’\-][^\W\d_]+)*")
+        _lock = threading.Lock()
+        _data = None  # {lang: ({word: zipf}, {word: rank})}
+
+        @classmethod
+        def _lists(cls, lang):
+            if cls._data is None:
+                with cls._lock:
+                    if cls._data is None:
+                        data = {}
+                        for code, blob in FREQ_DATA.items():
+                            zipf, rank = {}, {}
+                            for line in zlib.decompress(base64.b85decode(blob)).decode("utf-8").split("\n"):
+                                head, _, words = line.partition("|")
+                                for w in words.split():
+                                    if w not in zipf:
+                                        zipf[w] = int(head) / 10
+                                        rank[w] = len(rank) + 1
+                            data[code] = (zipf, rank)
+                        cls._data = data
+            return cls._data.get(lang) or ({}, {})
+
+        @staticmethod
+        def norm(word):
+            """A word as the lists spell it: lowercase, ’ as '."""
+            return str(word or "").strip().lower().replace("’", "'").strip("'-")
+
+        @classmethod
+        def tokens(cls, text):
+            """The words of a text (letters only: numbers and punctuation are left out), as the lists spell them."""
+            return [cls.norm(t) for t in cls.TOKEN.findall(str(text or ""))]
+
+        @classmethod
+        def zipf(cls, word, lang):
+            """The word's Zipf frequency (7: the most common words, 4: about ten per million words); 0.0 when it is not in
+            the list (rarer than that)."""
+            return cls._lists(lang)[0].get(cls.norm(word), 0.0)
+
+        @classmethod
+        def rank(cls, word, lang):
+            """1 for the most common word of the language; None when it is not in the list. A word with ' or - that the
+            list does not have takes the rank of its rarest part ("geht's", "E-Mail")."""
+            ranks = cls._lists(lang)[1]
+            w = cls.norm(word)
+            if w in ranks:
+                return ranks[w]
+            parts = [p for p in re.split(r"['\-]", w) if len(p) > 1]
+            if len(parts) > 1 or (parts and parts[0] != w):
+                got = [ranks.get(p) for p in parts]
+                return max(got) if got and None not in got else None
+            return None
+
+        @classmethod
+        def word_lang(cls, word):
+            """The language a lone word belongs to: the one where it is common (Zipf 4.0 or more) and clearly more common
+            than in the others (by 0.5); "" when that is not clear ("okay", "in", names)."""
+            z = {code: cls.zipf(word, code) for code in cls.LANGS}
+            best = max(z, key=z.get)
+            if z[best] >= cls.MIN_ZIPF and all(z[best] - v >= cls.MARGIN for code, v in z.items() if code != best):
+                return best
+            return ""
+
+        @classmethod
+        def coverage(cls, text_or_words, lang, top, skip=(), known=()):
+            """The share of the words (a text, or a list of words) among the `top` most common words of the language. Words
+            in `skip` (names) are left out; words in `known` (ones the reader is known to have met) count as common. 1.0
+            when no word is left."""
+            words = cls.tokens(text_or_words) if isinstance(text_or_words, str) else \
+                [t for w in text_or_words for t in cls.tokens(w)]
+            skip = {t for s in skip or () for t in cls.tokens(s)}
+            known = {t for s in known or () for t in cls.tokens(s)}
+            words = [w for w in words if w and w not in skip]
+            if not words:
+                return 1.0
+            hit = 0
+            for w in words:
+                r = cls.rank(w, lang)
+                hit += w in known or (r is not None and r <= top)
+            return hit / len(words)
+
+        @classmethod
+        def rarity(cls, term, lang):
+            """How rare a word or phrase is for a learner: ("common" | "uncommon" | "rare", sure). A phrase goes by its
+            rarest word (articles and other very common words aside). Not sure when that word is not in the list: compounds
+            and separable verbs ("aufstehen") are often rarer there than they are for a learner."""
+            ranks = [cls.rank(t, lang) for t in cls.tokens(term)]
+            if not ranks:
+                return "rare", False
+            content = [r for r in ranks if r is None or r > cls.FUNCTION] or ranks
+            if None in content:
+                return "rare", False
+            r = max(content)
+            return ("common" if r <= cls.COMMON else "uncommon" if r <= cls.UNCOMMON else "rare"), True
+
+    return (Freq,)
+
+
+@app.cell(hide_code=True)
+def _():
+    # Word frequencies for German, English and Indonesian (written by dev/make_freq.py; do not edit by hand).
+    # Derived from wordfreq 3.1.1 by Robyn Speer (https://github.com/rspeer/wordfreq), whose data is shared under CC BY-SA 4.0
+    # and includes SUBTLEX (Brysbaert et al.), OpenSubtitles 2018 (Lison and Tiedemann), Wikipedia, NewsCrawl and other
+    # sources. This derived list is shared under CC BY-SA 4.0 (https://creativecommons.org/licenses/by-sa/4.0/).
+    # Per language: words with a Zipf frequency of 4.0 or more, as "zipf*10|word word ..." lines (most frequent first),
+    # zlib-compressed and base85-encoded.
+    FREQ_DATA = {
+        "de": (  # 7120 words
+            "c-n2fO?KSKk}N#eDlog#?tWGGb}t7Y0!T3NlQ$4xig~n{H_+s5K%<&zW1pLudjPEd&Z#0(5}64EBK*hP-27jE{^+OF^eKP)*B?KQwg2|7|N1el"
+            "P2cX{{`H?frng%&?d99Q{^Q4LuS@ef>}S{JV_TbLD&PM3KR?pmB>RQ-7@FbtU%8o<Z~y%7AG^J&{dH<~yhVH1mp<9Q{Od<=ztGP1OSx(JIeW8j"
+            "O_!!`|NQ5Vr~O*n;h&DZxwXZ9eeIjIwO?Pix7)XW{%JpwoBn8?ZEn^hH_x=L&1To%*gy34*Sq~y#x>&O?Yfp`vClc|v;X*Uv-j3NWV@54xwrPq"
+            "zyHDq_O1Q5>L2ZA|Id&8?PfQL-)P?3W=XefcbuCYH~X>KAKKa81J{!6>TXlQzvB}B>qj^3O}}C3Zdi}S{^>oHS7~gi_tZQOyFR<zgsZ-DmD+hu"
+            "-~RcZKX!b~{r9gGm%bdfHpjX*oqgo77W?UsZE41%G~?72tWQb!4Expp_`&zi&6q~})xEwe7kjh6wukpICA;P{6<gzGY}c3F#M{k&yvHIg{GGnF"
+            "=V}*<^_*uc$AHz}ZuW1_G|k`s{GT88u$Cqju63L3_h0re{CzIp&YQwD*z?=$P4+Z*dug7Vy|2C3lGdFcYm3|5(qT7o-<G8`++w>u*0p)sR<cE!"
+            "6CRj7&~JbK_YYjGUHWRv#%n%`z0GWYwl!GnA=%PxoxNW9I#wa`wv%1sq)+8P+6Vl!uUxc6-*!D1>`A-9#`eROOSAm`Yv1iJ$CO*Upfw$~r#D=K"
+            "-E6kI!Wa8@JciuNEq@qyZFi+hwcEtax7jwFt<#PTIu&i$`;0B~=f8f~Rr{ORZ)3;WU2nI!>9bwRuC0vwm=lj--{K(Rs_iOpxUhg&Df?ji)=k(M"
+            "x8FbU&3;>3imz|HJe;%Aj&|(w%+s!;YkO^Pxqk}wi>(nZsK<}lCGWB3_|O%LVefL>a0W;Gj}J~eHlbZFj>nMO!``ax?XA*WzWw>nA3b&=ms3yE"
+            "e#w5uPToD)j<mhM@j7Sj3M{ri#RUf;`4i*bvm=G`v$n-99n091Te3U1wI1=yIpO^Wvmg98?4vvWV8>Jz!v1o$%i)UZ7_RpG)-hoXN>gmJ^8_t0"
+            "PTChRdug(3F8sg&4>se0Ok-1Q*S5LCrte`;*K?01Z4#`9z5AkFX%>?9H2?nV?QTDb!)LbyvvHqoB_6GP8S`cf>fh}0rZjRb@t(Gy@prFdZ}IHE"
+            "{rTq)dlS1lyDmF)qaCh^7H%)J!gwxxB)-vL{ubULZY{%r)1uhNz*r@>2&+8?oaVQi?IGJbcuG7`*lj#7FW6$dPwuC6G=pQu#(sQFIQrU<c*J?&"
+            "BeMf&&)zoG{;>Utg(%z+Pn{W<B|MsJ%d!0aWoyeFjIR%vFP$COBD>WF_QRH;U}eluZ$sh3^QGqVH21-WZ~L$mt~0ja?_YM2^Y5Sd-N)RP*SA0a"
+            "FuSIcz1vUN4NUy-7609ExV8az;qHPq=r-|G!s>F*VB^^~JMv3wXTE34JWm^*0=Ka3CO@p*>uHBK!#L|)-e<YYhc7Q~(SG609_TXJ9h%u+M|()e"
+            "?iMC?9FM$h=FZ;090Ru~7aB`Aa<8sjIlJ!t*3MnSB^lF`7G#{;!&YyZR$l*Oo2M5n;DN*3#{tk;DtbcLBohyl{gAEFw$8ltlK8v}HacCFuibOw"
+            "mZepvncy|!a=H7kImc|_hwVu-lWU9LdE~9b@x$hXvzQAbfdadL$B8{;rw(suM}KK?nc5_F`^Wh0&;RoSyAt*-@u-+rOLtoyya(Q{E;+aNF~hR+"
+            "XxZJ{)8v!3)qc3sF}tHvXhx#3Q-?^!t^vl2>xpA$KZAQgKtPARn31(5n(lBUD@~`}7Qz&41zkhe+M~lK@lWpuOc3{T=KbOUz!UA;fN!s-9ykx2"
+            "J)>g5Q?`A<b!4OjtHWpBXFW5!S-VagKC`cn!7k<J3KO*c{`q#}laO)Ec2@`h7@n;?-@}&Le8W1}nhsj)ak2;Tu;tjeY)^VJ*}xZfUX#Xl=BBpw"
+            "c)PWBC~q)pGAj*Ee4FpQdBlJNmXl$Njux!6IdXd+ZixMX$DFZXI67v}3amWM8Qx*#8G5wMxY_xZ&$DN=nHN0@-7L1AnaBV7(H>)LK3g*cr8p3D"
+            "J^6S%Y@O`KEq1fB%T=*MH&2^ykF32~avBDH-^vS*#;o0Rw>^iqoe;&i(Qk%rwg)-RwD0!LwkxK2fN!G<M??ujW=@pm5U0-G$?O+)AiRd{AhYiN"
+            "khom7RX%aYcK>?>Zg=}O;0=apUYbc~&TO0Q4EreT*X`zy3rm_tvsbpo<hSqwL6kYwosXLb7|su_0iK_cJGNKT+u_BX4`u>+UX$DZX=-NdYO@O1"
+            "r51nf4~F$L2F(ZjL{SW3Z^q@f`{$-b_yo&H2j_tywr9_~+nSHIFjT)E>wqPgVGPVb$imruGhiC*Ep55;V%KJN%j^<esRyD6%O*xAh$r?2*Jf*A"
+            "=lhpkNsg;ROpjgIF)&@aBaeI&<_~W-#50+e_prrmY>5s8bvJk<doK&982rBAe{CJ?MBHbrE_VSIE#dUwEZywKZ)wI--Z$<ukIw9dI|hC52KG5z"
+            "1NV34Wf{ENX5n+PGh_GshNMLaNXqymItM%D*>2dj01V0RpNB2o(oSJd;ZGkWEjVjtJU$qk+?dqa`aT(Y+J4xYcIdI|klM*M>&)PZ!+g+>SjY(9"
+            "XWRbH*w+I%TWg+$?QWlHr^)u6nc<9Jpz&i;=%CBiHy^)$**P=oaqv7bU!-|_vpjDMZ;6lqMukUyf>-Sk#onik^TH#Gonx+dZ51=_I;6P6QI;F`"
+            "YJNQ_I<qH^K>uYA5%%Ffe<)tJe9M;DLb6u5R4)&KjbV$z2Z(28t3ofBSC5qNwBfjHgJlaI?Us8*uUL*J(<vrF{7gPpSSwp!T6}wtZQ%j3<46y+"
+            "+t=NL0e!Q-dmyZ3F3_i~`EDyU9($qpXA;YhMgE)_Is%yOLl2ua1<%Ohe{M5w;4D+4UG>No^!7S53MR32&A|<a?OJVOJoAW@>}FwG?0=lo4Bu^+"
+            "Nc*;b+M`<RF_#?{jPL*QlxXoF2**Fm99lwPA80$tmSdi<CT3Np^}aJlwWIrlyVB<0?q%~EYH5sj^DOv=-N}bc)7~YR;)Hm}-q<$6(8xtA=0_rI"
+            "yH2rnMluTb@hf|HyyIBTYmK1p2%lEmBm)|z7rU&r`@!jDOG<062z|HB@)Oq7R#AKSw%O(4L+mo&Emx)8C2Y{z;SP6fxAWbe5pe?rI8CwLGTULn"
+            "<IV1^nIUr5F_&Grk<A6)R{DEv7xN7(15(&n+YKHq+S|5f>OC}l<kpvM-m)x??UC29AavLn24!pnI~T3l0C)wv-u2ClS-K$xf%oom>rvIbA@+f#"
+            "M4W^NYIn}Ghw+f!6z|5!k=OvUAtWd_LI&LNmhu0`kDggcvNYN5&{J(#X&l1YA0zH>fx8=c4tp5ly`2!9l#eeb-fby@cC(}SMFt%3Dy>;;I;r-y"
+            "dQ!|Fe+BAf-(NaGW=6DG55;yoZOdjkD3cTh`hZW$ZChG1KQO38nFx%KQcd5VOrn_`PW{0Mh*@xCC(4l%!#8}~ju7G{@M5=b>(K&L0we>(g!|t%"
+            "5FE!u_hB{~yQh?q`4~@xSv+`dZO`m!y;+SCW^Ta=Ven#3ZG!hQ4{?JFu|F`jNHp@tTn+(M6Z}jw!^h0#P-z5tJSIgk_9JfcEqd7){O1F<%1=Js"
+            "xBZpf4GoRl@nCzS!-KKQ#8#SCxc9aw8pF0OaB_&3=$(ZXWP*h7)E4E!Dz!@Qe*Y>j8V*E1wl6$o=k;0c`ogp8X+)4ImxG^!oNWb0a?qbWVbtLn"
+            "bMcr~rVOhH2X<FfW#P$m=KYAj?Xvl7W#kY@PLX^~Je{|VdzdMY(h*x(I!#;O{BTqWj(i<?f{NKA$3F0G*o2l<9IK@^@HtKSd|;Cis7(2pn6<q;"
+            "YdCiJ3S4Sui?OaXY1(z}?Q{ytfz#|(y9x`hlbim@Jur=$g@N%fl0z#%C>YyXd{2W@W?aBD`zdKQnrjbr@r3w_5D5(`zKv$-vORz1?n=m*y|=<-"
+            "beS@NKyt7U?P>0DXG{ow|8%@>c=I4kK+qt>1Fm-f(u4#JF+3BqF}KUoxJ$zB{R;+ePt44AJvj58INRwv5_<bkhOx|bZQ*t-d1s43yNm>0#tzGm"
+            "zj_^rGh5m1&LZkjo)&mGqFG+P>>Z!M%Z{`y_JF5ro04&>U1X2t|HaH3+o!?m6VI{i?w(r)d<=_do6Itp(=xZ&eqL6bH~fx-_>q7A+yQYFZ6kym"
+            "u!iQl%~H}2y$*t%%BO9Y<ip&Y{em4c`>mmUOWkI{9z24BdH|jM8tIT|zzCWMd$ENRGBHo|d3LA{tuCDaEr#O;E73;nSHwCAPQ3>x(C3Ni9%En_"
+            "3VR4RsHO4847AZ!r-Hv0bv!H&E%1rh4}^D%XJKYZmD2*Y#L+568!tKj4)<POct-Y=%?XYE(qUf#Hn0)9z*EGPfBer6fQsFQ9cpjbA+=|!kY>h}"
+            "7C-{gPk8+FZ4omt)g8CZ{039UBJ+T-$O7M`{SNT+$igmq^EMC0b9AEcW~emq=6?Ueu_Gox6EN(}+t#G=#yY}3EFfCCn?0V-#(wi|pTaGDU)#sS"
+            "KI|hAk9MnPDIfQ)1-T0AVOBT5Zp#j9$v_L|)KM9^zQqv<vtcw7NGVWR>CCfEfC?>_xuv1$&10G;Kmx^s?U@u}8MvaIc1VvE22_XR9VzFW1i+{1"
+            "VL2F~gA@@jV`>yr%w_=ira>xOF-H;E4_;iBsW=>IA;Qm_V&e`l55gz&=gr%4I&VHhkF=0~VilMpBP=r4Nu(LhB?1;ZvWVsghAJRMEKCE>#j(Q*"
+            "f5ta_IZ8Y>?Y$g8R6Fze+;?vXvj8{Q{{p~?YRisX47gd#0U*S!%*^9q3=0u)EF+>`6o>vn&{J84tt|4saRWY1WMq}O@9C(rg{qTnzRlte8V8wf"
+            "I{lsT#|St2lG%nGL2<zXdMx%-e*Y|3Z3Jq3;kXx{M9Yt`Tb(`t6aah(cZI~CkQy+LA~d4l-t9@4Awke$hbI$;CFa5<QFM=5qFsk)jmU7}T<ot|"
+            "XW)rK<mFF5UaA8IzX9M!5S$N%GnoJ@f-8iR89QRk(=Z^GQe_7I->ndV8QZhw0C3?J!f=E5KH)hv!-)JWJ1EYK5{V|h6@kbeDHFd~l^`Oh!s2c-"
+            "vs-`Q_6k{PsSzgPy+C9?H@jG52#UIzmj_?3gRorFcIIl$4ta`ztbZrG0Xt~c7{=Dz5#vP~T}K=|UbABfoUxQg4HN0B-kIIvcBY*UaF!EYh;H#K"
+            "y%Y}3!ybzK{{mp%PO(A_JF8gYdSCd?Q}~QHE@~h*K#BH0%e)rY!Q?t>%?bx#O=c0a^_JeZ%)G~B8_%{%BCvf!j>{d<*s0vxF^U<UrYM%8qx|;A"
+            "f17b<-etKFq1?j^Jg_X72T#`f_(;!O;KGriyMIiqfil$=Xe_XWeiymQ9a~A2Dcc>$_8mH09jMG&H26+J$@U;s#@et;%Y-z&n2V1vMP3Zqz>HM2"
+            "+W|$$cL7$mh1)9zLy$+19k#8<Q3};jKvVsI2oTJPfOD-Rv(QgRBpFh-Gwp|+E>(Pq78N_~j)2)s_I{7{@QGf`=4g%?7{kCwWwVRDhVXRPTyS{7"
+            "f(-oVC%_N|hj|+PmYD;_2?_iJ<?E3_Jq^p}c3>x&eNwj2R-=njZos6fha%%D2;dau<5Uw6RYadunlo20PYgQjE%@~Ot7RMWw)P@XFq$``|K2wL"
+            ")`tO9U>O<r!a^;uEZa+~<vR@CU`_3}kIa392!x0DsbZM&JJ!uRoH@XAz`hZHAp1ZFl^dn(sd=02Es$yRno;nludMMXj|^Nb0zCvL*a%3#{X2Fi"
+            "%EvfRh|Pf1@tEAOh396PrfPY2Ca^eRG!DSydrx`*^yI0vulv3VV+rU5Nt|t<#6%2Gw(S<7)u{gyjW?IhN>j#u9~guyzyqk6L}qXxF`nrfSwCYU"
+            "1Q#76&=cEYr1^zufOBmJ6y%mn5VSPuJF`{X{HCm3u#_M2!o1zFA4X2MjmKb`H-|(JJy^<<<`!<xp(Gfa+xDa*Evl8m9A=d=QxUp=gWWP?G;2-!"
+            "h;8wN6)=PDQ4fNxK%lyIx3H~)<>Q^2FZnqX9NM=XMOqk~zR!gGZCl&U%ygs5fc&8I1(F8-i=YLwp;_5o*neByc<vi5JptMiOjGpDr&ANzX0=>>"
+            "8XZE#)3z5YQ~6vz?R?mQVgRAER}f%d>vuo`5!u-;FmpFM+A>c<%Mf3;Or!ARS>Cq**F#aJ#$QSy7Moh|#Yk)0P<Sw#0Y1jw(}8cdnw7EMh{vQj"
+            "&x?z|;&BKNQPHqtX;{UC)e{zuQgM=VBwmXGY?Qst$RUgookSSTzP%<IQC83xw917smXKRKgi_oQHL6I;lYQgPW<p>mpK*Cl$f2M1yZtS0Lm@4}"
+            "vS#QX!uMeHiT#2vG=LGpfU%7YQ8w;L_hoi!P=4{6hTWh=jXO{P^QiW`n6H@4v)#}t)WQu+yAT(z%rKIqAq5%5AF;|*aLCD1w_W8#UlRtIwym0D"
+            "v6JX|nICXIPB2iIT0U_}2!YJr7u3C98}f2)_6wiFxf~wXB}SZfgLA*-p<#l_nmoBBM=nf$STJA)G$w^&^yQ~ZxiP{7f^H`sDf*6Tw*CAHc+0D3"
+            "a%NAKIvk!gd#}e!g9I2)!J=g;19m{YDO|s5K!`kH)&Nkc#1ZuyaA<HCdyC#-?`txzas+mPyL&r=8Q%b{(d0*-8g@=x9wI@+evzoIDx1&@d`#&{"
+            "Xe+no+#PgiznckqC|R($8gbqW@T__JGyt~E3db+OilW<_gG^8Nug|0cFVQgb`IaULVs+HSVwZyq7a^&&M4Qf6_LtaAcH&3W(vV#&+daeEU}@q&"
+            "+nV(04cq~leMOOAB7HA_q0D8Dw|4MCAG0eQey&XOjzfbmRpmaErtg_pFChzrnnL$rAQAehDyUfJLogJVz*1H$PT^6%gDObufj|?pkyJxsuFC2p"
+            "GoTRv`cc<`p07HG)pi(y>Nca6y_o&P#zlB-7e@@POW19*Fhj&u^cS6-chRx1adj#j)bP{*tL0lNM?HH$6?5>)0^&!&NAxBHda4=m5(Z+a4DKK+"
+            "Cr-P<Ap$<36w8e1D?JcG{#+h|tf(EQ0^HNK7BO-2A9k}iU4xyj4Mm*N1pJJo7nq}cw^gQT4Z;Be3;Xc09r<ET1nrGcPXKWcVX&K-gEefs`kdOm"
+            "@u*5m2v0x+!JJbiGgQ``{S6W@2L&Uv#~(Lj`L@a;S7e11gDk)RJEb^`RRk@H9l@298Yb<{X!#TzQkoXKaiEhs0>MTA^d%&-ojGco0-+o6Ws0;7"
+            "Nzo`KEZq&C2ooY<>nO>U<_wbqT~AI{A_0mqksNbNLxwzBMZBj-K`3frhjs{4B7a-mh++KzhOpj=vui)}NdN#Fm6pqw1-t?ov1wk&U4oOqo55S7"
+            ">LUv_i&=MXr(N)oLNWv;>0tbE2WEP?9pYN#B@`As9b?z7AnImEj#w{}p)cs0*`oAaj;~!=p2vx6T8}|@VPdV_5+ZeGY+Xh?3*#)0>yR*?{H@kx"
+            "y`I2ZxzQG~$e90@eKlrI-jCkP*G?M6e#i2u<`9WG3(`FRr^UPpI9Uj<afJHgPMqF$12eIWk%^gw3`GCPjI4NC>|xCQUXHVs>cx1Vp89u!Z$Fh2"
+            "JT2xuVT$z&cBy)uGs?{CIq(7+qlyPAS?^y800>_Y9U`7(_F^jqq``eNpF#~@xO!P6EEt%~<XOa}%(8}kv6mKcFqS1KQ;H~a3gROACxP(p+#w`g"
+            "7MdcrL%kF0mA9pFe_rf?J?wChw~6&)m?a2OBr`K4-F3URM1<z~tmBCO1?y_7HF^bybp+lyeY4Q92y{j~Cz#-fAIC@skjQTYM#L*42kxxmn;U)|"
+            "a$&5y!Z-{fOSL2fA#(?C&mH7MPDbM_2Epswy<?N&NZAS#>B;6_lc&7ePkl)N6sB<c;oxK{aGJq7!h2md3QP5;yA#t4hu{NY5wUprz;yGqY-x`@"
+            "@54$S*oz?iX41gvmPI<+gXV(;R&<XbpcNTORm_)dCoecSj<0~p-o;TrIJB>a69k%L7p>Bk5Q(sTF-L|_33u*Ck7us!r%iC{S_vb`dG<VNI8I8D"
+            "-88AduD{yw=Pl>YraY&jzJi(_KgG*?!l1f?i;D5$oMSHqJn1uZC|~KYt<|c6j(h788NaHJ$p#2Dk-t*`yq_9Ab$|}x!4kYU4V)19m52f?HgEmr"
+            "N#>qGnYa^x0lR4?Z~&UY99z&2<Ds)?rovMQR`jNVirK!M&xfq|eFJ%Iojfi;8W%1_ITyZ91FhDvR(376X$w9}&Bz>js4&zM2O*QHVOthY2vxB5"
+            "<^)KtisAvJ90yiTssG!yJV-YXqBuFL9U<NTV-57x`E6sW=<P^8)R-*4YKY;zx2s4Jw!@r)NQ*XMtu{FG2@Eq!LEapOf@w$V40DlKfDYgT0^uDw"
+            "oP$!@>Bri349zAQbVh!tAHTf)B27b@zy0w~3q<eRZ3F3IZ7t>jWQya}13b&jqgc+XU?~9O^aW7m=3pSMda2q(_}zY-*$Qb4iS>7-u=Fmn2<5`>"
+            "UdbC}g#ZB>VkFCR&BVdpxEE!@Rwgk1DhFb9@&yfnrSUuIb~(7UwX%p<ltyt|;WQn8fYTIuHL9?TM9?-~7P^D@8kSIq*YWu3PDQ`BsM9hYiw+rA"
+            "*ruNDZ9EEl&Ontck)<gllcLL{oGINoX`splZOvgjkx718=OBAl$WJM5&t=MT20#G(b8jd}+(jgTIhlkjkdElYcrUYzDOk25WFp_$z50ywzi;e4"
+            "r~B4;(FcS8|B!w2rm+lgK<p)+%2`!o+!a`7EPxmCV+!JZL~C$0MQsOS5U?4CK_`pcszPV%R!fO#*(?!Y+tJd#2pm-?t>w-_Mx-Q(HZ7|@=Y)LK"
+            "9jd2xPv!}BIjft9S5a#tCB(i(Fog2#&U!zCcWt%{7Y3zIJ4N8CP3uOU2txLDJQBnA2wiq^b67BF*4C`#YWrrjn;RQ@b|YeA;OulVaBdG!0{$9E"
+            "6Ha6B+j1rJh{Da#r5XUNZ!d73m?Qwi@`=)+GDhyiV*w0fK_cM8zt(CzpUJ`6bFn@)MUwV>ZlwJ)27n8iZ)xUtHc7Chz-~LjV)+c`cEzLWqQ%0}"
+            "3SnY8FbW5pQOhO`!NN>`*9hx7g!x@yUR<_r+Id>K4LGVD4LjX$Q~5kIH8VX<0pbxNPBaJg$GMJ-ty;8*$)wnsp+QHEHHh}OR9YYoisgPJiC#c("
+            "JTq7o{GL5MFs4zme4t!{xc8)C*_oM^jRxi*jM6GwiAu`r`TN&A*nPM2=N{c_d1vRBSrmfu0tWy=c-X|;)_j?Av|uAy`oiss{DmN9qjE1<6EhJ3"
+            "wlK1sZ>9ymulzMJ?F{PMb*&HucxD+Gd%T?Bk;Y^`mA=o;fod>p%LL!{Mxv!oi+$TIUJX>n5rlk#(*mYdv&GKqS`_8eb8puCJP9;rt?Yr`5AcOR"
+            "4#!Dgq-B8sckmAU>&*iQi;NlMlH0=Ab|uSxM>e^UmVlznu@KJlLRC{^IXKd1%AP0Fqa$DD{;lzY*QZ4eXt68E30D6T4#~#yG!3}GEm66yJVY$1"
+            "8Zx3o!qX9z(~+o^$Tb;Rq+rVfv{8)CD8QLMFhLA7)coQZfxY<TvN@Wcw3haQVH*Gj8l7e8%Oyxt6PI`M&`;v~XP&s2d0|BI9R=g*@embjQ=(8_"
+            "KnHPS2t<HbiPnnjNkuzk+^vw_iu_m1bdRPglC^r)Ya4fgqMU&!mk}<UXctWV_eXLf!0c=^RGM4HX6PgI984?DvbTEyKwe9FATfDwEh4pWW4H7`"
+            "B{QA-_xf1wcIZcLA_eiiY{{}0rD;q$)QYyNhiX@k6~0;CDgtTdH{6XyM4MTg2X^FRnAPz05G;vX#%8V_nQ;uU3IwcpEVxIpYRVSo|5}ID<rBNq"
+            "9=FeMko^hLdzvfhxM>Hs(<;5&FQCQ_U>h!QXPrh2$BwyP&>54T2U%PeK9QA!h9&m0>K`~3(?|l@z_vjJ)CZ|pPU~V6&E_DagL1zlH^2v2pd)I4"
+            "+8^c(Wl~Z3TTyu|S7y%gwRTA)oYs21@b4IOTjYV@hTJpzMT9lXE&jfOfsh|UH@wnSX%e*U<<@wK6OOW|?PHX4bY^m7#P;Im98-W(z=ro|Ry>nq"
+            "bfb@KG(c!mO$ak)famN$^R96wcHDc3fu(3VK}|Xl3M_n^gA~isadP5H_L2z+o5$`%84Ky&36lcIvg`<4(^Yt>SOd1BE!nq?^5}==ahv9C-|Slo"
+            "P(20rF=_E_>A7??;+|8(Wt50~5Oxj)-R{l)`!BW}GS4WR$btG;aEACyl%{<I4$iGE9E@NTF?+S4Gf#V>l~RETDmub6fY+g)1rXv-k}+WKJD3a>"
+            "^?Shr5&HA7u>lXRIh^&bHsemkq%MlIj8D-+$1~P%j+`N-M6{7SVPfK><{O8SnL3qP{5uGzl2Ij)h|S(NINb3@YAPP!FYhwM(Xl6oZ0?RaD3;j1"
+            "9{m$^kJMWRifmL#L-oeqf=|1JWwy0j4<xGCqHZ}FWXu@_w_T7GzM&`x4T;YN=mfvGR)HE1!%Fw6ld(Fk_#GwkxwUg>)*qXX&0w9#@|nn3?C{*k"
+            "_#jR~wm#4S=TTj<d-N(KFPD)t!)_HZ(^|6Z3BK2LqUAnTd!`Jg(a4w7%Ev~wj?G-uZdjFZ+QPM1B(MhCTQn4U=80mGTbd@f4Cp^V^qPX{>g^Uy"
+            "^;zo6R%*s%pPPMoc=fitw_u;pxn_Y4zP<Tk5q@R+9B9^4g-7S)qF#sP%^i%AB|Lx#kXHEj_1cmrQ}OMOKYw`e-##8Q<Im_b0APOdN4wr3lPIUG"
+            "L3c@#83FKW7OJ$!2t`NWSI;*9-*Jmr;65HW35<St0N|rR*P56Xv(_N+`9`B}X>SRrK!wlI(W-Ylo#65R1=Pvq1rQ9uiUSutO0!wAb!$(2k5#G$"
+            "VcLo8ImcJTS{-d{SR`75g^YW20<nC829#i}I%F>15np2S;dU!(=N@2}_J-v?X#B?7sw}KEjkejD6__VNbe$8i3Q)4i4lUq(zHO91=qOOqqlCjs"
+            "X1{<xK?eZahw8H8Q1QMl@swzKaCNKD8;i0nYSJlMa5A~V<djn^!vUMr1h?qILP4+9ku9qcKu<KHC^L2fdK%Qbpulp$v01j=BJkj1*j_<-i_Nra"
+            "0!c<4waA+RXE5a|?ST>@<5qEgSTeGsT5)dYy{M}J#r-2IJs{maA543zQ-!nO;#1xx-7eraLt4O!8(XAAHm9f!2z(xtenEvA0!U2U25&GrVIrk<"
+            "DaufnN`p7i;l-$uWO1wm!4#t@@I%eJx`+f8Ckk;a1jCVdD>?eK?d-wa$8lp(!k()+E+M^4_q=PoWv%3v&Lz3PP0ejlBPxSkWfyKL7P4d5ch4M-"
+            "1tU=`*jCP-K|z~yOI&y**MCwk8u~#Vw{2Cvfu3Lc%+IE@!a263hGK5)5}}G3y|NhJgHwWnlih6KIVV7hjNMOO(9+hYH`_*m>)5@L=mli+uMBgy"
+            "F7gzC+(=PYCfcOTYYCXHXdMYTp~CG!Rry+@xHgxF44cU_zB$@Bi3M=UJl3;v$X?^!iA?ZC<%YArOfz5%#5TU{UisM{NiZ`i>;vmPc`-L_M;SR="
+            "bKJ>iQ{y)?I9p>o>h5L0enq}OpbK%X8kg;~Iq>jduJ8#e19+_jJYS^jlO0mw!3)ci^;yOPU2KEamWcQd66;;o(JMuRinhn@<w^EK-uZm|sa*2#"
+            "a>iTsbT-OAy*tg;Ho05PG!M>~P&3G0xc9^SvAMl&e_~1AWGdF0*hi#Ls9!{#4{%Is1{VloNeB+TB`X;gFdZ*M3=}j%r8|GXv;nL`u#5+R5-IUN"
+            "3ApTUj25D(GQFAAn88qd(1-=qKZ&GhfBOA%@uDpVnfCQSWfMrsDGP#X@gB{mU3505eE4yyWnr%&+s2^|7aO-d_IN_~#Flb$@uQ~xhWk6EjjW4|"
+            "Nz!72({s$E&3YFKoFLl~|FDGH%O{dWy^?LL0J<X<y-RO^MW-Bs2Q8vk@H7Z%lSK8z)q^XfCX96UR)eg;o(uXjrzW&2>O>U`A{wq!V$o-A?Fd=C"
+            "U>@XsvqhZH|AoNPdk9?xAgNDMZ2Wshd6!LZ#Nio7(OxPb;VbAckb>ifd1d6y4Jw4dsUNAa6daqzW1WZPa9Mx>J{DojG>gMXuF~Fu;AGq8#Q@n8"
+            "tIP_e^pHk=TUQDZ?Asfv?3Q+MKW!8*gFQw!!kt)}U24G=Uwh_Z76}nXXPWpCIcDXJmD*w=QZN~TQc7qi<O5VmsV&m&G46`{uikKr?oVw4KG3(G"
+            "Jt@+a6I|*z=a)K_@?9R%#1oV3(5a^f&Jay~IO`UvgCX^%R$#THr~rze96`y?y*3Ey-wv$9YHPb3{7v(j(#*i7Vb{hj@5nSPxN(t`y_{GE!&ciS"
+            "s*&GYuSa7OsZvY(&K@QE<Ln-`AV_uluJHB6ZT9b@-KBqk=Pf#;Elx*bm51B=2NG!r+%1EwIoRK;O8$!ASMOroy*C}IIiME;RC>B93T}-s4;yl|"
+            "uPO5)4F~7cz$g<}4g|hKh$m<d1y-b6!0xj;ixa|s{5s9;yZZ7h$RE6(f3OvN{rwk_)Db~APS1oelw8;Mtz%PHH?5w;fdI0!--$df8(5i_mWY)E"
+            "M!J@b+)6g@J=zCTx8Hx^bCHNP<N}eNI$!GkdU=crJl}--t49YO7sfrSA&X*c%>0V3O9*KI6@FTr?596PQyNP%Iy>HcV;gAT<(uaWY_2*gdtJ#V"
+            "or4E@tvE*c#M%G1)|dLJm%|n>TV%1Zsc-=s{QH+ZI)G$~JgctL=E+1<jV%LUq2e^g1Y}`8ut`bRpfUC^RP-3<(z(ol1#3XwT`-K2aUH61%HBJB"
+            "e>=|;%Q%))5;D%t@=h*3GedrlA|<OdQlb-e_Qrp8(N9$d29O9^4P<B7*U0^|t5XdX{QI++H}z$<h?oI6stza#9pSyHsGIOLH7r3Z+p%rcGHJnn"
+            "P(wVU;e(;CB^hFhNW>7$Ct@gJr_*y+*ilSz^`Gs#Bam*D<gGLMcl3Qdoi>SbKnb7T=3-H9Ws|^0SlnzO*tb9a_`ya%mIyo(@mMR!VKmL?rs<rg"
+            "TluNlP*ZjY2TVcqnC#6P+85d9pyCKCVf{o#S|8$WLA(!?hXHh~^x62y*9G9*8)1JbJ`IBq1le!38=*~Zpjn=g^WUI&ldhd|L^4_8K!4@Vc0(8="
+            "Ao$eIY9V)1wFl;wh2BoR1BvKR<Ej9&oeg}Wd16z|#vYS$kq*GND4QFeXg69(ug7VWY-^#xmP(&0>}c#P8<;epX>HAp{?DeM=K?|v4^*)fFBWeb"
+            "J(d6*?A3-Z#qr!Lb}duW$-E#_@#3%WQCC5taAZ%?*Y@1MP>~d9+Q%?+>Mf)PyTsdf2=uWn!hO3`wEP%$>FfeRxPFWjbn99*nt~>;zRu0=2S9gD"
+            "w`hT!oeJiaA4GZNREv{2M`L6?%R`>n8sId$6j-VXpRcEv-+uo@Yc4C000$wq8hAMShtw@-o;{Not%4gAI+Cgr_T_HZ0Z*>{INETe8~M)6`?glG"
+            "xeO4U0yAcx9-vas=BL;OZh;n>RW`ND3yWkiZ{=kzEEF+3q_id30}z)9+9Q+C-J)%EkP`P$IYR}!EO8Le2UjV*6_8V!8r|AnW1>icX#{-f+&?9n"
+            "@yjW);$7!rXfmVNTNgkfBb!@NMrm~IEBA4(WcTs3J!ct(#I;`i!1U3%TqiGtD9hbtNqomq({9T(ZE066PP>M@7{RsLq73j^x-$$cf+~*fsAKDR"
+            "<{l6nGm(SjljVu+iSoMT@Y;`KZCDw=Os!YaT(8Nt<wBaYIy=ax9|W_rE(yREUT?|@LVxY51f%-vST-Fr(oS0n7jRQGv-<k+b6G7A1Q|K{2ha=0"
+            "o1UQF5Mm7M1GNYfZKG0Mk{P=(%skK;Sjuf`@#0{Ohq`>Oj!2)d@@-bvMUe{3ezMv;rXrskRM@$JKunJk^yq~jpbptPi%{VloS#*@e}(3$>+tEN"
+            "=M4Y>Gw;OBD`aEJU2!QWm5bm%r5<=>z$^`!3T6Xma;Ppsnfu?Xd>#WQk-n7sGUZhl&a<V~gxkvfRCxfGQ9a3D3?(~4{$@ClIls{QO26>}1dgza"
+            "O5Cf;T&<k~wB*ZOqS6YDf==Mmu0E&`y|L_PV6(0TK53@UL`Mh!KC%N467>_iLsT_GEXM3AfGD!fe%>lvY9V~4tfyEY&a6_im5X?#F_<9|uYg>0"
+            "G^imMD{{dlXjE)f-y0TP#X+E)Ff%1fqb=BvFwHKPxV^}J4i*=+vq9doWznh%WVp*sYU^B;OWW5^iC;}@_o8yZwe^krlYi81Z0pu^yv2ijwV=7;"
+            "hqpZ{zp~g->RIXgCs4MathVutcQ07pKpCVF;7+@p6#S48{qTks+ZL3CezK;m8jWn9k}EN+DCWnP&q>@s)FKhP&^W3c4zfewdA2*1GSx&HbfMZ`"
+            "-d|}Lt7idtVeZYIJn$#Tge+5%N~wyM)aoOPk@e;;J)CGUU~rSz5yApz8(jhDg@HlVK5-4|ger&_8Nn`+9N)Nkd%o8+Gh;RL2Wri9N^L^|7w%kp"
+            "Te3{-b9DvSRRR-kmzvGOLE5539pXY6OM3;So<}WLBmYC@upH1_i98!Q9dqejxiq|E$9H8jWbkqqDy-J0og%LmsO8QR0gtnd;B&Za1&ZaMAY5dx"
+            "6l(qL&#EoW$OQScr6pko<n3*<&u!YWZ2RLz$#vBiqTfsW0%n4>7n#Lr+hUsqm5AQ~`UZ`%W_u~VU$D0nf<Vdy$!1-e;0xb2Q4Y`%=DcB*g5fFW"
+            "={xd2v2#(x1-%eu3bZOXKMjTm1s;ho(d3Tlp*Ec{>6Ea)31J!3yKgPY=H^WDCqjRUrLOF6cu(+u>0=`OY?vpAAZ#a?1`6A}%?`Mze&Tvs4#?eD"
+            "*<i}Brjf1VTMnUwRK-4BDuLa^JVkV8lx~g)iySJ5HNshm08&KxDZuivm$Z!-#+>?A-quqkDNphy9n-j8H0}vfse{YXJLXC4-P{w-GO9e8u)BGo"
+            "mgPWj!)p~}^ycL(nr&euRJN7)z$W42yoh>WhtW1|4?<ql9XITX?M6gkZW)=_mazDGCW$LpDdvPG>LuH)J2!ezmnQZ@ib_7a7Clf;6uzklT$Va_"
+            "R;OK0VMB&InbFhjDC9omN<H+z+tysrtpfyKfC7Z!%th}T*m9&(OEe>qOxG-CP9V~R9{GC`H5BAel3WhxnuTgBRYGVls$1{}4|RzHOd~W;%VtF9"
+            "E5c}sN~kay!Lkq^b>6c44SJD)-CAZY<lW9lHSA%dNmFN(gd^!i0?LFQ6;n%l@$`Q6+8^#XefWl4n|Ns?HqbPnsYRSt6lb)Zz+gPuCOID&UO@_>"
+            "U|b)W1s8&ja9VsgLvn%sS{I`gU_4+pV2z%4kA};sfRIATFP{x%QpjDkC0*HP!DAn#Z#`C!o=<a6|2~q7s*9@4=cNx?2%Dqs!H`x>d5PQ((Ii6?"
+            "MQ!t7|H=f0X0;>j@<haElzlyPt^uT{!shEcTGA}7D`G@eAoj#|B%~=%L6|81$u>tc@|}HHYKh##M|`4<mdyG~mFEA4^kIMT@z6F>z9bHVPKLdf"
+            "l9;|bxf`lvO7?pRSLbc&xzTQ?q>=NXSh*(hTX~+YeJDM8@03`ZH=sRl$HN>9OO4U^l|%SWrlk0lAu{MZ>hQc<=iqE*63>M4niIt#=f%aKBqFmA"
+            ">PKqrsN<#`=iNQ*Z7N}Rq{gvOunSC$(Q=A%ZP;UF%~puc2h2{Y@>>wIyFAN^!5x*J1(i*&w!Cjt;cd+<G2Xl*`o3@AF{zpa&M8#k3nOA8psr7u"
+            "9D+QF)Vq@>f?Bpcs*2C{Q03_UY+S~Kcjn5x+}^A`TXNZ=VBf0<`D%jm?Nkc}z&|}8CbAg=E7Xz+-h=lMJC3l@#R1(U^P<w5yyY9;rX|r1qIf06"
+            "vev-{=I+JI{+7ycpVLU%dyf$$6ChwbEMtt&OVwm@hujdVERjU)>Ua?Z!1KyFkG;T$IV@3XIg&qwy1yr*=o1cEN9<duXWJXVp7h>gH`X><TUI9>"
+            "_(pciD5X7Y+kUg?Dcbl`RcTJb&yl8c2fN(_LkDTPI&E3XT*Q5IsX1=o;tX<+^Y#;GkJ7Pp+q{EbatgN=y^@KLRwGFbX$F{C>=W(&8X1%YBI>r!"
+            "iHZQ&GjF$OMn{s))}Wl?g#x1T`QV1G=B`w3+exeKzE-1=ey^0+eX^$P{VT4*A;;H+k{yvp)(|DD1#0IcwxRupu@#C>Xz$eh=ZTO&15)O+Er0>A"
+            "#@XSL(PlYIvnZZEp8B?X?86>bX)E>K@Mj-kHvvV9>>}a7f9*s?Fie}~MG{GXV6*_i<XQf4Q>vb8ivS;V^w-^X*Z)i&5itNh^em5^KGZ`ZQhX++"
+            "A6c4+r1kcZc?YRogL|0W-q%T@VNhSa=hUI?uK)C|*#O74JL^(Q>x|&Uyo|jD`6`1As#oXYw45?_hZ+lua27_nCOU`^RkK#x`>~ZBe#Q<f6+8lP"
+            "%fMnC_YC^7hsUIO-DZ&?vQYA>6)SQJPO@uOg<(;w<!9BY!_<y=GXFGhI#Ht)_3~f|IN|T~n<++_cq#GQADD}hzF*s-SC+q>e$<|UH!Uam5knhu"
+            "ps>rj?K=xARFg?d%&35(84=Sx^cmNyOrV*Mk5*-GZmg=(kku?@Uol>0rb?&8#1wb`^4&!-N1)+@ka2*yC%_4CaU0p*^SGG<vpxKxCN5GDLX2Rz"
+            "*^A6EF!v0GmkKne@S>~E&32VDq-k5*PRF!gy_#*I5qTg-0!d2nk%4`SWPKr&d(gd#NRW?^#Zd8WS68G2j9h4zTr+d#wXd%6_mOBw=J%E0je-D`"
+            "*X-MDSrg!G3SG^T0_L16m!j1su;;3RR;%!+CgS*m)ccTndCcT29io3F5skkD=TX_=P7!my__k3ouBB`$2m@3hsuc3dkgD=KX12Dhf^JRqB}{H#"
+            "J{vUVR$(4*A#i(UjzQKXxV+AGyFfn_&0v2zcw)jE?;?B;5?F^9i(mFIrOr8tnH>U&vQTgLerVbGi<mhZmrA4p_)ev*5o~_jEU!k^F45#&R8wv&"
+            "%cIptjSeswE*n_Q;A%lFi-Bn7*>~sl?BHZj_GV9#GvyWryJs6W_lhUWfW!5g$L$ldh-lNKF_epBr|js(hGnHPYq(rKdfWn7JE##Wtw8i5`oRt="
+            "=YE@VamM|A3aE$EWwpk#jbBVPn0~VNy|~C13WIATm}`g-uo+uZGAzp^`RBQPY~Ju$J0wnl-mi&71YzC>v2xUx_j$(O`LrU^7F;fxuLTrA{mAuT"
+            "&H5!se0rlJ@o&Xy-c!Lzdg7V`y25T{WmLA%X@zFzI1uj=iE-B|(e>P752>l^c!1<g+AyP1pR(XDXtn7CE+lZG5JIeOH4;CN-j9+5QtMtWPFA<="
+            "_|d$BRQ-;gTxF$fNfR|;r*szrFE1?rdeXbD1NyX=mczFw#h>yU$L=g{I^bYIXo{`qllp*Iaf%l(;m3fz#mXT{;Trp;t;lT&HWBA3Q8E`W)~_Wx"
+            "!JYUM$~@#R6sbI~m1>%#Rggks#G95kJ0>m$?bnLH-|H_*;=i;hdqO;ghbDj;0b;7E;676hbs4snqvJ%8r1ze{Yh%ya4jjfCAb&K9wZv>39d!l^"
+            "MPAJRDj^7APSO@pDRVo@inDj2vjBIZ>A}%&f?L_CFR9C3M}SR*^yku&k-t)WL&&!`sk^>{|J?^Oma1&x1@_v3dU}ED@GoCHj*H^1v=uFk3g^yc"
+            "nIQ5-(!N;N?-tu@$OF>gJBd;Ed82m?X?)jIC3>1vI7AySI6vCJz@r44;uFAYv|YYfXnWrrn~#w@i4&&~eQurf@LPMAw|iCf0r`pqtkf{6t2z#K"
+            "zR&KIeiQ>YcK#u!*(Gczc~WGVId4u`Dk2C=v~c~KR-yhv1+1@XE+1l7d@$ybPVfhc-1FZi`4Eu=zcFOQURYPPK4Bs(PcF&laLMxe@Lja|b|o9_"
+            "A8PG{Ni^fY?Akba1AOH<+ohpIjWh)OSagh7KmiQaf|_l-$V*bD-_kg9&3!Zm$^v@C>2f-Hg>sXFDG^@BG=$Uy;b_o6%)uK1hB~WNy;dP<M73k{"
+            "!d-KNas|eU>>uWD{{rQ^YJ2Dsr}ZO6@*~>Bg)jm9Rs_#G3N4nGEaGutyX{hG?!g_O(cz6k;2XF%R88ZRU2NbQusyIm0QS@C)xzX`fJ0%=C!|7{"
+            "rLGmXU+Y|oHMB4}paNYSI|!H4xRN(J`Y0wul;q;<pG&vRr%r>9YDB}SMgSt8y>>Q~=6Em$lU;*ra1w2D`~xPU`53|S!lvX&Ri5J9kI0B?4<qn8"
+            "w*8WCKXDt%TX~Bwvt<OJmP9IBo|qz2KOh*};eMSArWA$hYb8`pIjFf~?=~5rVhj4x_d{npb3~+-IAa&QOgUyum!o{UGbK*Hdj0{x$3;>f=`a8|"
+            "7nTCvG3^Qmqg;F{7|Bjfm-1pOh8UX5LPrI35TwTF<?@au2&+z;D<0m}s}n-9PVV+jZ_;&_2lE%0Nae%ajrj5%1E(yL!mw2Dr=*ugzl<agT#yRd"
+            "cbtt%^<6g4=5@msB}q~1k2n$abpP%>H5{Mv5N}VDtB$PdC1^fAT|~IcwOGl4DxyeV6omGqDuitI$4MLbh&ltp!vX2*$7D&?SC&r|xY)hTR&tk5"
+            "h|ND;SYJwgYZYdqj4FT<aZlS}Q0a0F0ymLm`@t#N=MX}KBwbP%DFmp4CRVByZ4QVK8~G|Vox_9I;i$Wm{{ZOt*5zzY(yn~xV&kIrO{40Gca_oV"
+            "KYBIwdKh`k4pahfp@^?1L&-Z#h!d#9<#o-!hNx;Wp$TjYV<Avbm$a?-q8ym@ruw+U;RuwzH$+A6nhZ!5z6(_H4`xQ!&HIV!MplPjQ4Hszp2*VI"
+            ")OfQ70=Ikg3v1tS#29*q(e}mNAr&)Bg<6_z{#+hrMK*Gz9ykuz#gBG`Fo#s7hv>Kc_dyt1NVJ;^&}8ivj_jhL4LFsYdbqc_y`5BS$<Xtocc)-P"
+            "6sk%Kb1Qq6fP#>|*f9X=TJ}(Hc7;TuJXPmcE}xYvwxF9I@4OH%!Hnm|zWXOw`e;8pSdioJmluj((fmpM8*hT5-Gzz~D{R4nEHTj{NgzH3rKZNS"
+            "5_^UqhxOb2Q1FD_MaqT)n4m;rf)lONJSZrowg;ZvIeH;p8gtBw!@!w2F<*e#F$;9qmz^f)#Ta%0(UO3<RbP+&sJ`6oc=+B_uM8MJXwj8o*=>W&"
+            "ku3p`ze$<SsBgIzUXkXwm8}I2Y`?8RZxmTQ8cMQoILC}q0aaF@HM3f#3y!QrCLi0A`-!{`5mD6+p*AUM%(Y{{gv~B!NSi`1VGg94wlC)IsPevr"
+            "&i~yhUy}Y#><e9;Q|+U>YoffLsj=;cXg{Ry%Pw4N+hX*`t9B_R#MQcVVn^5}1S+_#&|wYQ4m*j0<^Be&c6EISVj!Ga&sOYX5-xVlk`?lGtqUow"
+            "t0;}PGdH;kl);!CG-b#ZKw(LhCgRd7jprsOp{z<WHseTeW>-pblYouf+SzAH6$95(RSngC1gY|`42jT!HmvPIx^{^<9Sgq=9Go&z04Hho130v_"
+            "QEi_m<j(BNgel|vx8nMRbj*u@x)o^&GBnAg^(b?&Wk<G1+PhWt*%AnhkGQMyK@KC>g2Dlk=8#X)O>?0Huy2!V68S?TNKIg-)%a8r+th)XM6<0T"
+            "N0%ODBpje2-UQk}4s@a5;o{?FG|))=8G9Vg8f#f7{`SXz{V<!Yk~u}GCG8j+@sa`4M@|A}K!o>#nUZF>)T}~T^k8~g!|JYWNac-v*AT*FhcS1c"
+            "cfDyhdfAo{;qSi|_GwPL1(N0FY;T{`7FjCInN(&8E|P953=uJ6Lm%27RC%KV?!DVN%v#c42%vPR6iKo=wSqXyt%>xF;NfEXa_hQJDiBl!3CYW^"
+            "Ol-0iPnrZ0t%(HZ3(?W1DZ=i_<;IH=>IL30A9KNH4&5S6)Q8{F|0bVfz^oJ0-vv4aBw|wxXFb)*QmEbAi~aNM=70=!{}e}x+H31$G1PwlwB4%#"
+            "d_c-~^-FunN7|e@1_rH7gmIh~RJ#sN(zwtaoiL=%h~Gq4a7L_e=zLexd}X?Lw8*Ie3=>z*9};uay!I!Xn^6CAtGQ3Y6<xxa6FAgF?@*j_n6ti{"
+            ")4?4*vr7*O;J-jV@L4mI`4#CK!YwOCee~Nlgl=j`s7{>3hgaJzF!A*|nVQy9q+FWO^&DhYf~X561SZ~34S7f(1-*$w>zR;bA=g1!Pv@hN6%8xe"
+            "9LdiaH#;|}&I8P~yMa6W@%U^a^9Ky676pl7Y0@a|ikVTL@;0qsqQ5!^$v4B23Is37lySi^d;^ah!VYGT+_0*9wb}MJ%=)rRy37Ck8)^=_r7UlZ"
+            "{c6@|iH~Bv7!UdManvpqOOoy5*2d%>Za^~?oNcf?HrFU)x6IDGr<;OCr%}MQlU+FtCrg=yO(J<i^KD)Ku~Ym3KECSDg0$^%w@>{@S6)ohzG>_U"
+            "!F&zKvTr_BeRa)T4Fy2wJH*pS%L;+yU_FJhkS6B1;xXH4f|nI?1u9<W%Y?tgr~zpWp5|LS{QiHaR$F9lP6@_Xz40#5LOQu(T&Le$=94s4x@2fy"
+            "6Pp}Lq<g4J`z(Pfy6=kLGPLG&KS??W(OmQNH_eJ9^}~LAj3ftnd3(e>Wh%YQpU-XUEi2EM2YwTTK9h_5vd|zCBx)~`Bcjr*lsuAP6_Ynj4D|Wo"
+            "7Hp2}XP%)UqEck9!E_M%@kXvs^gqniyk5q3E}O{5zyB&q;T5JuDu0>Z80tW$uB07+juVz>QXUCqB9DTQryrw>8~W3rbgVZHw(5#tZV7$!8|XvL"
+            "K2p)vOg7Rhi$@l~qnN8QdQB+s`%()<mH#b`MDlYiMdIJR966=j4G}BAO!jjFOX-KL<9varB06^IA{XbttD#d$)%gsSNsVR7_78D|%#^dPdZ{Jt"
+            "m-2ZDdSe|QjjM6B0cKU*#4wu7<jQ(vbF%iE%1wdrBgiBZ<Soq`<d73aHz=Z6-`j<Srhg-e?KUdz*^gv9JgdjiP5)j~vDUe+VkdzNd#D88AG_0j"
+            "y!Ncv1q>1~*S=#0+lh3!I)TI`T!qs|a3fF|b)<HQ7XA(BcYUjfRob~z_j&8H3CvyHxJw&IW1?LRTwo7M0)xF2K<Nue<p%a@Uy8KXQQkiXsw74$"
+            "RoGfH)(92A;#2Wy0aIhyT-Ni^U&Z*C7La~_>0_4;@%a+-4n#491eiuo&G+<0MQaLm46!f0!wZn{tqwVt$N}XN?bQYh-!Z9^r&hv)6h$&*?H-Ru"
+            "C9C0Vu<lnZpF9TY86$<QH2<zP)UTHcmHuEkVrGeIuwZ?ogvQ?~{mpmPSSQUWi=jx7ma`ee#d6KK^6w<g=)q2uHM!d}k_LJaZ{5LbP3o~%?uCy1"
+            "+W*~ZN>9}@7XYkS=@?=Z4JRFUTX*U*aIPJj_%C>`g-mq-upJh5ic6qD2f;f<Se3KWz}V+IRrk>@GL9jKSCTx9j|S!-1(2`?pv;1O={~?P$^;~a"
+            ">5d*FGiBiYe@wjw{Hd^z3J2nC;Ad6dQ*)pCozvkohc{*xPcH{~L29<J2zjFiM=W;Ta0oe)VQJsDT$=?DduKMqd9?v`hl7u}4#@$Lg%FvRXnV98"
+            "puWb~z2>6Jh3YK7Zq()8W~XIBS>FdaFF?b6v%}ywE=O6US0pf4{cnrrburt-U>AJG6Co3?@OWy**;y1DrMeKDV=qE5I+ankj1z4_udb=eaDnPd"
+            "`G>J$0|r9n4@av(=UT_N)~T5sk0fq-Zo3dy&*erUOg~9qf}7C?yLK^C)F%b=6}0(^r>IMn2(pCRm1aD0VbD~Z@E0=^B&^$gbnJXu(Lj6wSlFu^"
+            "11q4R-x4S4*>!i$AN|6eK}n9}*QAj-ObAE~WCfur>MJo27ER6;ws;@t+ggJvL2v=jMN_}`;bsi5KBtwh(qkt-IVMFAG`34EA(?l#1MN%%X(;R*"
+            "tZwEFWT%rbA9^-`ScvJ)$M-}jVhDk;?yH$CjGi>LWn#9F?<xvIhy%TLPzrmKbbs&@`l`x-SbF6kM2>rz#v4Vgr1GwcF~mC1D~%SX6*Xn>8J4zA"
+            "luzm}%@;3%bF$sH*+<)H_pqS)tCw?;VjL-iiBdRGF!?fSL9*&=9Uf6-8Ea=(oxq)fvh2XkTCFtcHdF-PJ^P(GF;Bv=#I?}g<g?(PXzeF&=q0G_"
+            "DyL;p(f_qP150nK{g#5{>@#NCsya>I5jd*s{2sCt<~5?kYcHd(UoOPYm!>t6`+#{8t4B_B6}grOl}ou6FxhZCUFx0fHl48Dsr|rA669>YFmI3t"
+            "cPYf3)xIh+?b*SK#Mw`Ka+fopbm^rPCp8Tl2KfL8K2)(216uQ{M21!cU;T%|gC3h#5(7@hEApqtBw7Kae-2uK@hFbLT7Jy|lxhaZ00}JgLYQE-"
+            "L*1K5Wnj87Wc0m#z047zp|R%)V`P2i-qQc6c;;m1t;1<!YqpPTb%taTFA-%J_#jPhu&}E&^RXb~z&oH=QRxP#(fD}lL-1dmwtR6>4F=3XoD4~c"
+            "qes$)umkLgXl_3Rii$Uuk?iJ8gi1xl^xLYr`eu&q?n}dfxh{&IK&?u{CHI=OP(i1VXM;=yHFtBI1^hkxqn(R}f_CSD^on}zc;fkNH7deocY-;D"
+            "^6OPYrD#Of+UpdqG4<$d^R`ndCMFUX3X+~G1y$-6b0FtVS&e8$I!Mk6)r7jLpWL+~4(UY7E$L2>%javKrvCA%nY2|-*pAhw9V&;e{*rXP1}Y)9"
+            "U-?Hby(1i3?EmNbzls2M&_-$aaM`H8B6&5-208|97mt<d%ym0>T{cs!8A9ZCW}mn&b%QS2;nY7)O(TC9T3hPw<uQa3hs!YBFp`dvlo}QTZh<^m"
+            "RUZX7n=hj;_lWeS)n(j0##3XcAb^;HXhsaaC}>P=^!mNHa`)fASO^_e)E7G7EjI)Q-ja_%^5I9a@~2PZP{c2N=5SNM{lv4|DZcLm45D$u4~r!n"
+            "jeLA`m8l0vBUnLUrnoli`m?z19Z!e`AAr=%AiFSL;J|}aoZXy7N#RLZKnOfm;yoezqXXkdM})dlF<y?$vM?6?qX8W+K|fEmO=FVY_Jv=H6|ZH~"
+            "m@bxm;uX>qQ3qHth9<X4Rj-3gRLdsRxh77Fx3RHdt-WgN3J^dCBwx)Bb$yhJ0*##@s_c?l>FQX1>SCZ}S7~+O(ei~Cc#d#RU;o4rG>G#$?;!1F"
+            "aI}toOm)g6Lq+7o&S#g(O~^J#+d5Sh*P<RbAGOr`3^ZC?)ZT{no;cu>Oc^n<K>H=!G0&n)|D1WmcJD_SXUweUR4?iHvb$umsBm1j9LjW2$4KXS"
+            "@~N^G7P39-zM31m^G<w58fG$~9B0P)0XX2H);*^WX&wc`!#8*_3AdorRfus*iMH@Q46^JQQho9PAK5`KM%^!2dV!EeaczcxhZiAGJF#K)f~X+|"
+            "`MxrGz>zR6r5%{l(>xw)R9P@ElLU)n^~u=5&vN=aDXQT>e6+pvQ9adn1oUfTrYqlgvp0xa!lp=&!FIokx&{1=*m6g2(o*aQSkW2AHN=dR7p>dO"
+            "cHW#u58bM05fGBf>qX=*L9e{sTp<pzo0LUdt#9(|NcZi$7;1azHx2^I8r?CeNd?kyB(Zg{RCb#XiJOtAVYcsgXmwVwtm&aCttlv##wdRilo{82"
+            "<eq0%ba2!!C!^0EDGw}D7K!LKA^M1pCJ)3qY=55#?D9&kNy20)d)EL`ULXfv4$SC$Qb(tlvIAWXbwkiSrQU(9G}BjPL5HPvMp!T#_e$(;*crtb"
+            "Z+KZob#z1*5?lK29#Gw%K+^~+v2+a>8gx7LRIz%!9`H6(K`jz_6vnBpXy_aU#QcwG#@s@lH5B|tlDdT&FDH0>qR6WgYxc$^*!H&NQDQX0s9256"
+            "+q&o<u>YG%?%XY3vycsnWIOv;I0lB3T7&0(Wj&JY$n($Rw20ZA%C+~34GHYEyOg*cFkaMIlLei9mDu6Q`KbboWH44p8%(go6yyeYYkxRgQ+WTJ"
+            "aZ>!q2Fb#ep>|iQRpyhfeF-k=ee9?r$``czJrxamtHqeh%m*Brz{2fFn1RIrXX%=W#v_X!6RccM(G#u&lHj)1G7Ld~9uK7<1A`o&w2e_soUj|*"
+            "UCoNHf1fhi5RxQHFSiA@BN-SL4j|J4O4c{i!T~tgz0z*Cg`26HP%N#n^tGyIq$~fsc--W&EQtbA_T`gxLsX^lw{sQ5i^3t&6hUL=yfv8Aa}k%k"
+            "#lU(jhke6tWxE&r`GYPJP6eAEK2c{tje}9|;2~I5O!4})<tH#?dpm}Xr$s>6=Yo*8ZFUiPN1UI>tP!$}rbz7RyC6k2lR+)F#X;y%F-NG+DXYS!"
+            "*Q(`*a?1zAV!lsb&V>(d^M13|J4jKGZn&)A3O|P0{$M`;(*K~`WjTVh{-!n>Ckdm!N0RpQonaP*(hI@5-K?Ufb2P7QtJw0lKmPLvhu_L3w%ya`"
+            "B;W6n3Av2J4fw#dhRy?G|Ms1dL+nRXUE4{-Ivg(6Sw-#f&vxKnhh{I6&}3%P+{wn7H)sF@cZv1@2SnMl@B<F;O$*v7&UR`$B9Cd`2qef8RHXo-"
+            "31(_b2$C{waZ09Z^$h5xArh^Ce3&=j`Z!_-r$yP5VO{2k?rKh+PhRRF@m&Ptm^Tvhz}My?^?GYRK$YvLkhR2|-<qV`!z2;PQlA{7cvhFsqLxui"
+            "zHmLui#Spo+DTKVrEB?0S0VX63DwIV4pGm?ooa8HQ!>Wdy&LuZ3F51azQkaT!40I-Q}@4hUdxIciwfsN?bv3*Q4Xm6&#Za^yhHQQ10^RruiGq+"
+            "l^vbv<!pWIZb?2OC|5NVr-w!s5RLMrdV0^2YFwVYaLRU0cT}b<)7q7B@z4{#M+fSy61Ac|ltJT!9u<u}%hKcAcNI*XwuP>HX!h(pv~YUZo3?P{"
+            "bzoG5{i<A|>tA5%oI8He3uB6rP6jkxIhqHtV-!&@O65=W5P_rczvVeK*IkGqkU^ecC%fsTPBN7VST0qyv=s7%K2%8x7Q%1>&4@QSF1Ke>0%>9#"
+            "UBck;HAVkC0l$rUQtK9D3GHxOa*JA#*Nd><Y|pk7|D*^gmBlVo(fh2RGpXd@v|sPo<BYfk`4g}vRb4HK^FW)F#EH=-NB8a&n1Y^z%gso1DmhrO"
+            "at@iA?Oly^6dATBkS2`~vj?L~&4%z@kC|g<9X6aV;dybtuSFL4;nk;`5yLdM3yvI%Rw$N-qOpV<zYLVmnt|rW5+mvmVNT`?sR?qI4l-pPzbid!"
+            "8E8^#?e6kQiaUXD<VW%bLG?}GY|JzPD5d%wCLhTd--FkH&e&Dy;Z9NVI(Z_PlPPA|g*cXZ4-IkT$YY&N$!_EXC<CW_N}kNM!?4E-mAND(ewMym"
+            "qVFd=67BXe`tfZ8;8+KWuusg4VwUFMzCGWQ?JG)h^PH<mf=8XQ)Gm#YVjM8#B>5m1bwO`;l7wd2W<1Cj=iG9VB$%(xS9eUsEZWze#xFCf(`B%N"
+            "AQE99$wiubFpmze6sX?`wSC!+s1OHk@6d=di~H7MUxZ5`&-45LU3)0L771hqG-)F`&#wb$obP!=O|8nKoJ3Gnk2PFP5T(m!6gERHlz#R(ts=Dh"
+            "D-N+k3l(127C)NQKd~dcK;WIa2PZx<7RDq~Wr^(^vKlI##U$EcD;sOUNhM=HlXa?QQfjCaG2s5$2gO=`<3GR3|BLW0-8!EowqHpXc+JY_Sf^hh"
+            "=;j#VWvOW-$<CUt13~KPI$mO}=!<g57Qfm|S#w}$_TG>D38`wRL8JZwA~f3lF7!b%>a)7lUDG@jr#4AQ6G$qeng-A}9soEd3s6iZnT3rVK=wI|"
+            "0>BZeeP5#iWS^*tf`31wv3P)%-=%oBhFN%S;O1wo|BA$suMiFF5_2FtI!U_$8|LJyt}&iVuL??cGrB<|o)-`M0N%<<UfZ$d*usdlWi!Y`!GTjX"
+            "YoDmcg{tP26%}Wnb7D0X+%XhYSzMuST6NALDZ7_zLC{IARhV6>$dkXAr<j<7xO3p&t)b+^&J$EfK7RjFm>!z!srgLptsZjCi6kO~lYU!#h|XTs"
+            "M~brF59dDlGzKXluk`K;z*`q>;8ZFFyrLUAWrXucP?Nw{dy0_0X%DA`L~T7dhgVy`ZfDGRn5dM5bdaupWrsqWXH0!ZDgCV-H_U)ACqN}n4D`_}"
+            "90uE1Jyhh+=BkjIm{gzeh7D3~z1@YbK68esH?O+dq(>~N+@`yxVa0%T_;j(Iy~GYv5Mi<!sx>3c&7>>cDjKMHkT{H*;8et2>{J%?x+0qXU(Ic7"
+            "rhhD7CZuH&Z+Dd6ZFlbGH5X`u+n$yFAfTer2NR}?aPt~Y{n97Hq`Pyrc;@LYf?8daXOEHFYRYEE7Mo}pzjMb>;If^gRwylayy9%ec;QNzPttEz"
+            "T;@to%p=V&Btofsadm<hGxCP)o^&aca2T<x@1onwaRhgU5Y{7t+g62Q$9W@b$9a$zm&U%ih={!-Rh@C#dCaq@Uywk@*P}ywuFo@O*CIW<PrXHE"
+            "!!lEGxUr<igU+Aw`i<q7h5Ys*A{;XW(T(``aj^{Qqw7}1MFqEK9^fLd%M|c&9kUH$@)Ie||H6`$_kZ~db*q6dhzXEpC&iu@;KjM^P33xtav4K{"
+            "nCFXS-_980g}V`nnJ>Ll80Nf4b`JQN7a?;D=%Nj&2e0EG&(??7anM~mO47*H6j~nuEkb@_#dC>y06ua8RBZ2jVoju*Y5OH#Gsl#a&KtGfwhx9F"
+            "w!5O($<4*i%;{b@NwZ%q&Dh=$XZ(YM1tzwipyWiZM1O3QCv_E)FQf#sBA?(G%*~Ke&s!WON|DtbWop?_Y|v+%d||I?)-gE<AeWC`Pm+GNNc@!4"
+            "zY;v1eULP5oolY|_shQ{@dMb<Iq4^6+#}Mk8_$22Z4weFp1|!eTYLo-EdCf97V6O`3RO+Z`@t>~VU#Y_*`gc`+>#>dv8_|EEjF2gb*=Ckf&>zX"
+            "NRrHf$>Qh?Ft=HaO;mt__&n>Zf3Zr(YyusAFiF|7YD&t3jO&B1026?B;3Ye=r7hD2mnnRb)0u9oMi=bf<8lY(VAb4bj_Jvr)1o8cmvAe>Eezby"
+            "=vUQ4TqT`L7~J=B3b9T)hd;6}_3{U?5sv6E#qd^_I$X)gWS^IF>|98Ok|vET?$bwYJ`e1mI3Ta%(ugqmXu~?=P?p@j`>;s?cdCIQ;0p;JGF-_0"
+            "2~O#Lg2^$Hl0*d!_o_L8Q|jarn{Mp9R}s}!)Q6Jzp%O!Z(T+i0Q!R>WCRj`tf*^on1I^o%-`eJF-i{uPWcJd+_4cfxihw=sujw(f*7RKGt?e5Y"
+            "XCR3d{ft2t($r-y+b3wsM@FFrBo_lx{E&m(46Q!y50ocx<YCEy>2Tx&YOs9LgJK-27(0>u0y3;2o53R1FEtX5V4P!kab7(Nfkjh8t~ea7PwImr"
+            "Q8r5|WUW%a>K8I#*)twZKB6OKlE8s4;w5UnLJ(Wcv!fn6=(3E}C7Roisn{K}R5p-JtSx!pp_wb7|3QMp&sjVPTT}JNxwr{Ygtpr-K3PMQwvprm"
+            ">bUWlSs>8GAWjqof+rw)*OFqec;?Xu!U(wF3N%(869SRMIeDq6waaa{0G(bA^O$#N3`(&Xp*7-@wRSH_#nRt1w`#eF*|I<m_hW|WU*4q8rJoH&"
+            ")N}?P4Z2fAUCQdfSC`zb*_#^d#NjGyC7Jt65<e)NQSk-|Ij9>M?U^k#cQ_Yn_bES>>s00DLov7p6{o~JD+iQqpsY=HxnGU=fgXpr7#t$4%I0%q"
+            "GpUBYjiCV6u=?D1FZs2`ZQ;OM<HSaGHQU$do`wa?Y>9*ZNOZn4*ASAY#DXszXDXK|pKfhZrK|5-NaE~ai)!h+)~(e6g<{iWkxj>Df21Pl72!DK"
+            ")vJ9L+M)nt9-fsRXwEF%oWAHUHR*c+kl{kCq2drl1JCoSbfUNEVTiJi!3@<VF`<B36sJB#6^}Fs7xQ$jl2r_DXgP5judVCnUWGlAD?qF<kVsSC"
+            "_inwApHu}P+2alr4rlntAL^XmQ6aTgmPtY&n{wc@=BU_?K)WirPCf`G8vn@Xr7j%i$WJQ?9p7<0@4zM^gJ=*I7mbR^c1+FJuUlcw=7HH&I*QZI"
+            "Qa}|^U$2cK_D}ylpw`2){L;)lN_x2DjrV)J9T@`!cL_X(9G4kG_Ns0Vj4^^Ck;0PBRvNZ-JxB~InmU~u4rRk|!qhiMme>!Kh}ZkI3>U82gLWk-"
+            "%H~r?8i<%Y=z&5*p{56+zKxqdWhPkac0S1#DipBot}am9x_2Uf-g+3sxsV&Z(4l-5T-%|z<+8XTIN5P{CI=y3q)3}~Df=s^!kv^!eO&d*|9}6y"
+            "k?Y>BkKhQ`p&y!~oOYe-lQ@i$JxIkqk2#nrUT{Zlt6IB{T@Jb3cA<nn^;;ynHi?i$Mx^EvvIU(%2~`EupyL1Juc9FmLL1xCQ9d<EoG89&Fx|F0"
+            "xgRM+P8jZlxqs*a#fUmJs!%yAAb0h2(GNQfvbF)MQqQW0ILtm%UESKDrlpQ`78W^;3!3D672-e}`zA^ON|#i?RC^h*SWez~n76reHq>9IGRISF"
+            "Qe+2S=^c~CKiGE>PsijKF-w%kR}CbUD>((a89@vF0RQqIJ16MXacHMd1M$q?Khax;&KTw}69ijWtf}nQ_iaVX&EaUAWd#JE?&!8*6=L@Q!XFy|"
+            "M2|a}7o-Ynpe}KIx390n7R|zV0-<DKYy9&27w|~Te0ecAu#DW1#%5F3@MG)WT8{W6F$!P<hjliX{wHGUiD;ol*iT-6NGB;E8sJ?MOtmQyF*V@9"
+            "`^aK~n$+h&N-U?yEKCkQk)^4UzS|m=TRRc&E!+C3LL#b)1TD+{ak4Z&nNdWamQ0e5jYytvgz8Il?ObQFos%M63((nU>`z0%!Av_VAvlyix7TNi"
+            "q%Zm=hyg5a6)L4BP0w`e(17GknmFYyz}|lbm4GyxHE1|8BHpqP#cI!1?3g+wunuyI48_C7PQA390*XFHghyqPbHmv&r1$_EM%aR=Y?i8&XFv;@"
+            "Ub%AOFb?vd`7RtyDWQ|8qN!i4LD&LB5F8FC?Qc&eF1duXXa+WcS~LWKg36z!=$Tabkx0DRcG+A^1);&9{%Nt+Ry4ElGgMdvNgAeuq*i)-JEv__"
+            "7t<F6a`(z2D4rNa&#viXuiPJ$6EJSjIRp0ATTG#M!p~!>+RjI2?2o!FkaCs*_FAP!vQIe{$q67I*zP1#N2JSqRBRGu0oZ05s*2=5geM0N$vfyZ"
+            "Txx+gpU5__AX<^eszz%ZdvL{A!gThs_X$Cj+-$&ms?`PN5xMQaTFMOF$u?M^Ejo!xAffx;zZQ|@RGYDt^jq9pH99yPdEBZn)q3eIB5Q~>Db*-3"
+            "bo*WvHq`5Y7!VE)9o}Uk?|?HIOQDok=AgUGi3^ygz$sK_&tO8f#{i@f=ZypJP^W;e>DZ_GRk89iM|OAMy>>sCg?IxW*N#8T0|zocMXkALT)HKE"
+            "PWS1NK>2hE0zwtZc2L>-bx4INyOltOah=x?UEM65ef#4-ejsS^bImXXO@WX~Y1#)TRIzs9aP&nZDNI5*Ocpad7I0ubzzZT4t;@J71ri&{B{iiN"
+            "lF=s7k>=AK(ccQ?q1?P}+sx()^tHtxJ`3b97G5*bT&YXkR}BWpo9k$AZd5Gz3K8uZKDdH2>KPjP)UcOjola^jik_%vWbZ&@VdM8t_bch?wlaM;"
+            "bHtJ2>H7mF6oa;?tSKRfH19$z)hjhC57Ycqc{PgDaRwK~baLNR1(lfQR3Qhpp3lffKws8$P)i=58ZX(;bmh$ki@_C0(0_PXss=C@;&l?ND=q6D"
+            "h^>oyZu!w-O3aB<zR`0Ff#l$p>(P0gqsoRQA3RX?8LqW|+iFg{TleEESYAt$r7{{=)Yt)=obw5G%?x)s5|Nm^eS&Rk(H195gLkC5#gq6#yZ}{Q"
+            "vtZc&gaf;C6uIUJei7a|g_HAo4i(Imu|C(qmUqVzS9A<`e`1s)DDg<%5t(5Un5qqn9x|*aj9FP1A7nC0uIHRF)V$h5ddtE(Ux#BluVa?&jAFy<"
+            "h+>}ia`a8Kh->6)+o2cbYnvsDCl)!VnFHqd=91$4*|W8g7Gj`$sSfP_R?V-Y%{Yw6i=bT{4Fd-JQIQ6qNmp`1$Xy9?IA`f;HcU)W9AkC}`?gT8"
+            "@Kz9?aKu*mMO6$t18*Cyl);KC#(}&S*rt!y3sIKrq7n>0bdTgk)OkmJ=ZzxDiUw9M2N3@?GbTHsQA3k+9j&KctV&UHw6SsOhp0?rr83b62)tnA"
+            "L6qi}Dt>k=%j^XOO8xdh2cIm}njVm+w4C6!0()1hF@maH<GC1h9Dosj=2b-kkn~Y@6)kGs&|$?+5+D-Lfw6DjC-4(mL=hbNDWxL5%95vyL7NL_"
+            "EhcY=)OaDh_DzeH76Ag$XN(zt8XbwDZ@te?;#k{#2Z;3rtJo>nT4zY^Ui3T_vvcZ{L}j0*!0*tjoyIyiu!OcN5J&cZ`Fz}T2_#nMCZB}l6=MN7"
+            "6#)7iENmeAW*G69G@*%IV$Os@Lz5Y5AHa*sj$lgu>C+YJ#8R>!-4Rj+EZKfyzQlnhnL49KMa|$k)cM0CERtLB>|s5a6%*6A=wIv&(JjcX*&d^>"
+            "_}p09NE}}{JM0i_i0I$1BfbzZuyAtDugA-yR+w9~qf=~=q?vXNhF}|f0wf?YWU-}of2BfUnx^U`RgTeKM}-C5H|+F8os)GwALOEDou`IM4Iwq_"
+            "BDKj!@~8!8Jgo-|g$GtKnH4$8+Xh}`770v=3gW~b>YqJ?z)qb<Z|$rnntzHBA;3J@w+gTiaCKfqtl~gyZ#jT8GiLQEu7KrWlJeOM+jnoAt{pez"
+            "Lx%`B0Tc3{AaFEh@}<cPy$Q;`rKPWZ2pzi*22AKMBk{)mZAvaPQsBrKyISaoqDT3n8vZ4Z`J!G!@tUgN{El8sHZOn@U1)M{WJ+V+x{tiLudeaD"
+            "c&n($lVD3G;$z}jgvfoROvdXy#G`zk4TI%bVLjQiiCX0B4gD;)ZLi(d_5ykY2tib~aJ-_~*ftNYq-}f+CH4s-jW_IHx*VJ{bticmGc6ue6soT^"
+            ")geg{p8v3^5rrCndJ7lieK{!N{Xv%m$ZeBPp2GugkXK9ivIYKtvC27lRV0NPk4r2h?gvIa-5Ce5b8H6@Sy>H{TynEK($iEp4dH1IE*Sw4`-aQb"
+            "l;(r`=wxK9F;lbuLegUA-hq)l>Yg}78m^NTh2bV<ZA5V=%}E&~U_c(WteOjXKU?o$mFW}g%MuAIB%^2}Xcj+0B92AcB4J<%opeC8iI|I_>2xhx"
+            "Cy1cP$P{m)zV<6=zT%laK+@*`ifaFLpZjG3P^#^%4uGWb)M!vpGifefReJTo8{N#VM5tj+)SUfbVg$@yX2@1y#{eY3C5U0B`4dsi8xy23Np@U&"
+            "k~zuL-hA&yqiYOjseKx2)qfyjB1)`F1`%EL>04+&hin2YKE-MWM#TV8zF#HdPZbE_ub~4`>#bDWa{bK_MT3x2@lvsnQocBVP{Nv8#&Z{$;&q(p"
+            "DE=f3lUp5u!%}b<uyl%p){zGiD|x36c%K#vk;Lx~O*`Z%?+~iHQ?3zeMT>Un-Ew{(%1A4gZO3^dy9V6KipeM5^G1Ck$6Ql@He!HlR4=X_u4NX1"
+            "XLcwq6!vHEO@PJT6>7C)7ZIiLuJOg*8^2;vV$X?Gh_C=8dfV!nj!L0;v@-$OugYLFZ!juSajs%uK5~_!Tv?C}1{FP<d^5|+QQgu=iitI5l?Hx+"
+            "eTrFND%gqHL*#~b#LbfC)&PNJB6dM`C7y@Wj}}T+7?Dxy^&~*McMg0{TMzL(BHrcqFQ<<aGCkJX?Nb|zm0%q?uv`~jN>B3fJSX%0$kZ)JBTw>F"
+            "iiVUdRN?PVO1Z0#X`CIc*ke;{YcUCX@;5ZAy%ccx_=wkW3pxG}AoED3P8o(>>U>nH8L>K9t0f1O<%ik3@1g6olpvBwWjMW6(utGHj$vlvM&4t`"
+            ";;fXNFa_nz$I_*~bJ3SU?=e-=&4+q<hkt$syTt7Y`cA0mkCClrnHZasK9Z=^(<`0E_>?>e5g>Uin<-}qrKF25&t#SjC?2n|p6tLChODR*c4<vP"
+            "fCZ&ZjljNL`#MX^u%+Y~I^;Q>7G2I>9NvAzXG{oGBR?$?Y`k}tOg;72Up}6%V3_ALTI4=z0BxbsxmhNL$jkYFw}V|;?`)-c2aBIP{r3Zs+Lma)"
+            "SK@rA0Q4fFa!_-$f1=qzlhUAM!w}}gguM_=;4;g$_;djjc5rcvmp>%Y&0aKDmdd1#IPyC&jy(I(&_s$iR~OnF$m*fM!3k^_7pPuR+M;d0LwXjG"
+            "b@O;s9dCp)v=r-5s#?6b9h_987lQ^~*#r05w;L<?xV<cFFvDmzSFe#S$J+ZKXdI&&UI5U|(AhLIu`Hj>F{7kLA%aqak>jzu8ix<)=v4Rh1j~nW"
+            "KnLL(!|Y$WssZ~D%$-^vW<)9~jD%Z4S_A5F5O9x~9Xh9f?<&KXH*Yj)YBdp2ZfH?e;ZEgc+fiy;w%Lu5qN^x6uNSTma0qgP<>-`(B{gl^zk1*G"
+            "a85mCJS2#>&XJ=o+^)6m(kTegQB4NVOt>$#Wn$_pA)K{lTHdolvKq4jPW&a09c>UD3I|Yyi^;DfbiSE0L~ikh8BCy`y7n7kU}UQ_GTZ&oj5^G1"
+            "_>~9twNQeAX2X>XeY&E<!rtzE&Y{cR^-?9{82{LRADcR7hZci^b8hp5Lb8{T*x%;b=sxP%)^fU3l}~#6MNV3R39ASzC+XBFr_>Tb`_qUb(eBJ<"
+            "O=NfFednWc=5V|Oc_sH8ssVDmG)UU=50YAtCV~|~>3mr$k6<lkT2xx(xJL-C-(#E}wd}-QRojWzoePAaIhB-SCOAjpuJOH=^gV_zEwBib4w_Aw"
+            "|JHGmuO>{DEzk5gRcY3oDq83eX5R<4p+dsMav*fhL4yxI3`MCb2L!2xv{|y*n4{bo^f;<~SG5`<5tBxzpnFbof?v})RIMNm*9hVjd94z?Re>YH"
+            "zNm&(8XuhLh*;j1)}^{&{Ync};knwhz<@Yh#p!CCRUehEm>K}D<X>6SX2IR3f4evq^;4xq1ovLh{XT7%Fh~U0-Zjg<MnTa_Gl+Nt%^~S_@#S<^"
+            "wJOKFd7s^u-3NPB>)C#Kwsw(aZ%Co^(H$6<fEbC}@^#da>*vdKeGNe(b0ok2ss(SRjOqUamathP"
+        ),
+        "en": (  # 7160 words
+            "c-mdP+jiSplC*p8r{JA$yZ>HmRrlin1W3ZdsW1Ui^zg&){33FKsy%9zB+D{I%tIa`BP0LyuRr^v|M9QC{_M-8nY+t!yEH%k^*?`x`NzNh`_FJ0"
+            "%8!5j*Pq+6UG_(_UtY^`8TKFl{NJBt{_)TM{&^1jBmQP6muFKhZGUOXkAMF4r`h_;qxp<K?w3b@nV0?2zJC1k&!6_#FSl)(E>ryR??3Uf&-kI4"
+            "*WE77I9|$f;nm_zy)ILK8E%(l?l0FSe%oL1+u|pF9c90a!$<tPc8Qle)(fAWyuC-fiRYuAFVhn5pj+ZM|M=&B{yh8m)AJE8-E{Hxf9mxI9*Mt*"
+            "5Am17H6CP$UwQB2&Gzvc&*d1qONr(A=l}hg`{!ltmvxMvU!L*O^UporZ2WvP#(R!en&Ou|FAJ}E8GcSb{)y$=%Y_GvrJFDJWr^jT$JeE~?eR0W"
+            "VT%WO4AW(pWAQ)u*QM_-`*XQWO+4Q6+4E0_`6E{7#jltzSKiZ)fBx%F+gv~RR_QMXi$C+GugwvEzAv$;EM+rv@i(!KOZ=kghzE>Ue6c|B)ct3?"
+            "TzTjjr}!a#bME`@vh}eMuS*yIdK>PKSlVU#xV-vi(+9SBnD3V^{?WcHKmPu|Klg=iwEc}$Uv9Vf74ch}uD_I>E!%mVdmMs^2bp_6*b?t`9B%PL"
+            "@k;SK;*E66GZre|z#f0UEyw-A$@m$sIyUhPMThVwdpwN&kH7!-Puuft9&L=};`L*DVpGN?-q5%#AKD`p@qS@#;vlha&BU_Bv$nBcEJZ9!GsWu0"
+            "_t$2NpV*td=RL%RH1S5_X0-kO<XALgtSO7Idl%!c9{sq+PR6?(hkcJDvT$&Q`5NyrF2n3Y(Jg%(hj>7}opOm6<-5nmo4fOthM%9k|MqepJ~?T;"
+            "=XGqZu}Ig)vW%DJ-VAdr;n#lYn|SOg&Tia6Zh-zOmLoQfhwS5x-So~UZcO3Ww!{5$>-#txN37}I$1`g)Zp}2rmVfm9dYQE6anKun_p$%@`=38k"
+            "T*6me+*pm$Uzd1ImX({?aKOg?wqNFBYU8D@!~WuIlvw`wCXY4eE5=VAa~ufPdF3Q@IybktT8}<<b&Q+G;fq}w$Jm^1xZUDZ&fM!yezNqO3y#Ik"
+            "4b)ZC`;R-jYt`b4-MKgO#6P>o&aFBI{N;MI<8X~LyT)mYzrVCc>``Az{JxE&s*Qh@J+3mAAdXqz$K4y_J#{bcptt7A!my`$(S9pSZ0Qn@{NwMx"
+            "|6Jp$-{W@8I=nhr{=wT37hxQ9Nd0!=;q|<o?GRRpbMwOfG@XtM`*_2GJen=`v5(`u%p8VeU6**bJNG=!*?4rkWNdUi;2MjvVM=Bn;}V~E=7#gy"
+            "HahnGIK+F?LdV)Symp+bW*?S0*1t@Af9LwdP22go*v4BJfL}`+2fOQY8!kKcgr$DPuW7FPA=42*y$x~I;@0vzN7i_ZrM@g1N1hw@x@^bH&5w82"
+            "Z=XXvRM@te*IQQJc^tn512yb2pC6ZN-1#m}gBO+EzxQ*$#oNVMU?bum>z>c?mb(j^dymW8H<xzAT5=u6ae4CXv3bhKvgUDk<N_Mpz=B=*>rb4B"
+            "c;0wZH+JlUOCClt{M*X=-+I<y#!M`mY?pR49$>@%Hk_SU)iG?#BcA3mOzajmnp?GNBTHQ3XVK-23*EF~HCh%tEbPct8{+<!un5}VFszd{Ck}J$"
+            "*=2deF2@Vy+LX&@yq^VI$s>mYkj06mU9JNQ)Qlf`cRLTY%eaJ{J!0`6&3KCs@qB|$+Zd}mh7C|Cu(J{IWW2Xt#<5-ECd5~M+}N%#NnM!hN31P("
+            "?|5Of;x~sEU{BY$^Xs<6(@pVa4uXa42w&W@U(G1bbUR{m!s%-*af6(j?T!&=t>TKrVc5dfZA%0Wh3)5za$RGaci*Pi^!R?k_{0WZo*NFJksFAM"
+            "%W3IH_GZ{3f><6AAvChzv6nlCv7dUGuO`BRcGz<RE*w9cV(gY4Cv2GRZah+K*^2}0-yY{W-qFnUZE#xQF|XmX!nTa~ITnxIjAf4H!sCaHs@Dwz"
+            "Rbr{)X=7K*z*)efb5Sq$>D@s<wXU(e2TsoKwuEb+_XnTil>Yk&XUG}h^2ggJEEw?K@eh9d{Xc)2!XcO@?gu7%Z*)I7lb;y0Eq15Gy(nw1QxgUw"
+            "7X7J6=X&V}-4Zs-=4{7>j56(Usp80tBfmT%ui55pWW~bm*qy!<1;j~@jcwzYbQt=r(Ti@r?3;oQ8Md-4@{?ip;`hwNEc(f2Vn?r!p8L#ET~=9o"
+            "E=atmO+OS@FJ2<f=z;N@UZsySo>rzP)YNyl3EWW`vRIt>?XodMW^wVuJcYTIS#5qrpgQ&4&|KCBXNhyb^7DJz{=sc&kNBtjbUe!|oX|Ws@ej9;"
+            "o&yxtWR3@le>Q7j_JLdc?*rRfhA&-E{_T@+26KWjy@s`v3Hxk@Q3fLZ*Bw_If(Sg~C3tRjC64<ZW~#%^7JHSKLmxRZnbJMn_fDM7hPIopa5&o7"
+            "kn6F@&-P!<M2Opet(+iS4U5?kPjzfAuMmg-zD4A)zrwV|H3)+c1_WE_-JEn;<EO6J{UX<1*tW7CovdZ|<M03Xr@3x%*x3ah=Q^@TcTQs1<3e1l"
+            "P0|4;z?awYPR7f`n=N{!2*eiN;1yeOjVP!iChJE9WpUdgAd-6{YMK_EmC51Qw#4_tOHRc>HtVrte7JfgPFMVgr_#T{)7-->>$u-=WwG+PI$=4>"
+            "k!PZ_TaVkkar!s@(|(j=jPHie)8!x-i$z%#*c}sF7zSYq(-q-xde1mm&9M&=H*i;ppJO9G21Q0AmS&3I%QFA!;~<y*i&u>=bf$LMKVs+b9~`A{"
+            "t+7UzJ}-Bet{#`|*rAW4YF6Z{b!G1to+MsN_N3=1#w*7ikH_7Y9qT~)MF=q-t;|aNU^n#Ko^g_`iZ$!Po=0>yvIV4U@oVEXhA`bPe#?z_?g$Et"
+            "-p4V-G?j<rvCICcw2pv3Uj6IR#HvPg*ke5%F5rv~PHe}o=)+YF<&nQVJdsX77vXRGzBmdTA#GM65gX2n%x-<M#_6hJqk5Sg<v&Cyb8&ze+Z6BX"
+            "bBKo`IE>R5SM7t_wDXG{*kXD~uXg1G7$ictF^zVtK-Z1VwKy-hx49mXxG39ZQyIr{i&HDJz-ucV<?2T4K!DdS7|}A^(-y?q;@wIdl#wWy0O{Zc"
+            "%GvO?e;vg53V-6*+7ew~3KIHQ$)@A|#75vY;~3&+G1dfM?dGWa+D9A{SLymVxa5jvh#um?E(8zk6;8Ley~N6eZyJdFhPy0Q9I_AXJs}NNg9Tv0"
+            "uYGv%Z~zg3U9=+P)N$cIwGx~x45L4VNg%K*%6SP($TC~G(JNU}7Z&^)@dO6#x@%=*$?s0(Fk}32X2S`cPT$EJ8D(H2@?7J6th+a@=pV*MZv9al"
+            "=YBTh5#i#0|LJ)VnLtIDit{rD!jnc=7r!V>x33c?4GYa%@Ea=FJ;x7W-6DbBn=c)GWjEpUxV~-tvJ8?rVO``zktJ*ds3gocV)h#wa*KmSh(xC6"
+            "1ZyN0A|Z&4k3&J899wH^C@()PU4(t>WgV{a>t*=O8;W!=;<X~&huoB_$16L_DY|ft^33gt6;{GU>`N{Q@GxDL*zr5I1vo*u(bnt!l&c*~ykKm="
+            "@o_oUSe(x$Y|jyHA)>Qc%N0jY_B!$jaHROvTkI*{cntk5Z2n5@xwlGXSXzK5?#VC3;WC$TGW3ai6JgiEGc0jHTHXB!(Md@D9h)li(`y@EaSo5m"
+            "=dxpwo8R)p$DPG!M`GRh_2J^V@p0?{o5J-+NF1^872iYH{<(}C>0y`Oij}$_jpEu^syU3OPSz48O^2@U6u0s8aTM;oTtb}v0Yo7#C(*`m<?DSX"
+            "pJ^k~G9bj$cFhz9IE*`&n9qg9>*rr#CRj;AnlSIN*T0(izyRY*;ws1jhs6xLzbwRJ&iupnAC5Hk{`#1gaS8v2QRD{pt=!Br%pN(y^|3gC>-Zo$"
+            "ODso%5J8v^?Nxa{$2o%yASQlc{661{{$MAX*|xJ>ZnA5$ZV<>4mhM4(9!_i1dyLpc;d6W$tNv&>!b7agCcoPE&KAgF?tD;aqfakZIIdab(eZ{N"
+            "AYO3$kt9WQM7F+j?vy9rn^~dVE|5T{jzb&|w>7_sqQOnN2IB~r6IM){8lF(_#c;)_N7%rndMsrf@SP+%*vV3K@iwyho(y2k?3le+51g$)i-@7H"
+            "5w`>>6hR25C>JF?+#Bt{Q=l5#;@o!%tB&`JgWZr>Do@)$IPXimkMNX7oHJ)5{jS(CmTUP?)<$GT40DV`kdd{NSo?BZ71l+h)DV4rD#?(Oid_E3"
+            "-~SbHoqm8=f;f|XYI}?#o3`t4_G=nSg)*@aqe5jxG`!RT?n6SP_~sTb=R_&bCb(qeGDgJWt&P0kt_Yd89~LW~Q}&=;z8sjdd!3LQ3}^hRE*>?a"
+            "tUXU%1f8r4(L$`$L}(BnSPmlhU3ovoFV0slpCxN<w*?N+3le3e6(N4c?IYA4$)d;vBH{gHV`NS8$-{w%yNdI{+35Fc81L{ux4zwUJ@4`%VNsv)"
+            "G#RH6$Zqn5&aYXd@WyKsL84$n-Vq_5;)$@QvG_O$qTRR`5m<o>uY@cL1miXAc37P_^oDyk?slA<u{|c4{9{v$&jMWuF1(YM{-yw~*T3q&uHh_+"
+            "DoLH@h_{9~Pm`b+LIB)tzY9u^-|sd2l(F&}jwIoc5p6o^I&y1;So#|C$9s(YGL{6d5fAhko24|>$&=nlSW1Vjjesq!cEn8k5ILUk5PKC|X1JD!"
+            "_pgm_C9l#uSD&zJvSk7wul<Qd^5t^0nInOvL=-X<2jmOZekQQdcFgq}>o=~8JQ{yR#KWeC=Np!|U~#@1gLSsIU-6(Uu^coxAtr*`5cX(r1`(0f"
+            "a3j@j0O#TqgoVrCY<!(wNng(VUiK{3<>I6(;>PPXw7QJgq}a1Q-Zb&cHQdiV0@pANr4=r8^|gr23I};cle~#vmtT?XgsWeLY$>1_wFu#P3ob08"
+            "{k|vxj<>SPf!VAP1mNjn$FCpS`@2&O(tmkEJB1=NV5Ke*TMjl=9gLog9KMSS9Cs&-(~b1>R|L`|N@N@nxjKs>yyE$?ssLQR6O=#uQMgvqmSsG&"
+            "VD<dOv$p*UtQ)|4aCFFn3_WpWyc_3$vHg><0sZS=OIw7f2sjV~;fSM8fIJ_WRCbhO;u1DG=toCfcg(^|pSjTufg8b3(>2PHXYKCc6e!Z$EyK!w"
+            "9SRQk)_g9y!C^CaH0ovSp^&|jq2H#%s`Ir*<h}?_OeaGK#Bq#U8LOsJ20^MXWM@oS|FRsjY6xNM+d-idAzHY4(uner$8<E%K(Rt_L+1M#8#r_4"
+            "M252;w1iG-;%|JzNGZ30YSaCgGqn@E`uVD6vB;xFq<8PX9WuPUfx~jNN|KdO#mdGiJuwR5Cn5k*P)j1)3{yCVt^!N^V$%CtT$_ZN$s~I6mdkxy"
+            "!o$dol5s^uMh4Ws???RWUk7h!1d8Ey2niSHNb1Q>#MjsZiX_+#fvby<ePeX%c;Ep~f5R=&^@-aN87f|)*hgU{eRu`~NO919{Pll-VnevJ&HPeD"
+            "v~8#Ws6^FjErj9f67@P~Dg^OD@#GxZLJa2k<2Dkl-8Lm{xFz=W0j4}mja+BgH2tOUGTuKp_bxnNUVR-DXswS|QDzuVMIHpQdnoBs@XNNb1Vq8d"
+            "8rL{O4uB9s5~|9bo%3dc8AoE%`8s2rnM&84ocGE*qAK+{fTPHM_c!J9P7-;6FmF9)+xbvB{kczEvZRH+I3?Wiq;cz}RS*DI;<>1l7waCsvAGGo"
+            "X~J#`F>h2m)bVeC2u2%2yiCLt?7vV0{9ZUz%pLEfBN{N?#M-gM1SJu?vRkTWkTR6rxxA}C<36meK9W~N$l~>h$flWx-|2?Jj{rM3(Nlo68$jYn"
+            "k^Bs?&1Drn7&lyH-rl$P$#u{kggK<(({)PT!=#L{r+o3E9@r*W5ErJ990&n_M9{X!>S6`Bb$D3?c6$Cu$o2NRIMze_D{oHNcGW1GLYVEN7-z3h"
+            "%~d6{nhSIe-NG4BgU!1-Qdv;M!~va^56(S@NdQzVh!Tx>2Ickf6)XTOmxClPL0m{)zdU=D9}j|GD$XxCX4dE0_<2YDVBD#@mL*a$ey<-z74@RD"
+            "rCWqe5J&KYcq!6&fyae7HZNR6Nh%4E$8!;R_NH2(_#BqS#d0d31Vt*FP%~*1%MiI@`4?489Fojgz96Vxwu<GJ#P~`&;39;QoC%{Dr@n?xgslxl"
+            "#t51W1U2AQS7-qdQA{-`6eyvu3TAxdN2!3m1c~u!F<SnsSyd-|Vh`i&PFt}F=V*?NE2K`#C%7hI8Yp{yLG<VWH=i=Nx_cM~RTAYh<)Y&Ef|v=M"
+            "h_wAGB#SbH$|@xBl$t>$PF$hnQ621Q4gZGEcA-JJsnH**{_zs=B+jK3{RqPvmw4<sFCXB=bD);qyWpfMM0}cb2#<~9B~Yl;pj{Q9*nw5spi@Z5"
+            "uwz9;o#-i*9V9bQVurXPanR;#IN-<wJC$oU0z;skD}hG%UyPw2Cr;*eRI~zg;B(j(SIqmb{(5Nlz*H{E7bYT4Ou0iE-`QE^TqhyrZEH#`Zz%Ll"
+            "zts!*iJ&4Z4%dYU;wY|qi!!py4Ten}sV2LMkY?tEb?5)%kcAKVX{<;buRbH)uXl`gAyPH=@oB$vbCC-6Lbputa42X#NC1S-#=__f36&a$aE!6I"
+            ")LD0JW&YafQ0+Rr{?s@@#fl#09sK)HwO!N*-yICb;J;LYm0xT{I79sD$6x=eR5?Ot*UfoI+1CgWrgis072GiQqw-aGuXx)s6ko|SxB>mK#V}EX"
+            "ajNVnub}s@jCxukLdznb@CKvv${9N|2Jo+ODs2?@^o(-PnWJ$kA_E`p3fwoMs0{=yuITatzrSu?g^g(2AzUH(QmW~Mu7_o{HJlq#oL)twa``Os"
+            "E%GssMFgMNDZ5qqeJ*rIaaPsAIEoW-msc#)qWCyR5V=zk+9OYdi6WddGMibo0gkN50}8Zmz^X;{Slmb?+s?Nj!T2i6fcCaWGgo(nt`KpPAc!Ll"
+            "d!d9x;^0&TR!?;$s&=!~<==<P84=mBA_~|=zlmpTgz}#W$Nm(GGbpCmwl|ZaKC3V(7n57L!8RU25JXt~E0zCR>iIMTw`Hxdi*4Htq_N|WN&thx"
+            ";5@?m#zEuRLF<jW_AW0ecQ5#^NyYo{39JJdLpgIeWp81le{(!kXe(DtdATZcr-%kxP^KhS$-Nw#=oRE+PqKPfmExsh2^1r98#xu74mJ35C!0V@"
+            "bhW8*q&0(cmAd<}ARYMDb;M%!=5a-GILe{oL2f{N6i^-Ef>v}H-)kEmc@Q5W8#>V1$e70E7%+rdrm(W{T!R5BuGR{_XFXy$T{}`K0~{4Q0~V>I"
+            "_KS;d)*X&%Zv@7@=>z=Yh*U@7226TA>#~5a%vi9Bc;Vu+p!^D#6=uD8UOMV|VL`^_)eEBEm9Hk^R?G?Wql!!R*!T5Yf?w>Cd%>$DEj;pszggwq"
+            "v*3sUpnNgt5$*hR^Rav5rz<94O(HlEL}A;Bt-)!+8#f)uXgpSvU@%U<2;U!+VfAUxeQ|rU<Wwtg4yZj6$wsxkh#$$dA^R;HUXJvl=ygudw6yiO"
+            "E~`V~c=yX$11foXRqo3J8?nKrGP*2AT;W-@)p$#Bki!3Na=@K#Y@B0qc3juCDGX>ENRhh$8iM~lBa1Wn#fxo@bFt+c_DFf}4j)Ak?>1$KmxZ=b"
+            "IlxBcm8=B|4}GJ!%tm;7Z{)wZovteymLjwz3M%Wc4PuV<=_gIm+>B}+r7@X^=>9X}FP%hjB8j3vBB-;+QcOI(3l3pj^x$0_G3;^Q7_zzzH!j>U"
+            "+nL<skBXYSb!K6}jY`hTFyF>Q5ZfSZ``024P|_&O#MoYE-du2JHN<cv+Z!=Hx{4)o*A{!>$FZMSXHiO%h5v9r4Q$_q9lL&Hjj$askZrg*g2O~z"
+            "Swa9UQG2v~#@Q6~%a>o5RooU9<L*GKWL{U|zC{c{U7F2YOi+si<}#Fx+QqLh%Hjhx?XuO|N6tC=z>&^CpEVO_fi;{tOyv!UY=xVa$4OFTAvnb$"
+            "-FEFDjF+OC?JnvIm;t+eX+%%N(vY@}3OBS2+@f|Mm~0o*CA;E6Nb<nu3>TaZlCD8Y=>@&sBHJ4};1MEpfEs((524xj2m}mC@uwAxSYF0ED0c5Y"
+            "nCkozJ2sYxs>ef>u+Q+l6J#ma;6rE1#H-R9JJp4S_8#R0>qu``JFoqcm5#3{qGWKnY#d}#8C9zd&*MLh3Ax_7T}007zXs!=w+8kRUf?!_p%s6R"
+            "s`>p8<A5x%h8V*=!^!x^*QEx|<YbjuCOUvZW^C)35g1_G7EnV4wBRI%L5}dIt1Pifb@KN~lPw04+2dGERae3H!Vr$SXc2Ys@+L*`aew^y>tBCB"
+            "RC?um22wWj97OvbN)0YLNJm}VNC9s>2up;eLi`EqMJyI@$erioEE>iy$_Zo~!iq;R#W@MoSOJeHaJe8|9B3EwMtiwjvK^iHtv6^AIYa{U8JsF@"
+            "RRlKm=DI5iQ0Nt(DPua3BD`oZ+I^+SfMDEvZa6#I0LbbRaQ?^T?hGI7g6@JatXDSgnsEA>SHN)|^$=3a-Nz(rfJKb0umlIT7%myv2b7dfSh_yV"
+            "DqBOY<BI_*h{zOLo~(+C5+Ex0Vd|8Yh^%Yd^AKr8ni|K;NXi<Dz{~QCfNSto%EOSGD*i<tjuM}|b*xn!m#fH`YFwD1=7srFLLwrWfq?MVzd>eY"
+            "8$k$0Qr~jcqKhlN;fEqR={M)AicVN9Rj9c*4Y36Qn_@F=%qL;%NSbr>l=z8@DX=f*$H&c5v3*c&Wq_0FoD-TS{`~{{G0M<~e|J7>9`>$uf2DLl"
+            "-B_?#e@)~8a!?P$2q?@B#^hh31t)zlP`4~yC;^JZBh0Qd<Pu>@toTPBx1^V;&=$s_P~nWIh>xWw$N41Mc)6TKjXe<shZg1Xd+{+f@mRiDIQy7P"
+            "QY`oU@_A39Kr!$^m<aB>G)en2FuyjU>c=k&vm4<uZuR7cDshUNe)w4gQt9?%UT=g2nB~eaDcC&o@8RAr@YTgKe8lzN`jdpk2K^H4eF{4{#e*MH"
+            "24iePxHv&R1`(7p#%fQ(PGa!|uC4Hn8UZH5oWYHf%`8ti&sK{A<eAEp*XsA-#8o85mk{%)*tlm|8qebJ8@s6cA69%2?Sdr~<w_WUiZK-)A_<Gc"
+            "m-6=V?4at|N|Jqyz2TNfE`+nF==Tk7;b5E47k(qHW}*?X`FDpxl<ztf%3IOMsHw*F2U@!J;*&mgipfJn&RlMwcxrY4bpdD-7yO_!Kzyt2ho3d2"
+            "l$&o<fs6}*|9gq^#WT})5xd#aEU~CMm28}H@?DD~cGraU=sl<=DJmy~8qTcic4v`H^OlEtD2ufT6d=gC8K%oGkoB=SpsI+F(5VzZ#Zk#~PFCKX"
+            "j52~AfK3j^6vu+9k21_IZi<}bN;Hj={On(Hk%AsdTt5*jiQ`@Lrol-ui-`0@^7B>Ul^HiBi{Og;+QGqt?n{NH90?`$MY#kWO(RUxUbZJsX#WND"
+            "UsObvt-UEyg3Q~A#aHR)krQCv#B)igTc|0}P`vD%`OcebR<cX&XQ?DR!#uNkYu?m0VU2r3#b%e`QU$xnMB^$S@~vQyiq;7psmD;bJnmGW9D4L!"
+            "y<z&wVF;vr0pc=rax8S<35gZrh23&q-`ptN7FX%>L^|0e+*V;HUXopMdI-2f8Wwj@)%iis7r_~qHqzgz!Icn_P@Zjsv){;)AVt#ipy$1-?hieH"
+            "1E>cC^(o-cFO})ySlgmavEuUE6aJ2*vS7I47XC+BMJ{6(3w?!v2pXW+gpgl}a$WnHnG~phWSNa}W^BHSU^;LnW;|g0mWjOvMC$BFL_xJZV?D${"
+            "G^$v=26+Cfxil@E0};?{ud~&OvkT17rLiY35pgEt;Tq@GNbe}+BxuD~(~>|{zZ*%jzlnt=JXPH=3%<AIi+U~VtCq=872H}JEwuw8PBkk7&0u%o"
+            "j?b^lFS5fIW`L%;{+^Xn!l72&MpKoPNsNjk<F8~grsfOQ!AJO$D<58t7JV18%%PnbWlU5g)-mD8>!_;{bLXc`nO8sro}dc-LN%GV`9tCI(e^+7"
+            "`sa^NT6$&Y%dS6AH^e|fl518M?M*M~e1Odxy;A47avpkUh_Q?xebV2Ol+mjhMR;YLkNxFr5uzoDSsd+;g;u9ghZ-D1QCS|}%QQhhFv1`Zuc+c*"
+            "D*KVGi(@Gx@flZ;BbfvtS=bU661b{-Kuv{_+q|ga?N5bB$JXLL2;CZ0eGJw{czoNxgZIT(`m^5cFGU>!f9{7DY|G-gVE$aB5u#S*eK_R=2<8lj"
+            "xA7;)k}}C=cD2T2yI8vP!R1Ok)_?7_yvmjpF=o{PX`-Hh^l`F9W|?e>DJC{@fOIjAriEwA3t!;9SH&e>&{370KI85aj+kn_ap>}^&mMwgX(q}e"
+            "roe+dkxP=UfbhqK5cR2_lq??KQg}F9FR+_sCDX$^e+sg09w$~Puicc~$hLR%-wvvXi9Efu@&D)OnphE%tP+{o8tKg-B`NV!NwY3DtF6Y)PS&!z"
+            "kL)8U-x^6enFbk%(yPTr@eW<VB#DATI-5QM#$m9(>k=6Pwo(wpB^Oq}+1`_-2Py>jWu`C4RZlZ)$BO!??(M#$GE_r6CBI%sHQsL6)F{i9kL@>2"
+            "v>T4eEHuH^cY1||*<*sk^kUZ%Nu%{#X)oYCkMSG--B6!uYUiP96^bOLRWXA?3UlfvfCq5hjwS*?2M`(MN8KPgdszNS(Q1E0oPaMID6Rb>w)ho3"
+            "i6EUKmuuiUD^v5LdubrNatBNi$wUm^#YfC7QJ<=H+)pI5uK|J5846^oMBbI_?0UacGwzhrBDxe3xZ4lG-RGFb>xw`ya7<ro9>Qae|8AnW`1*@b"
+            "Ur`;p8Mj!Zu$-TY^gfp)m~wuek`)-Q%Y$y{@MsgTm*5GJ-&^;rE72)RbL8I08V!_38Zl=8cSdbIoMX!hZDNcwoGpX0eR^tW@abgKy6u>$FO=l;"
+            "k+CLwrg2wzaj-$`0e?6<_e#x)u;dlWja;=?kB2G^WBR=WJU{S2<p1PKk74=75E?3JxYTYM)nZ)cO=QFn$=H83=Ba*&-|m<$Qs@ZJKC<<oX!9VP"
+            "Uq4io(8?VvUDrCg>d_}}Py>o>2m#sDX7tbcy{_)Y8684wHV8D2oxN+s54e9kR92k@c-J`M<qobQ$pl(dfr}TuK_{%7n^2=KCk6epm^m%5$XMDi"
+            "?~b~%=^H>~Q~lBaB2}l-&~I~fpiAm59E8BPn2T9d$1YDHpUNJEf}je3K!KJ?k(a12YVfl6!?}^>;^q{fHflYppvhH?=n+Wi8Ot||3Y-x?ZwEBs"
+            "8s77m{L|$>(~J|mEVTu9l#RAa)QR3+Sy9kVlxj%Ct<yR<VlIi;n`T3Nx9%_Z448g5+6vsnEWRzA4jMpv70gJ5DZJ=`K5Trt#tkJ3n4xnliB@4-"
+            "=0OpeX~z-Pt6-?YVV6`ZojBK;y?uAn+hFKqm30#wyS+pxNL2tfEOCt@Li8?Tcp9AA8?3C}{Zy*M_uXvk4V_Fm-T=#3g;k*Lt@*8<g&FFdn<|=4"
+            "fEJBS{*FkCMo5~cq2Nzaj<LCe0Z;D1qI4t1V*j0MrsUprEA8sA|ICV`Q7fwWWR5FB3I_NS1dhwPIF{9>Zm#oKCn7$d9c8YeipW`X_q|+U_lS47"
+            "gKEHu7#Ho6H9OAeop(W!l1Rft)6?QFUZik`LN7qAUTi%0CzLokBxFeQ<D`Sjx9wHMc<KoX&RMqmVm3L|uwH!Y2d@v<KB9#3jSr@S3LlJqiZBzC"
+            "miG|5^|pa$P|{Mz?@xhD;b<uxT?F63LB7n;L`})2@OM@7Nmm`932|Fy2w|S{D>WnvSjhN!l`XAwsp;D?+w76QfiXM=<;g4@A%nVjs00vn#uEQW"
+            "QtZ15X)lA|W0tH9tit%ytI>Lztbn826~~3mace{PC*{GJ%^8$v94FU9r9T`~?Uw8-Od}g1?z_EWclBA;nXWKer$;pYmwfRoe~=Sqi8<}}bvy*}"
+            "#8*ej{$WvW{(ZQ*8~OJQhe*$C1jy!sWx)431rjhMacUui!QXa^er(G@v~Ho4$syZfMsHFxgdVEon2Fw7ngj9-U#-bXi)V@e#s!3F@SaYzW&E29"
+            "b6S~YnToXrdN-JS;{wXOh(A8N77=facDHzSkn*sE{#0DTFX|ryG*@op);4O5^tLHqpVeK|YCCsw<*VZqd4V%IhrADiH0;nQr<GQnjoSJ43OE}s"
+            "mye6Hn`8kQd0%D#xouNlr1IzM_g3#x(I~Ma8bkhoBm!`$xh@ERMCK`kgr)}@_eL0HQh!wl7M2XYF6w{F4Fv5nWEXq&AwPJ5XE2`k&5UQa;kx&z"
+            ")GCikJN>O1xlSomdY;V|!u{3@*{>kbaOA#_Ypnz|)*;A79XF|RxgnhlYodW&B7x<{Uw{9pT>&KaB*|730hi6Bs`piFps|ESZU@Jj{y0u&l&>nT"
+            "R11{Z3RBcQW$VLd`U0DSUCzo<QG;CZrHe~=M4%P7j&M|UHY16#h{e2>pB8iZ97MD1)B)gf!LTX19A+0?XSHUyMWd*7ZlKRi1ma7i+m*yOsD)(%"
+            "ut%$afKot&NurqzJofKx4CG7>E<Z8Zt}n)?U9|f#g`Pyg*Dr^Ws`4x4rCnTfZfT1lY}KOQ(ujQp4<SEQ3{Mr#tu0!?+U0`w5$wT|M$Cj5m_9@="
+            "cy(%*;WO~YVO?1!36$v}V#QpXS5f{`Wy~>4=p&Q@+La&T{1TR{7`Na^EA)!LxL(v;rR7o2kLsVUAeAIra{~^N|K@oS0dmR`Qh9q7AMtfj6u&2O"
+            "08F43#=cQgI-!Yr02cKG#36qOx{?k-IchXqUL81*B#M5zm%5y8C!CHYSDwR2*kR6{&N-MjskXsyzBnQ^YW9jGC>?8McVDWs$Dc+?VQf-_3FAh8"
+            "ZW95jI%UPQ%y0_a2C)W(R5iK!)?@__MzykjzKa`Rk8+wQvt*1Qx*Qcr1Hf+6k}8ZZ(K*h>oU<&bUHKKqXXQFv)d!$#;j#`2v(z$F0U9@Jaf?=U"
+            "A6}O@=ZaeMtL_X@{bjbD{AX|gRmyiF+X=7+_9ugl&}4zCB0(;1oZ<9O?!qoHrU!ez!&(*o6WRTW)XgpdtEO9ws)z4^ZFDH}O<j&+S(AsFmSZb2"
+            ");d~+47~+?sACzN6s=96gFJoY5$c#|b~jF3&&v1pmC;$&Z}-v24=sUTuGZc3|K3G^(p<2Lh!f%ID@7iOYA9sz5wiZ_){q(RXCI$vg(^M*++EO6"
+            "bt##ut_$)*pqR_vC(i3dpN4nO5)h92Ba50DOqhUZ5<Z|u_KVt3oMB*f+3}}!oW$UMshX<uXdIJTg<h^y+O8ELY_*Ixqz9-aA@faK#HSxckyfIV"
+            "m;Qb)CwK4CzsYZ6pnn<&BuiGNF>G#%xC^Hw{1&&5HBZVFl%u509nuil001g+$D}PcFR~S=@$H5jI+Oke=W(O@#peBCB50PjX6$CWY&uvbvh-4F"
+            "sYFIX>ZFUW^r~-u<0n9I-kFNWt-d>1x)jGaocW|?G?hh)I};8yxQJ%Go%~yg%#_+iS;S=k7vJ?$C(G8oxu8meK&R(}V)5_3Q57O{n$9`l?u{mu"
+            "H#jXw6{Dx9f$RptXE^+U`r0+ZtX8XVwiT%T<+_Y6x2V@=q>3wlMbL}=Hc59VlQbRT%7wK&+bB?K5oZG6S~2!b5zx())>9bl=AN6o6S%vmi|)3d"
+            "Bd69~L7(;tJL#DQ^0H)4P<T1i|09mh2d+?Mg;}RUa#QkuOS}8`EaNMVcU;7<FiTn1hv*VrUkmq&6|fx!UQ8LS!WVb+rs6P(sWzsIo75NShfx!b"
+            "y4wy(%Vg0}IILKDCRNNt<g29pHnHL|;RjM|N_Jx}n`JVs<FGHTCzL%yG5DBPZ;FGe=(yz7;?mH2h-!_(VX+s@<cPQjDv*^PtSbk3X#~v!pB~jW"
+            "A+^dXI#Q|t#rQgVkqFq_OF<$d0z~FD#En_QDzyh)avF;;x(t-<rY65oB8nT;4%Z(?3#_={^>$7wL|l(PrDwD$9OrmL&7;y-iV(3C*#uGCuUGAd"
+            "OyfyqFDCek;~(c?CwF=u@7)C*m_Hwx{3w{9me#U)5hzGyAtDI$)-ai^l@_-Bl>LjyMVQ#In_1*C(B#rm)`^a6zbZ;Qg>T`qI`xEf%7cdAP1{$^"
+            "Prx7Dt6kkyu3K`U;{L4hf2l4>;o<=w#B5`UMT&W3eW7U@?uol`uX>Y<eu2Eeby0EICX{`E^#+3jf9Dgk*NEIq>o#|N8k%ri)1Y+C0x+}7P69Ec"
+            "qm#W{;rQH5`Dvn3Qe?Usrz8U`g3czB+vIDb&8C1or9Mg~Mx!`OTY0-jF=cU)-Q~9spduToW+)MkP?ZrUw%Ahc(^6KGk)Gh0ZQnUXaw6B7V+(3u"
+            "D&|QTPmpu%msAw7dR~V7N9WGLh;{r$!k=zzqJUAXaY)(}aUn>3|HP$MB90^gQ~kE~*;TtLMYXX{db}h>(IZ0@VrbM0fF>C#ug(Z+-=Q#R-b3x`"
+            "_$4X3+BU>COP<6XdF(JJIb16WG`Cxt^tDmB+Be(4@k;n5_L+3l%!T5sq@Il~lx-1zVc@sQF~huGk5MWzyt?5jKwo)G2pogCpUDie2#T6MlgY7("
+            "7%kE*E4cF*LanL;T@;5<oRLv2j~{>i^(UOWIyBr7`mIA(^%}~<2tyeNhh!NazeGlD!+k29#<MQ7V%Gv@hyf5qZFHYz_Q}>rN_Txp<;~A53?CNI"
+            "sRB^t<g30ap8??Hh-|XIztF3gIWvtUTh$w5IYIS?$R0p3q8beHa<jAppCW3xs9E<dH>-lr3vx**W;?6ca~J6~nK%)0Eo#^K6%JksFd{B|=!Afn"
+            "JfyvO(oG~^s01s;GfH*2_y_^MtEuRb@HSML)_%80VR4^MyeE5Q(w{UKN|iIrs*+TW%x(tT*E9Cm=wYtxlv)q;5!zimn!hz@i*6<H7R>+HTc*Rf"
+            "GB`Y7)-k)<Cq3FC-aX7?cTFguM*T3{qWVK%tSiN7n@&mR{!s6!(g`yGITp*DCxmMWAD|I-tccPw0(l)()X2i0vJ}%y8^7Rf$WDc$QSHvXCKd^X"
+            "csdk|OKN{jCLAPWDYE7=6lXddXToY=^Izd0P{UF`a!=U=Uhg5m%;jsyd=hD9b<8cway5bTV7<*Xm2YGOy5rOY0Kh!#x<ologluvFzzjzu)#z2T"
+            "(3oNnM_l50(YRufR|<d;PZ2n%#?>Y9mqIKdluIXf$+xQK<qm!WI&Bt1+uX%9-CgGv2fw)OmYcn0K7@jX!LYRK*N<=A;3q?7%E;_y2rDnWZ~Mv$"
+            "tKYa}#Wps39;|2bVY;fo&y#bE9Z7|ZBEG(Irglh4xVXEoNj!C&6`Kng(PE#&*8CgxWpDlFO$0CAH5`LRA1zvp*!vz{HWAI(L{$#g;rH+6;vQ)B"
+            "D!Ki>aLtyC8z(v>wPGWbRCXv1f>RQ#R1P~o_9XOBSN?dzEV}!MjwJpd4G1%~O#*I4SH>yP&?M~oAo>^sIkeok3Y0aKRj;A+f!kjCSGsj6zlfWL"
+            "eLGtY_{yfR7kJ-@ZJSbMJkY{IwN=ENcU`orC{9YIsYzxq+p_LiQ;Q4&7=A6Lm<Wkht9;hpx#HEGXE{Rl%joE+T-9uz%U!KED#@v?+^K*23V2UM"
+            "M?r;lIN9xV^Cm9W3k`zNTi64Q8I%~>Q`imO)r#qs3a${<B{uUJrzFhx_K9PfduSy~N5*^+L}4ic7~8`t@H>Kyri+vKKyG%c`jmiBTv3u}6h)na"
+            "p3M(j>93c2eZsR3d>ADvxDb0dR{yXBt4kT8a<1<7-&I&R2>d>K6pcQI?MPCgRI$J55OU`u4W8Ap_h4*;0hQJq+;(A!+c+uBp*U@pW{;SLwO*}2"
+            "t$>9{#i_HJ?<5#PB&#kwvWu#d8!V9B>ke*HMMRL;tks&Ec>*$a@%*z@FQE)&T>h;h_93(NF{89Py6(o=kSaHbhjO+rQK!Y3k&cOI>QXN`D^2Bc"
+            "rcvse9vrJ>!CU@r%l=93i7+X38f<F85atNr2bG3+N*#GNII+4`{mZZm4hF4Gp4`wNw?hS()o!jSnU!odxJE|u8WolxBSy%fEsvC@rAKO8Xp-$9"
+            "g^Hv^B~h&QO%e2XOzj|ct%`asBB~Kl!WQ8v$2Sc@fW5v_?jc#cm8xRd)ifpWPyr8BD-p(e(Z#Z$Sj<S+#gmr$ZVz=yjQPRcGMRzhr22U`Aw<oy"
+            ">^H?k6%@7M+)XhO#E5WL-5{}C=jJb06PtTdYY3|%)twh71+(Pajcp{@culsX^YFZ+&c)}syvEN4n$o)TP|%R3;KI6O;`|Hjc02AZno1CD9*Bsj"
+            "Ucw~|&o502S~3qG1^3_himD({p1nT3@Wbkt7V7a({r0oT2(EFlqyYfOjH~<pRPD%uJXro{C(}v_vbD6P{;e8R+n2=tYulrHdMrCt6YhTRD|S-O"
+            "`f?ryXqWCf7d&BLs|umm0|-B=K{;Pgn~<!is*(S;w#H5PSvE}(ml@~IB2JaZXIJjnPj$wcLO3jLpa9tqyIwinMWaSE;AM=2cIYJkf2=U8BvQNW"
+            "cZ<YqnX~W}w!3ZONMvhsq~49S2r=TbSoTd-G%}^u9K-!|O=5s%27Vi@%m+|$%G%pPq_XU`+$GkBaQ1bmhTV!ydJhuRmU5Vb?bcYw?xvPb3f5^h"
+            "vOG)ZMxgrYS6KJr+M~k`0_$8|0{@X}{f-CA=4DAXDvFC}4K*dHk)#-fdc3xeRDE{!ZB`d^UlUq8|F=`GtzK?Zbj>+4tv0piN>#8ZYJ1k*54%g#"
+            "urjNn4nmP;Y9GY-dXq%s%g^x6ui8b6ll*W~mvI+MqrbV)>MKFsWI4C>vU~|fU(dWsF%nwRD<YAr@-@fht5inu$7oc&aqN@bE6K&;HZYpvzkJhY"
+            "OUsrjN>=2G-JW9!%ZDoXkqQk2;L_TTkN^?hI4{ue?%PmhBOB?r6U?!7y4;N<r@pD!l*;6-np50gj5M_Xi?Omj_FQC0kD+y@AJ^?rF+r63$XyOB"
+            "c-Y{daPu}ueGg5Bp?QZXC9v2ZCYmHJhOIQ*>~QMTt1ItTy~{_u$#82QBJQXZai_XO$0a0!NB@j#s(2^Pn~1R1aQ{gQ_$MA&*dmcrHuYyml*l^g"
+            "?3bD*?T9W?Yv(Tha{UN0h>EQe95f=TZ<{$ruLjQ!U676erNX|I7K`Fa9+UdhUAM!UBTx@~0yrkT_^DR?XY-m*`cz)Q&U0i0q+z(FX^Ng1!$E4@"
+            "74q;g*S;*u2%W-lc38|G@W)49LE)gH7vSqvVogI7A=Z7VYE(pApVG4LmMh(>l9S#_R$i@icm}FB$!VC@6FYQow7RHgpoo`zk!+0QzS0~jZ8+)+"
+            "GOMT5PPzOdJot4;oREDNK|eN~mhj%J*RfTX1001giZmg)D99_>Lucc*6x^?`cYa(u;)*SB(h1pw69D)3O15CAAfb^SqjvG?gw>tBsU+xv;`PKz"
+            "(SyrUgh<b7C7k<ri>De4kG6l$C-Gd4QJPhF!I=XjZFeigs&zR$FbGITPsuESyX@tZs)SoH0Z%P(C-#sPu|YT+GwQ^OcNEtpEPhOD?Q-9a`lV@P"
+            "xE!U=aVLk}4jRn4TYjHq$U+8vO{G@@D8p_Bisb4z5UA*q=MX50$Vv-a?>3-v0_2Lx#S+EjUtOUmbEao^#)d~a@-c%9jHw4TLgX2bFA7s*#6s8d"
+            "jTk2Eym7u<g)ITf_ga?>*R6_DT;m+_RZ-S)Omd&~oQ#YErPS7P>zvSNDh|L}HA=%xV@C$ys*SNoV(|Nf=)kxJA#9~tEn*ucM^s`}p68iCcj9B="
+            "tW?_vIpc)vPw4nn-MKR2t@2zn4}ee0c>D3!|3FjHZ+bfh!DvOTSBn1j2PzeA1TGSi2ax$vKPLv5+Dod2m2~S__kM?U?=P!<XZ=ITAq?gjUk$+a"
+            "^T{@rB1CPyfh6BcO!8FSF`c-_z}-_=BM(Z-`nke0Bwxxx3S>K}upXX+r?kw48pO!i8UgLiW<BSj9uD~rF$gK6l((Dzj+d5q#(m;!<&+o^Vt>pP"
+            "Zg4G6ae$?eI)SKf3W$S(Y_=?k_lTy3_s>ol0xY6{31Ei+pA3?&8xBKk{jsLh&nLY%QiK{woWMt$vwy0fQ7<wMDvZ=y^h;W#bKO#vV_%MGPMpm_"
+            "{d@{wOeZt8>dcmJEfUEot?4usZA^#xqPLSdI%^VBH@rpAUsguYUvE5W7G<!t{r;HGUSR^kku2%9xHC%=htwq0WYhGWPR@QFWM|^mjH=IC-Ls0U"
+            "t1xrwdxD-ZvqqVLzqdRa_0a+b^pt0bZcRQJ?g-4N#8$pxGx9T<jiTh=2R-?uay?;nWB<%qOfe4~`4s?ZcTL<BW8Ca4{pYK!iVJ^l)sv(+Rua<I"
+            "D|~QIOBfqk-zjBi%A=aa=_GwP!<4C6b+-1#-HY_-IHhcLha|Vx3v@V}$}(%HjE$W{J`TC~X^0$YR3m6T$%AMx=Vc%($gU7GCQPYr;hwab+}Nrh"
+            "A<43mlH$X=uffuUg6j4+oc~Q&#+ALslZu2PNVwXRlkS}S)g3aPXHBQ0%nM&a=Z`*Mjm?y*s;4IX?hW<}K5}KBE*)M>&8VX)HlJ@8Y0GP7BP6yy"
+            "n$r%{PFCz^uVlk8gA{nDY@4@?AeeC&pK69yDZ0-dqiK(|SlV5pe5#fDROKNQnI6j1C?SMVxxcAsTQxYNqdP^$!j@I?)6~YF%080dLcu11*JPY^"
+            "CP_J_sly-Sl|1Q4)f{nZM6%p1#&mqBdBD8`DWb&29P(bfOFndvJTqL11jqBdfSgk}y7qv2#zHtNs#-}JNK&FyI+6C#yW;w^oc=Zud5wcA;$IQ<"
+            "xZyx&jf#V~aBCev`SWb0@jz3KRufs6L|Vm%S0H3DpbVXhH6YF|)3f9Bs=~90To|=(krrO}npFp)gRifA#tKu9%hqR417k2blVPtp=W6a#7{we="
+            "`pR|_4AN>=-QxJM=9{z-_2=Ke(U9T)jRwz3PO1@`du*PT${7&{ALr~7l&DtukTOc7B?qYuICkfO0276U67LHh0tgvdkP6mPOljr?*vm2<-+bO$"
+            "Ue|}`hSctN`N3_-JH462vK^#Q@Ii>OC8L>Y#I#}NWSne$(KN4AViVb<g^90TR7~13Fhf*|9xn;ks@|BBr%dqXH1>P!i4+DoWRf5dt-B+4##lX}"
+            "Z}Vqh(X~H?%bix8a#5N#bjmEd+nMPS!m6k~ikvT9B((Q?_cuZ1+h1odr`2w<*8FCn>`dgk>+flU1DK1$5GO&@WeIt~N)Y-b(t}k)dTWWAz+3~Q"
+            ")U}*<35ZQi2eED%!Uho~huv@+41V+!VqPDc+L=?V+r*+h>nao>Jiad}uv5;ND3>g!Z7vr#Y^;W{Xuy}HAk}HxkLN@&lCDwX-RRvRjaIMuXdX03"
+            "r`qj+Vx+vxHy1bEs{d{Se^*pYTU1Ip$yz`hNdB_^{QR&IurjB%7d@E*ruE&nlfkF$)Ysx4!2Q2DO|iVy6%1RN_U9Bm<|>u9B7ZL_7<Y|fOH|Dc"
+            "zx9ZasJA>|+}*ewhinW7!-ga-=C1lj_Dh<zbQgqIk4%;6U6QIMg!G1s^HdelLE~bm15G101e`v&qPNNr4WlOr=`DR(-gR$xeB8GTysI8fD&?lA"
+            ")Gs{WiMAPG_1vVf>Xye}FyCcaFB&O3trDXKc=$d8tO&XpTxnPHfn+q3CVJ9C4H-L&PYH)Fb%tcyprUVxiuq>`K+#!L@Y94P*HqFX@=I#6*1;`Q"
+            "RRzmkubMW&i>M{GPnk~q-;|6)DbKM`I(K_YYdjZMUIk2ROd0KRVv&vz$Xd<tAoY1ANnVNkv40zDm0hRT*$w!%-5GYD8VL0}D#v*m3!e|&$~ujx"
+            "wm}F4I<=g#og_YCC&Dhx;VKzbjKsBt%T^ag-zcqTiFLM7f-dgyKwmFSLFlc@sZgBRIQN5zvZ#EUuJ+I*1qa^MAgO{{t<nqy{ll(iR8fZV@i;XL"
+            "U=aPj=<W{cELB7M!ZOdz?*URwL{$b27qD%OmQm281NAMX1IMKRZ&}QQjBF;dY<G@`mUzRoCUw;uR_W1XaGtsicXS&fBoYs+Xh^J^<8fOcL#qJd"
+            "BF<9IT^uB6Xkgg#4qJv|RXxYK-zs(BRimYaDoLzygCk6{8TaEnfhnq^Lr>MOKgsCky85!Vi$P%%laq?El$_)zsvXiVlCzpJ4XnDB^M0N<DVEV|"
+            "tPkaK+FH+-q1N+Mn6ygF#0|H_Vy+bAb9VF3k~U1HE16bMZnI-Br842KOC}uglQBobJ&s2bZ@ceI=I<iTRO<(2|DYyQBY0?gc}kBHy;w=j-cqO9"
+            "u~D{LKE?)3W{2RiRCOXet2PQN5JwN8ts32!e)}d<6%P|sa_3bO?M^j--&P@X%YDuQ-KDj)FCVYPH0Er>EjjQ;KU2lE6cvQ!S1|O6)fwp*?OYmG"
+            "k)DchCh$3*!S+YO<&B2&ihoxmE!>}>H!w4(K<l`!)lF=nxVEV+Xp`k>;G3i?mdehQ<e%C~_)0h8Ix5g^e7KgO_N}j3Hl#X#eI+FTr|>$<$Qf28"
+            "W5lx8{lj^k<&5jBK7>Z}p$6zTO^@&-+MgvyA?CnbNWQ#DC48iJk4`FNWAX(uxl4#Tt;DZh7D=v0^1v3ph#x#8k<G0%KbL~iq3CO-SX7HjC3&6_"
+            "+u#fVb*w0fTdAv%$dw~|;Z+#C9rxZU9831WpXxESEli5Ot72!%7oauR+op<-u}QUrU!x$(ZJ%*-KATHr?PgjgVP=Ijgi<|d^fps$`tcW2dKFN4"
+            "tZAoS?}F4SA5>5t*GF?sV3Ba<{qXQPnK!*5lYTX-R|;N0Ih)nw29IQjtM{7gIO6j5b16-gn<3{m8(7Q|qhqX3^wr|T(AjFnkO~+PUPw}zXD^mf"
+            "%INwoMLONGurx}zbYxV`K(*B)daStINwN1FF(S~K{9_>VVrL{ky;?>J`8wv_D)V9ln%KZ<q7@hBbrvAM$%|o?wksr0NWTxC$Wz!tyfV5jzFr_-"
+            ">p&^e>g?;%qd4{?C6y4MDT1_KWGhrMhNk3r76FuJG*v-v;`WH1kUuC=Gt}TjDwgqPG+;<;EpehnB)z!5YQoupruLM`Dz!z!VACMC^(v-;+K?Gb"
+            "j?a>n{Um=ed+;d+)l=%cYRV~b1}{x}WzewODJ?y4)o40lpQwuauqi+vG_y-IW9h-G3vt*nK7zP=5tC*y&c}DVPWP=B#MSINRS`93v*zsQzBT6("
+            "Tmh7-vi61tpt7Xe1WgA_9GGO1B*LC;@+PHHXq5U?*>jFJ#E0zM!c4jFp>a1kTKmzo7Crb>_enzIc)P^|M1O@1;mE6Yl7pfxn{<Ep^TyQo-<-lp"
+            "1Ij%UaFU3as^Oi@xAaET_c%9HK5DlY=Te=bbAM<S?99ky%^U*aY<5vr6~*IibB<-Qqs~!|7`;+nr$BA?r)Z*t=uy|rL*R~7utE&4_5+n1PsHb!"
+            "bw20w;Hffqq<~;KG|5b8mQl?tw@mtqrr0k}qTm`b-&A@5hnZf-YQ6cVY?(WlH^Wz#rrC5LlP2BV?g}dCYHx-VFf8AVV6ldSnK%mj^GdX8aSC^P"
+            "<>WRO(hjb+^+(hhqqdy(ka#%lol=i+&MLAzJ|~mZ6e-VY;EjA$Fc<T$ELn=<^w~D=*2L5ke=XlUva*SOw#I-6TNd?km##+|Z55#<#TeGHf@Vh+"
+            "1%`4zY!A9$U}A%K&vj;1KcUzdQPr!W|CO^TLw#smiAI+xh^Imn`JXy*Jfp#*8YE?Rf@AMmkq9E6=63vQu1hQPY%<sy!B#S|HSnchL<v%Jcld-}"
+            "oscQFWOjL2VNI-EY3-*tP-kK2y>a5H3$>TC{;jbvo(<_(zo@e4v7u|7tv<L>3;xI=HJ1dYXwxBiZ8d*d%5a_#EGT8SHTP)PS;#->u7%9@T%VkA"
+            "`lbmbXUNJ4?<*sbqu<V?F69M782K(y@qy9QFCLa7qR%>$?@%Os?9Ib1{pA!VRzzVv80REF7VtzR?x_et#dp9qy3jqCZl}$&&Dk5RGM-k<BO{3I"
+            "(zY+Rl&eojl_#FU;zzK`;R#yKScjiXdQskoxUpu`S7n*nI@Tv{cMx`oM=qv>=Q;OkcH9!g0UmSd!LtFCUF*x7s5H<!C=z{*KrU!*x#M7QgOMfC"
+            "N7!eGDV_Dt%N-UYSuD%`SgKxT@l3&z<KHUiYhdR6wW<|nSM`a#j(u}eIU)fg<>HphlthMRv};nB^Os4rQ?lT!b<E+IA|tZENF01=3#SoPU$0p1"
+            "TPk)G_a{hJCEQx1FZ((1TrG!gYT0T%7~9FHNsc3Qr{Z2T&bfy*iMN>9@>y0tDiWiBHVyhCysMND8H%MM1rVWQ4QNGao%Sa$=5Yt#lxsX^@hFbC"
+            "bn%4f@NS=^Y0v$Z(=9#l?o)H2E*e1<CR<kgSao0#N%rg-guUj}k&=b>fL0eDFvg9u?JfK9t!SYt*f_o`UTR9kn>!+Lpt9vKIiWsF3i_ygca?BS"
+            "ymnG;#pX!V`Ygkyuy@7NJCKBKIqqWYAMqc$)pSPTEc%r*JRY@OMj940Pk5@lv`L3sQwwS(M{S9^cdgx&`i$9wNO;3MxgA}@G$X_1Z78lG+>S(K"
+            "c!Nh$ee1<5>(ok>ib0&%fq37F@89Ms6p1^4DtS0K>~4Ib<zgj%GWP$;96>^v_dZi_k7Ey4|Gw-)zTPYv71<kQond*;I-`ScgBdGHRnZ6fdHB+p"
+            "s7U#WXu%G`tKO_7=>#gNw<;`L$%ag2aoOY!XXFDe|LOt=bfmdiH4ImirGS`rA(-JPBwP0!L>xf2A4Dx8i2nNpNJ7%tEuJKT%jYr9nPxq6md<<r"
+            "EoOW=WmyPO;=hKGHjR$BEVUd?WN`CuXe0>ByU(XiWxk4e@JRe3%<|#`@2vhUZ09_0u->TIjYaBpyD8&3&ZkLEi=4JsFz4GegRI}@MM9cG$vIZW"
+            ")+4u*$Lu&I(tUY+!#O$JkPm3}1HGUO^Rkr|r%4iF98=!pV|zy&nzfsfwB37-4e@xyZgJ!g$Lo@XUNlRJiD?8FzYZ#RQ<np{$Pb4EYE>G}DS{b<"
+            "oYIEsL!bz(0Wi>2K^2yYXvTp$669q3La*|TiIJkp4Fo=C?{KM2frRBWku_aYf%bRjcuCbIVdv6D?dwFd;iC%di_1j+XyTQ7?Hsi{tyF52OB=i@"
+            "o_3XkTr`lw!#ikV@*HFd(nyynZot#o*lW2r7Ck{`*tvQWEBn!SYI&)H)1+4U679P+yw3R@oFJ+fwWZlcG?|pDqjs!@wIe(<rd#PElhqLL|Hi9T"
+            "X^6Rsl66oFJudZ7XA#(4=?UN8w{wy`b7nBuI_yOa^PF`B+Px*si$qhq9JBFO@G2gk;po}jCgIQ?ng`a?w_9=w%eNwPMZj#FbFu_F$8})feR<Xh"
+            "TjN@2c|WE_0*_j8TUieG{*z-p(?A0&Z}(g@)uH1&>rD63J}5rP@!z@*YJftZcaNL(<yQ6yV7$^Dittuf0YtfR&GAjX;aCs-sk8olwz`@3I@)hZ"
+            "1ReR5yG#yO$;N5eT9CGzNpX2){G~WaU(b4#jH^X!#pH)Z%QO?SNQ#Pw=qt)I(A=?RH@#*bitSrym4c6>?`a-doeIgkk2q3*K^9c-*Q!2!4HnTY"
+            "C#}?_rxrL)fQk&fZlLDPZS>cEQ*_s`wN6Uqvj>VpnNeHkSG#;=)xh)g)K{)p{raAy%`nw$^N02D@+dk3G3qcew&y`n0*rfUqUE<sUvkzok$fY$"
+            "Sk4<IY<YW!?_91`;wdhI(-0wnNVxeGPCiF}9=M6leM&CNH*0y<=QFTZh7P7<ik8@GIo4FdE6#Gujz;A*j>0{Ie)*8al#b3-vo&3h5?2*tfsRlF"
+            "*Q6_Pmb*ltMQij)z2hrE6&JYST&;oO14F0T1L`8)ze`@{1Hwe3V`aTqSlr?F1S!`aCCuj5G)eP(d9wWZ?iR$y&LK%T<v2wxYs%@8{-Dtzo98}="
+            "HQk?|?O%=++$yh-_-Ke=U$)^ks@e|$fc#V{LPhP_g{cKJ2N$c+Rjr=#O(IT|Si+d$H@9OHS#}}1QSX#~NtZK-zRk-d={?{y>@D*<mXvlC>4<0H"
+            "ZPdxm#^2n$9G@(i^0XA<GcrpdH=E-5CZ|#4NWdn-y_Z1a1}W0G)D_yUFr##*Oh|Hj-Dg&LD46sTx+nr6HGfQ}ByL*{9y7Th+n}=uXYo@N;s9h~"
+            "W2eTAlQ|n)<zOkDG_H+Mj@w?R`0sZ?{K}O>YZb(D6Zj+i2$j~Zw`xTydYOdKiW;m+(WxltTCdo`Hw~+ZAjn(+dLGnPff~;687KIIp39@A%7egq"
+            "X?=abMxteQ8W2QLi6}yIhHyegaYLR))oR$J&buVpI>$$1@pcj;i#*i?VQxWx3K3O#1YPrasd}y!ZX+0`8NRBdG<SyofrHmpECVp)ras>)O}|w@"
+            "-3Guv;v}p6V}P>~(P=aHIjSBs#iJ)RV1{T$qPp@z#lt$(CQYVVk;Yyp_`$SO4HbWlGT$8#FmLym#YxIZpfrEZad2y)SH~{FmMS?dB}FGy&8o8G"
+            "Z;kTHF>c+vMANy&OXs;TCO`$6nO&NRh7evn+E$vq+8@eT^I}-BSc#>a+)SOlW2O#SGf^TLjDcrE64-31qTZc@12UtWTKO^01M6z*5h3_9&l;%E"
+            "ebON6<=IP#haM($SVm=r#ukUG*>OvyjK{y$bl+JD&1YNa8#dX#Q(4~4NP4lYkxBVT?S;{zp_SdqBf>dx1}&j{BZtZ>AJC0db4JQlUoeIMkxj5F"
+            "It_al6IV&7jsMZdQY6K%igV|}bLY|Fo5B+4cGnzFR=%lp66uU$DQ>SSY}=nYhS!vbQB>1hbELWqnfWrsBC2!Fb2c;YC5o}?UB$q#*$$ad7K$KO"
+            "38r`1*D5qJ+ymmPFL6y3c)Pu|c*NWrmDJ^#eXrmm7frRG{Q;U6q8YA#%f2yJWjR<j0GP3oz8GaCp1%h!l*>!JGFL1|r+P@yn9_Xe6~$%wXmb2j"
+            "Lh)(9`Q>4}@9?;-U@@4(Yzd306|+=rH>-7OGTD`0&D8;mgpRJV%q0ciY{7GwnG2dJ0vpHj95;!nURFYk{SlEWA~mCI!X<YXO2x$c%wZN5vVb@U"
+            "dX(*U52S=QRf&2joT|;HnhQ(OT(Y!{pm+GFmNPV3@NwLwL({9{EGG}9(60^Uv`7eLUN(e>R;ZwhyNB7}TO7*e4gS5`;vHV>sNs3kjG8966)9Sh"
+            "?O5+|m#X_jc&YJ7Xq<{y<uT)_WDe(Ma^P5&W6i1Cjc~)pgAMAD(_m_gKN40v(K>_}2)}C(HqU8Q{bFAX_97Zso4H(HQ=_3fGRox;kd0zOpKLLy"
+            "1am&oNb;gFwL(I;V-ZsRp-$STBljPF{r8_njO9zy7Q-wUc}@81QjF&8;#LnB<{1J)E8wZkq3>}*BX4hy+pQVHRJXN@r~Josixi<eJNB>NyTL9f"
+            "Ra_5G2dLdQU5)-aS7a*x8L%+3N+xu3EYY5;%=>yai+G8c?VIL%Mb>_o7=2Zw>|EY7JDwvOi)1}sN$ik?k_`-?L>>@aE%+V2QJ!dLYPHcr(;(m7"
+            "j&24wM$Y|Tw%2#UbZ4%tU-sA0xr!`8f8>cDVlzsJ38e2brc%l{gy)jQsSKb=x?htU<zb+`W#MFhau~vAW1dLSpc6NaNS=P?)BcbW#cVY*YlzU@"
+            "%0w|G9&4|DWU;W;fsB}%(|Fu1|5o1A|2J>MUpbfC5T?K8=oU?0V<3CxqYiE*Loj@2sGX!p-5bp_*Gvrl_>y+t&g8&FW?Yi@4{NCHvV6N*F=Wn<"
+            "2`M2l%Hj$z_>W)xJN_vqd&`L0niejuN{=SLC?}x_v<HRg94)2HRo(i{C*^>2&CN4xI<ZYxIVYxFUQ@C&KHmEj$sL(y#Xy3sr0TlG=lZ=4`^%<*"
+            "+8C8EXH7DdVynk;6kc;q=Gctci?ox`(iT@a!uO+XQW>G7`bnL-CRkq6IW$pKb)}0d481x-U+yFDHH$Ye+sb)hSd!^PtsDC<<@NWhsAf<_*UPeW"
+            "defRt6IYKS`h)(xMPte!Mu|FnN*%_HToq_V+~D3ScrIM-h~{67+Ux}hX+j&pJgi^%yNenOPRRY_;K{wf=!6Q!1qs)K(Dtzr8)y51#TP0Js(KlK"
+            "d!J<}`ISdRd+|`x%i8y1Mr-2m6$1UnKj2G?)>KZrF(O1FiN4${E@`b@Q${`DQ2b)gQ--lL^a6mM15r@lf0T2iMyXVH4^H}WTwXo~>+`rmyJdy;"
+            "5Pb$;qH<OrZYhF~oWLPwYh>CQEl?VX?J08ael>Ozux^uIP@{c0jjch&#hssIteyt;+YQ9C!kpokT}K4l>Yi~|aibwLLyLn^&@UPL<oOL#n~e8V"
+            "emZOQlHxN9nOq>uHua`sayDS)7bOC5Kk~TCt$g;W&Y4r=jdY4C$J8P<AMd96U9;V+PS1qi=hn_t;S(32u~4VOd$e*R)}hxtJn;5S9fColYCn%q"
+            "9@X2sXzPqCxJ>tNLLUq*a6&8P6Ul^^)MZllUuR^nddx~NcG7u!+vVi>A*0`{H3L1B2duki>;v@yjTrf)d+Q<bEDN%fW-5o8(j5<}uY%*0EmdV3"
+            "vS3=JJaH#`ZPQX8`Z;$?)4*jrtIV6If1U{PHE7~6Reg}aUk2^#wBbHwLa2dCmXK5uG&4JmPbq(e)orh)b%KnmYWEs+vA)Zyp22iY243%hiMGE|"
+            "9J7e&XMawHN%2o*px0xs1yUVCUMappGf5ffyERqEPi*#XSjUu9;P6#me4JJfS{pQ?%1s&Ps49z&?QgL$eWQxd$2I(&%@ks(5Y;q5ey;4R6&@`?"
+            "4IS8o2t1|<l${-*g-56Nh4jw5P4yfbuMwp$hl*pS9f*vo!YSeN2*7euuIl-MoTeoX8T>2F;ZSIiG_H%rc+bnT5zhemIwWmAt<9jB*ix9(?^cG{"
+            "Xodt+nq^R69+q!oi8PCBi9lev2<zUmt-jCM*^{a5DmmqFgw&~p6ccA#$_%;`C-{D%j@6QmHx)ZU3pCD*IiIl`)2c2ZNoTzjmRp?EnBOKS+_SXF"
+            "ST&{7YI?>?5O(-Xw$>{}@MI^I^!3?Gt%(MG^U=AsKS%<u-42z1nvrEz?UE^eFy_^AsF9!L9FDHu!=z$yzR8vAfXfWkU1NG(JwHvOUXojA!GJi$"
+            "?d$9m@{G$lu>;GddF(~0ptQz!<%qid!8yD&o;>X^A;SWQ#6FuM@-ajKWLRUFdsp9y3S`%%vo(F2>goACXRj<WA8Ys#q%ccOW5#Sti8x^rLq!ck"
+            "nzFIDBr+cAm(9ZQL>3^$mtH`&#yJ*x);1H^0Hc>uB^~rdxE6YdRR82SE*iv%!DE23X7{Z0TIL*%aytF$^EI_oiRrjLG+0aB*FpxnY{Qn6rpAs<"
+            ")*#A>T6JEKNG<3iiT9tWX-4+wI%$e*$!1&r*)C3kwU&LObC|*@T3^(~I3-D2u*NgTthq`fF<rsd=S*+SEEi^Bh~lOxh~x5Z0^zg{qPlr})HuwQ"
+            "32QA~YVXaUVR9d|e|F85$5Ql+_XwgKl*kYd$FPm{b`_nxY5cSvMRwLp0u)QCJH%yC+xD?767~CZ^O497Hyg6ssF`YFm{=CB7vgZ+()GLd-<b9z"
+            "(xEz0$`n9D7}j%KRMk|4ejhSUn4JZ>2KGyt^)K)&q66fKV8xHFr;Ty7aN;9#UdHSsACGu9Kz-Lk63^Z<5lcY+de61cr5B~D%DYPMQAX3Vjy~(?"
+            "7omOI|E~uQ!I9k(VL)_>mS9oA4&=Po@KY?oocFi`iae^kO!+|QqcG{DOrXDHeMkST_eiK5T>v6?A7xEF4@Q$PJjNNG<V%#{MNpZ#IXj}3ijEzQ"
+            "3fiX7-&~JytO_>v6f<$V3b@@sfq(yAckJpI<>KJhf@PK7BlS87W!4!S{aeFSb8cr*zbhMj%)YfS-Qua7e^l+CzIi~b_yS;0T8Lw6AsYJL_T^hI"
+            "=upSw#y$DSjPPtyK(*|xkm35I1rnF-n_i0VhtEbAIpDxYu3ksaS$8b8Wn2;&>qFK5`Qaj~sIt=NY8;W>8hR-BWX<oJ?yKqI+4A7gjU6FMLnr82"
+            "s<}5)JDypgy7^p5xodKd1&`7A%Ha_*O^>7Hf?2z#|4h-cZzL=tmAmzFDP>j&J^qP?Cx<D#n4LB*gtYNHJEehFJt?$}-EvQt=@mYA_WfMm!cRph"
+            "VR=u4(N}R@;!v5<K-`kl0rl53MS2QS$X1+EXZ^Y1x#TznKI?%qs=s{GiCW)7o7Y+?Qv+eC!uxKBUOmfl%-I*M(M?5D+p^a<#(mIs6!s90<|)!+"
+            "Z`9L95NsyF8IReOZo{sQRQd+20tw}j2|)@`c0e-_7tz|OO>A%OmnJ(J*7j^y?y%b=&g&@>q#*ZUGtk}(0f0y#Y9xBmPsdA23%+Z;qgUm@CF;Hw"
+            "^)A*tESB&+69^<%hgOJ7P(^z2<rJslOUZ~xcsEkm&qcEv^x0@VLlDIkmJEc!Prl=}Ip{m?^tkIPuN4ncGV7wN+L4l{W5&*UWHGDuJN9)}RmFL#"
+            "pp%K2M(>3JM9TY{jJKTQuoZ$0pf#1tC1ws;#g{0{qE2f1Hm<C=^N|Cgv6jL|BLS~eNv+ERaTMk7lHH5j#=R3USRkf2l-ApuKM2L#x2-BxNuoP&"
+            "CC&;s=HC1^i2(Jyuk1u};8l_m=yA~posu&e$;<%SdaIc%n@9aR_S8VP*$Kuo<@+O;;fc7wk4jMxwRo}3Si<<+E3RYUF^t2Ah9K&yx|&oE9^J*U"
+            "z<P2K&N-argmS*YHlq0$G|(3ZG@oHc)<HM2)WI0Oqxvx1=gT*g&h;=g*%ehG#N@eZ5|P?@bGm?N%j)r+&lX=bd9G}6_VyZcio_ivP@S=GfyzKC"
+            "=?RjHX4sIWgXVNtVVJiBdKOeb*Yzq;KZAj9`hh1fYG`QLYA-O_kYaI$cQCe!Tr-mqyS!&{n+6hhrny0Zlen>3^TvF=c7I+FX3-RaoXt|q=rmv|"
+            "u1^0BCG8fk`^mA-`;#+f;?h*g!fb7+3{E;Z?Oilab3MN?KAi#Ou&?AbEB6V@rvykk3GSB9ve~;|^qe1;;-jM#z;59;0V~CX!<UMWcZUPBSy9Tv"
+            "yTd|KfWB#v5;?pk&T@_-OPVz0K{bc7-Tqt5>7v9?-c2djzSNpTl|#&-hmbeT)^C^*9*KSH9LY)w9<FS1LrPR-(Le>S6seUii=CjPT8T8JL&>a$"
+            "Nu#(_H9iS)$JDg`vWo1ap7r3{<?dkJxl&ap6nAms#&XV^Ip>n-AG-DBax$ec8&i%u%>Ma9>O`GBipI97iB%H`Jm!lGzmKGxV0GIqj;&kfmV1qL"
+            "FubA0D<NMWqGU+4u{O43JHV-Abd~y*#}f^TT*uz>!^v4K@65~Tm<rK-hPNbR9D^6Sta#zqvHtk$zy7?d&T$9nPzDE6^Q0LWAPuQ>3OttLL2ZA}"
+            "o<-BC7mFAjlA#$Bl7&Qc{Qhm-U0twVN><m!CF4?u!k()8B`-<kLJMo{p=oqbofGjIRv`(;=EknbLL~XPUuv19qi6m-j7$ZCvlh*b8?z>%lC<tw"
+            "(#(V~m}lxiWyhFp055}Og9p<^n*HEWkQQ$EdRJdR{rwjEOD=UeuZqMY6lUf?q!9o}>2W3rQ}YWUlG<G>3;XSB7qua2P(u84`-{~2E2o1hDSXz$"
+            "wa)n(ZtXI^u9pRDSb%UkE&%G~Nmp(>zd(?%0Ry8Sgg`*l*h}TraUa@N2=HLsOC#bm>ea(KF54r5-nb|Sy|>LLz?g^k=te986&5$-Dt4FF#3Zr>"
+            ")2tZ5<|>}qrquaXOH)wmzSPby<{|#fVR=_>47M$OlLiJw@Z?gUB$kThPy{7QsS>jBj?eeikff=m(L}uHVH6o^G0d7gFFq;$i0k+Oo;tsX-w`>1"
+            "fofN@lF@yF&5kwa*ORzP0=Y%g!#s~q{UA&r5ng9}rX46~%wl(AOX3N3cbRjK;C>Ugss|y<8mmQ;(R-2r{*jbBY8=vka(}-DFza*QuaxjKcLWMe"
+            "RnhIz8`XjEl3U?kw6r*0A4?+4b--z<ByP{KaGv)b%4|YjHOv}Dq`=Wb<~1EyX`Ol8GRll=b1i+Z*N7SjUkL%Jy3CqwakX1oT_x5Hdyh=55(r@>"
+            "VDI&sXGVvOQ@VRgCil^6G$uQCtW?7rv-PC3Gk@oj<TN~Sf@bwZNB-D!^xL@Vy-3c*z3*ZFmY<#t<5}(VJ;z5=7YCYLa?A=E?3K}4)EuwV^B#l4"
+            "C3J;mFc*;7M-dDx7V3y6OyYMPjn2fOXDTpCN1p<n8EAZl!aP6-Bs%4dJ@^=x=|k$SnqWu@7f*&1<=L1i|1{q@vMKRj#DL;jHN&$}Gu!-8?k4BO"
+            "&w0=*c>ZpQoimd=MTa_ZO7yUoSCXY(Vwt#v{zwXwq_Aj<05yUNN(beOJ4d1L3WlP4RIKaY(nPd#X~_LYwaxD)1Oj%aq8=u@9T0TX9Hwu>u8n<D"
+            "2xL~D(2+W)q-r~y6H!$nf41lZh^gv+OOJhVukqVwkwFQ6@*FBEgmy%w<TUdndV_>ON%>ivX9+X>priP5Uv)`<M8uH-?XES-$I%J#c&+_8o!+-*"
+            "6>Y|`TwDQ4h96QddePd02s*doC*G(d_>9x?0^^`<6=3kKJEI9PQdAFzBM}-JF&7zyDcs@QeAc`uQYZ?29C_RZutD}3Hz`946RI$b48bGWF+2|m"
+            "(?<f|amM@9!d6;P=LE|A#ChE?tD8m>D-g6Kx|o5kOEUdyQu?zgrYpTu9KI<})ay<QZWQd86OL7v6pv)Rl+Enz&b|3L>r)7Lp7qGgUTSqH8mqXY"
+            "eyfp#Rwf-<-2#ma**Dgns8n@1iRF7NIw*#Ei#FjmIVa^?;?yV6#7Jio58!H6GoliS=attHL=j8BSt<vvphqR0WGsV`ha8d5b@Mf7O4%KPR`@M}"
+            "6Tcyai+ytK-(xlu)s>W_kT=TPq{1j{pA@9iH3B=*1daqM;B@R~YtcKoI<ZHi6C#f%(NII1P0SGNlp~pl0Eu(5L}SqYKD#kAZ``-BO@=N%9V#C2"
+            "A)bop@V<cIKjO_aWr{C9hsYWnXekVK^QhTvh+SIa{H8vSn~4@CsyO<(WozMWA|qoxt0;yw0ral!&7t;+W<R-PP+7Rj1e1N_Wwm{@aFZQ?Ydnb9"
+            "kU84sElkgMtyMM9EwY!BL`J=!R63t#dx{)3nEisU4Fl6c3Et|QNAq3u8>ar=2;Mw2ZDtZA(h^V_iJsjNJwL|C;F^h!wQr0UZhp>VM|FTgl?L3e"
+            "f~VJ-u&K8c>0uA3NIA~VRN$N)*;W{AEvMtN{ELp?mU23-Gl-AinKVcYdFsgRq7hg*m=JJM*MCo%bmm=c?}?Hc+kA+DLHMZdK-JbIBn!K8^lavG"
+            "s^v#!1^mDis)*QX(*~I1Ztf&$Q4_bZJxmHSm`D>xVj^x;ic5^fMl4A4?h=ihD;}t`IvUu+s|ft4yx)>(n58#5fg+pjhb}IZ8Fgr=-m9VZ{WsaZ"
+            "->Rlj+WmcA#JeK<cNHMD`pk-Tzh7#myQLL~W9vVXEnmJ}y(vZfJ}x<ZE&H<joJpyqN^b7Hg!_TkwS2;bSse)QHghzq2FZiq>!5EqGZ7nG@iImw"
+            "3sMe15<_N;fjP@2ngJ(#j1YOUR_wiZy;hViMI#gANRN;HUGf4UT;iCojPWq`_li?Z@e)ai<#!!@3Rc1Fl@GN%4&R5ObxGpNj@CCJ%*xuu;~(~H"
+            "bNy{-Vm#aZa@1a_k>1#RS=BG6oo<U|A}2w5oQV>bO-Ma5v?}q6%2x>8dUyIUPF1sM%3z_s!ak_TYamc9vZ@0odf#a}asx*JxT4n5inR-RhsZmO"
+            "5U9v)Meb8gn@nqv^PAS6Sze1zUrYxh6FbyGk+ZHfIA-$1fG(v1G4D^oc2DV3qC4`me*ROPx=rh`zR2<k)z=&WQTW37&A8<hw1Llq<Ip4${GDk8"
+            "?MT;3%UEZzG3lOl@j2q)MT$!}TjC%<!&w(b&ET3QRIT!V=zqN`XIb8FmsMcgK%JVddne(lj)G?GaOx`Or?!n(y(SCQB(n&(Uc-}5KE-E$ia6I?"
+            "Ztx_!yCztPWx|w=pXH4&@@0bO?<q&>4g?T@hvAt<qnsNdXt#<g^vP)9NW<i*()qxq<|8@}nVa?BC)ibL+c3Rnsi@s5UW}=-9whUNCH;Uh9JUz@"
+            "m`{RlC|s-hrmi!orbysUA}Gq-u#%VQN|;Jp)x)h-_$vNFH8-&>00jKW9V;oMur`#7RyUEV3a=3xZ%i(m&2yx}=UaGF-bsTMG>Zd>jkN5@VW3hb"
+            "%b}%`gu)L=9uOvwT7Zi54K<HPE(yxr+c9lsU10eu`$A*)98>Qcj!zn^W+-v<3u(o&PlIRPKmE4ck6!*iTz_xL"
+        ),
+        "id": (  # 7594 words
+            "c-mE6+m_onl6?19@NHgaXZy1IIUos<5HDbpK*{p)$8SbNf~q~IyGkyXB@zVk5*Zo!_n*JtVV{2d{m1Vy>_7hg@84tk@%Mjzr`^8&+kSSYuI{BS"
+            "-5B>N>|H9g>(do}{Pn-T!&192hOVSBEI<DGANzs*hW%s>bBC{6ci``rR6>_ee9m8g|6XGEtW)U1KH9tdWgi&2E4)Kz|1Dvw-5UEecj2%f*D=gL"
+            "{`&Lx7SFiY2ZbZq@0@YBe_lfEwzxmTnCvf>t`BMH_@_CX^|JT0OI^d1e*E>v?<*ehEUC+Dob5OFxBY`>vbUV^8lRi&AB1A>G}qnUhBte~K1_jc"
+            "XrB>rTUXqwUAC>0U0|`lS?xyn>GLaeeZ>l-eaw5jcwbL^u{SH-7B0K3EpBN|OX}=;c6+}q)E|HS=l2>CKF;pVe%apatoF|~`?rznW*>gq#nfU~"
+            "y4rpBv5zNKsE=1T?N@ba`<U!P(?0Rd`f5MKMMPctD=dX?dj#B#eJely`Y&7C&3?0VN5x8Pb)Odd=W`nCVOP7_L&iPX-SFeqy5Sn|7^=O=UT}5x"
+            "EUs>>!T#U*frH)0kH7wH&$?idZE?aCI{egjgnc>d#tUA<if6Rqj&{3|CEHHnP1wRG``E=U4xe^}%bp(ofh`IiCBEAlaFKScRIy96=eOH++H!Fx"
+            "ERh><tG2%O9&6%K+BU+|2z=OGd&{-{`15~%V_ofE40W;F$Bi$1Y>V9@E~bvSs<qm+ZuZ>yHdx!<K4G^%Vb9yo?7Z00rP-F%F3vX8E9^J~w$@m$"
+            "D~|fcmE;9sli3~4c7+q(79VZ9z8-vqCu7g23+d$Qb8oi2VV{OOws*FDyK>QnwA$A_XesP4lxiEjdr$To8@2|Yqx}`veu&u0Px~ZW*KUs!pOd{|"
+            "+JF4{Kfm!Pu&JgqUH%A)eLu07?*M~fhve+W4x5;JDC`xx-%jT=)tz^MeKOf$DR?71-Wfmb<Ai@d))kxS<Pq)@9*zB5o-qCv4k4F&4BT(2$I(CW"
+            "d;C)I!_n@-?!9vHY*7L&mHjmr@8rIOB|7mv<DuCn+S_(vnbV113bvb1JZ5a=E7&jNHVgLe%YOYCD$c9@xy;dSWP;_}x&TwPa1YqJEZBLS9zCoY"
+            "AM;wzitVn8GILqaAAkP+JFGO6erxG6qig>jn``0%3@|$zY@q#HdptaZSPgri?Obj=Log>hmKGa%qH(F09Xk63dpW?m_EDGC+pXKb-lxk>dbj1?"
+            "whGR1)uRb356!BlXE(dZ4r0S#jjrfhbWHc7jpuA<=D>Nhb8hcv7ng7h-nN_zOrM=%TWekKZi`W{y|9Cdn*kUsJKyQDeGDsVn-YKd<Ilf-+v;NL"
+            "_t+jV#`Xd`)1EipdQ5F4@QLApvz74V?7p!0x}XDF__D2b!By14?Z`{FZ!^rA8R`>n9pEL#U@y#e;x}>a0n4-7*TkhTOQofl?AJOzw!$NX1H~uL"
+            "E!EksS?y-*?Af-opPDnOcH@`*yqJaAu+>(xoVF%rS+vkw)F!mI(wh|AE(}Vb`5bajYh~uU;s#QWeLGDsoLC~WEZrlmW~3ucIF`KPeZxYhVBQPY"
+            "{*}g<?LHqk5889xh86GNl-~CL%w4$WEuUttwU6B>+q>imM{G@4N%-H&Pp>^4KU~sW`>KH9a+`?VX?JJ;1Y6opWS&k$2xqo~(OntFA!1?eA}Z|r"
+            "k3awX4fnd@40i$cjVI!1Z*o}-vElSAW(MKOc=TxwX*+3*?Q!80Va2$aH}3VY^NBO4!6xZ$JM**$!%H+5sGnpzKVe5S(4Fx@j8O3q>Soq+v<KNe"
+            "a>-_qds}GROSjd+TAJyz<-@@o)5yJVFKsIfw(sp0El7Y(@eP2WVD64=C%{gxITQ03SpVJ**3SL8(8eW20k)G@1`oCiv_oI;tV?$ujC*z-_*3p+"
+            "z{Xwdfx^dZN5aEd>;|3{K5fHA+p;d)hBSycqfZ7`b$`}H$M#whj^Pdy9X6ik&V!Hz$9)MjzxFt0J`MAFLtWub?04<fX??H=wve{@cHSl2F*gp3"
+            "m940)@H61Ntnnqg!Kj4KF=+ox_A2Sxu)-%IEE*oWlx{NH(yR@xInn;XTv%}Xr^UDyTG(;G*;r)(R(o=GDaBU*vi-v|tVb9SgQgA+9swDb|AZgJ"
+            "N#-(D7>UhX-G)!$V&in^tW2<>J^!WMBApQy%^qIQAQYE^$Hd*+*@>;T84mngtR$?kxwdYZ>t#j@5e|NNw_}ud`&+Y_w*6q!R(aB*O=~ByuL$){"
+            "gvcZRQ84GXG6vh}KoQc|duH2j=IIbzVe{$AvE%j;p1~r^Y*Bv-FeNZw@+G*yBd^$|iehNCDptHhME<6oF+;uattMG+E}|t9ba(WV69RDfZXCKE"
+            "M+k<<{*~FGI41Xhh*Yt_3wI0b82u_7sTrMYcRK|HH&58YaM``|b;Fm_4tLrg8MYI9lkt{Cqt#8pihzGl3=7XZ+HW6p3TBvI_R}{_#5u#M^10cn"
+            "S<qnC&>|t`3wy~loOwHJne5sS;8&aw84x&9TYMNTd#HAiN4T`(-~ez8%yOIMWW*Q_O9^nH;hni$a9;tNt)r`hlYhDMw54b4Gb;=><Dz%9BUJ1("
+            "6!@iGTd<j~%gl<bD-#O~TI$*9$ThdzC$7+#7yB*yTx_du&Ag~hOJ?T;x3zTn;UE3Rc|JYDf_GqAb=i~G(SBzO4b7j@8ijqqr_np`6A`uQ7+Qk3"
+            "!+Q@wAB9uGBmTDc>}iL4Zf&0U7cwAQ=pTRn_ixKY;S0>XMw|+B_x7YV+S8rk_Ju$s?RDe&Tj+-cx3ldJxbRTmMWk6U_f}-Z5Y=nNpSGF1Y+37p"
+            "_z-C#(+Ieoic?0DZO@_O_J)_S&oS3l?7|jb6lF5@BUl^;$TX4s7YH5|SKtDRZQZ@AI4c%KAmrb9jxH`?sXW7HVp=m+Y+MUmv;}A!&$e>ApG~Hl"
+            "3<zZb4m;`#W3ED1ekQX8FSDX%HDcfW>}al5Zu=?pG6g5|pZ;y$yqt;I5Yy&}4bGc8BMeL45yo~IhT=k0bn3y>qWdZ7foK_7Ih<N*HW6<&AQEPx"
+            "7MbP3x7%G}#nPnIX`$uc7*g@x@)%cGZ@VT7m)<nr%bwRf@xvKL&|AwP;&@{ZGQo`JVS(aFV_`QLk;P+aEEZx&mJrk5hnc(3F6zW?I2aQm{)N%h"
+            "!@~aW8K<8f)0*$(ja~FD3!)q>NI-B3e{D&;eNqn`U_)Rxz}}kQyAWKrgE^++u_6Cxh7PWw_=?y<T#8d{PudQ}4Yhb3368CV-5QgzFl)Ij5$%W!"
+            "*a3ubLzHH_)~<8Pc7i;nCx)PHyUQ7w$6m4-ke#2aeEP(BIN*GX;zAF~?DLptV-NoL^FP1MC*S}p0K+!4b7m$-;K7K`Mp|vle00zBLi%KTx4M5G"
+            "%%dj@Tkt`2JqTtl%U+r8f0?g|u>JPF?}XzQ?J3&ZA!k3$>taPLG(@Pn0ftBygFKim#$*b-5+eM=!lKnS5;ho@iUGLoyUW%E&&kZDEf99glX0MZ"
+            "0!~4?U@QZE8R;R>A{<8M9@?ky76)ul^+52=^isaZPRa>yw*!%|JC&)1ef)|ij0>zTvOeT5VJCt$a3>=HS?s3aZJv3Cad|8Fg)IQQfo0?J*{9|?"
+            "?{uLSZ^>jc_CO3FFAn>vIH<=%(IHp%Gi394=Di~gnOPj9iP(PFBjyAv{Kgg(m6{d6S9&T>pb!X{CtndO1>3;5V+6n_OyAkEvD1xUI--59#h~{w"
+            ">nr!k5Nt<x6T)^zeD*hU#NM(8Xb;HVcZFGv%G<Dn2+1op6R}9(b+-BuyNHK(gi}Zlw;Z;!ig1OxCoVpaE#z??QEN#Cd&;n$2v`@q&s_0GydSqX"
+            "Y(ZMI#O6N=(>Yq50#}3eeA%Wcz&w|o$FfgK?+|G6JS_hB>}gvV(@l|4*&JW)OLpN=MC<UQ8CfNEpxrOrHD3YYun_#k$n9eIt-QnRldUpN(#tj?"
+            "ldKJ~ZX)`)Fyvhc#_+Q2ByXLasEp^I0m9}p5=MBo6nRi&#T3vX&du(T3%7CSZSPLm-Ql>9B1#%sMnw55?TRa5Qg(t`JTLX=z64)#Z2&6TrZ-n("
+            "3;!fWM`y%zi2edzYQaX3zksJ<U}4d}U6r}dE}L_+4GJ%n3mxJ?YzFRoCSJ86pE8$ddmu6#!<9rL7E?7NlZ&mPt!AZ5Obj#M2qKiL@G(_SGV)iX"
+            "S9Uz5<R#BP{`{}s*xt5RnLZ{O|86b?z~hUN0s{^hE4UCr*t-rUAQ*ZR#%%@L#oo3MjvmjPMq$wcm<R|XyEC^qowk~mtC%f=t780sw_qI3wd8if"
+            "U*SkEaRA;YRIws1u)u-Y!Wt1^9A=?)%Ir<jrD#S^^BpZ8rOBnK5eg2Nb__Zju<*d{eZAcR5Kw*w!s>qNZn&x^B5E1b2wRkxu-I0|MhF%Qx)o?i"
+            "5+gSYYyivIWi56KK!s@@J&*`xW1>s6De3jwvm8Z*v=YG`xvgn;+1Uq<goD%`riE=A@-8G#z>$Cm;$oGD4XM1l_^{=8<fUHpPZng;mX5+>78nP!"
+            "QbQs(x6q*+z<1kq62<iR|42wK&p-on6z02~JlnM$wy<!O6;KP`i!iIq%pzm#0fxD;r|p9l>#w?dW|oX9um)FT%0e8pAUf%aTPy`}C&C;0A?}er"
+            "J^d9jb2*2)E4x|o;SO!4qd3NGH^ws4!6Z>BCNf!o0yvj@Vg-Xh9rsc|oHy8Gg)Oj)U<_f){IDHz0pnP6w;+Vfh+Yt!F$`vMvN3VR*`6JK2bhY4"
+            "lD<#d@^I(pTk;0vRz@+zV*{Kvu|fs-+^9*Bi~{-xoIl;i3}3bK%{D#HPjGJT0SHiA3FdWMEU>c(Zclh^OMMynm?5(8`K+xr<yEOY$P^TUI9Tg0"
+            "4CXcLVm1H|j4>7X`pP1yhnq6f`Gli>emeplxQu{4Xfjp1im(N?Xe{aNMfq%Ls1}13y`*8cNUDeTu;&IK2|F>4KmPppZ{%GBJ<e>$cs?wsWx-;t"
+            "y>Aq}^$NdEyQ!=fH3|#Do@UfGJHbeY0S_fb>BRYVWcn*n<z0t&S9Wv=6Q$=vw2!Q}ryX+e3aBtP=T%t)L|SYa1ESReJkge|;MYbXn==X(0RGIL"
+            "PWIpkSwu#HsEb8bQV2z^j6f^GHymg?injY19IXyyF_b@qJag?fhhY$m+B+Zii)PfX(JpaeWoyGy(%!!#5S(A!Q}(ZW`(o}G`;iF+p8;Vt#@Uwh"
+            "_j$4)LV=L|n}_X?K3l%=NB~!6JGAgzUMt|5BU0L!35_04Ixxi05`eL9TFZ*K%x+qUMKB*)9kjBrb!6m2Pr(${^37xy-B*Y1CSiCDGqyFiK-_GU"
+            ";Ek3C5u6;eg?}hW5hPgP@&S_pD>LVA8K_xA!0kGFOC4Yz5Effz7d;w%GdkMrq6x)0BBYeko^at~0VH_ZGqVkMqTmD<rh1#bak6k0d)xNP$rxCc"
+            "pJf&$bws&nWQPsmoV$L@aTOem`L(Y(jP@*+0xt$5irsB43UvcJ4zN{gV(6eqYiaHPI5NW6v#odw_ZvvZuiC(Lzlqh(MU}V{F-Nf*FYqReuL8?o"
+            "2on(fp%MaDgj~702VPK3Log2K0XM3<;REX8r9wJ9iEZ^KFjvAT$h#OT9N0?41|7p)86~ppuqIj;1g_Xg0`-v9!^c@rrhSZqip=2ZDv^G|3114("
+            "0n^zjC7j<YIKuYd3okcRL_ZTM))Rl#9w#<tN-U-d$snjen*&UJ&9+S}v{@_BdE{*lB<ZN4f>8jF=p$I32WpAHzRcY_Pj4@$(o@P;B_<?eQjKWB"
+            "^MmC9PT3K5UlWfQV-wg~nP4ovtg?kTx2HgkdI&(mg5GDZRn>s_(9Gd$@*>(*6rfn>8jrloZM<+OX_e{|!I5oigkVSDwtlNF#*mXC7;8bjt;=9f"
+            "Ye+2En|%YoyW0OJz>J4IE6Z7Ocjub(wgEgMuK4s-Tg(70`N}+?3MoB*3{Mzx$9#l1Fwto~)3@ISZ?s+&&Ilz2zkmCf7mH-i+6<Cq*A|RMBIg1c"
+            "uLhV$MZ7XEs`lH?1CGTYvJxyswP*v|1>O~iLBPFcyZ7T1SArYrVj#CMBep>I(vxi0y~XJ+V(@w0w_~f{9<1f+{;DnnSw`6XPr1}jy9X4wT?7jj"
+            "p#k|tSkKtNe&Goy+l;LFcs$M%Il{`Ske*<?fc|vDoLE@5_fz62GDkY&f@e4<0*r{~st^;4g7_g@;GRVW?5<!t98vXqnar^&q7cZxMUXhQdYSdw"
+            "Sz7B6vK**v+E-M#u}$sK<-`o)5nH)~m2@T47BeGfw*(ZZT4nwK?}*YaVpNuwUqAl%-``>0%)a*K?-!QP9RBk-5mpUMBUH$UOWS6)8->?FwSR<-"
+            "KF-ln%(Fg_=-KgpT1>Ha&6Y2San>Nd#=MI3fh+Z_lO;w})$pP@Q7o!ib_7s>Yh_OQR$tkHQY(Gha%1#3PK(`o5edJ{tAQMaLUzoE0zV*SC7<P;"
+            "&xI5zFP&p6_6g>93||&U=`LA>vL$>XhpmiX00q%>tD1_J=CJ~qIk?$E=F4Iq?%$Z-H=2<Cu(i-|YtYkfrpqIoMca4ufYBCyx-Az`d!AQhSn#^M"
+            "b!>J$dkcjt+*Yw1mXTUmdkehCNU@beyjx|hHkG28Q}4oxye5sThy0}%>&i%31dS{;DmbsR3@=w8-6zz6b=wD|<iK=$S(CS<g384!9+j^nf63-T"
+            "%sKV869X||vP>8+Fd=J^3Nxt(qjN@vmPaUJvPYILptE^eqq)|t=U#cjU7mrvF;3V7sug0PR-9OisomO)DqtywBgzV_J1-^oN-WIHvXpwTgrsAB"
+            "(wtsi^N8Gm%Fl7NU+HAo07W@GOS^o9J_*E)&^ZLf5Dw7aBe6ciY{>E=dIVTaGi@-}r;>ESW=bB5;)QTsLb8}*+=pmvx#M&L)p%~$7P|$esQBka"
+            "Nr0d~uO*S^B`3?$)tE9f0&t=h<bhtdzYr9xczBu2DmqFrmrB~A84N5cgNw*)1xbO@@G*(`XwQ$(GO`1Nc);+GciO)}=71R0wkJH^f+%l~__E+j"
+            "5hLIbA4;`vuSL1f;yy&Syu(4vN|O-rt*uPUv<=TMqlzmyxhM#aILLPPgS&IfXl6z#=9Vi>Jz{8}0w5qUX*WBw+EQFR==XBlr=E?bb}_d`N!*Of"
+            "Ay7&cPkc+n5E?ek^M5LW#a73U@R2K{Jscn}XdzEmsjX)c&gu$@R0LZ9i0z)UTYw{$;*LXdWq{bEs9d$XLzk~aV3i(vL|jVz>Jj^s_igT<F$%B*"
+            "Y|0IAoH<Xk7bIq}Mz~r8_}2Z4$l;4YD7|e;9<vGx#8~0kn6&ZEpG-avMss$7v~>X+PrTD>LyZX790^4trP)<p{=F!iyp-l4{^;$g^v(1tF)(vs"
+            ">#b|B53n!YlNB`wC3$4{irAPJd7LY$U|5ke(VI0c9>!cPc&Qd4>nx^W4))wOi<~$3+8s4w^IU?@h%dNhuZ!SbM*6hk7fb#Z4-1)MMPalBKHHB!"
+            "{^z%<jz~K2zleYEPvpvtU=WXasR$EMeljmM$9I>0;dxn3eqkGzlRgU}Y({ykv2zfo5U}IcTTwmiE-xnt_$A7Uf?Xx=rtY?%I)nw`DS~ctY_cc8"
+            "rq{*2;_}H_Mb=UMdd#Gvng0{_2KGBI`2}C3{BaRF%vS>b&2VLKq3Li(oGTVq1Zg{NkUnt#Z5x;BAdY*x27K#*v1p3q3#rH+Uj%Z}Dd${UF;9_n"
+            "fzJb9rw||s3N4?3G`K9v@d0Rw+*=?hm)Ed*u`4gZk0l=nsrT#1C*O)hH4(6wDL#TwDIsm7^x>V9VKxHe6F!>>zim>Kh)-@>((&ZSN!?X>M5Pb0"
+            "z{CY&3fdCrc<KPd6k-MQnSF1E+rruj-G_RwE6=OP1^ctDEUIF(XtK;s@{*bN3tw-lhM$E(<^Y4dV2?i)`daLXGtaCYt*v-OzA9fX=0EH?JZwjH"
+            "wJhBi=)BoHo;hB3>Yiqz+Tl?UA!<?vaS=eEfgqYUsw<q#wBm1A^F`%5Z7T0GlPO>sgJehWd|&7g5PGo0sW@+Bfp4R0(T*WZ0JAOzaUp*UT$lYy"
+            "hk{xZJ2Q3=5JuSRAh-xmHGAdLKIMf{gZ<A$zpZVr@;P3iqBOB8h$Bb-q8&QBsYgfFPeD05(}vCAN#ni?Eg}(!>?)6QJ^FLvEe&8k>v567%Ccr$"
+            "ormpMJQMP*g=gFyY5nALa5jq^QcKktG3GCAJxkk@*Z&-7x}EkS>(p!k&R};ihGs}McBp@FLxi4Wei-?qH7c+w2*ljZ=@CWxAu3!v*Xh12{v2Ti"
+            ";M_MYso+IVLB=SGmNP8IB%BRd>}p@}_-1A;X;&?3amrdDL11T=kkJ4Eb2ZGdtst=T+eSSV)RBL++hyg)gZa?pS%H#*uH}<5)8y&#tivR+HgXY%"
+            "r)8oQqJb)2*4`Ge;$_Rvi{Sbzzq&V04sv2q*#r6k0#YFEc}t87Ng>^573}R1B@qh;Z%fS0h$_QH0_}iU0fAg)j5I4H29+KsF85C$Tkc-%@gp{!"
+            "EPhH20OofF4oV02>U%;*h{3Aa#EV7&v80_G;5eQ`5`pq>3OiqXS8->(iUxAa7~ZH%L=q(sjGw1DP2qO?ms@%-1>&DQRaqq<>-0{N*_kfwr1aW9"
+            "PHr-XIEgc3=V2e+J-yX2z-NEjlI#TeP9Z)QqYET<jPL4Poto_rjgblK(O~z9j!*<&&{2`bL)<$Z^elNpNW`6cwSzY%0-gMh6yZ_VRs3d}x)Cft"
+            "g2gCe(~mGo!97lFUh0X5cdfA7=%_e0mdX><1mNGcFrBHGIEQnx^s;%26FgOJYCARHNrA4YYpg&_*uT^}B?LewFeo##sSpP*vMm#6!YL(U6PDCl"
+            "9v_q&0@ak^-bg}QoXrM67CES*j7Gay-6|rHIlJ4`SrEkj7Byo4vb}RIm`30)2Pz|H^lHxuw{u!_(VaydK29<r6(2=5_UW(}qQtNfh5Sn5i9HFZ"
+            "_X_9BD;1cHYKHq2h25}qVX*BbCW>QKj2Q5GlJPS~Qv!MA&mfCGi1~S!<Vmp8{mG4~gXe}ZTHt{{+${@a>#!0Zk>~7+;aLT+V3utt+g(u<TvK%x"
+            "0aCp4k3atY4Je9iZ*N<I@m<3J|Gcbh2*CCm?QhV4K=uJzS`aQo*k$lcqZpX+%eHJco!K_Cp6f~;cJwX~{zxocWz&gh>t<<|Tj|qW?Q%w1r!@fT"
+            "w)b2+0rH`ctGH-IENJ_LO;?&*_QxPk*1WmFWR`1f;7Cu0x2o|^cJEM-K>U$O0PPxM#M7daGm8FERE%>Ipnf36j}PpLLyZtGblF+>%FU|~h~>I)"
+            "T9S}=uUeq9?97N0l6Np_;}8&X+n_sngs+TPY(lg!!G*Bxk4Qz3t0Q7zz8}Yl6$2SWoEH{3!og|^EaIE}PXw~Dpl>I~40lxUjI9ocT&py;>v@-f"
+            "wT#>bt;m^6-bgDw)Em?Qw4Gpg^5E+v+K+|p?Kq;omsyOX?;w2w$W1=i5%CrFBZ`XMIPGK|waOj}RXf3bi#_-5aYi_ell3W45s`UlA;NNp;Jt@c"
+            "0zsB2Uu=Prmd4_M!^yo9+10)rh2(=1Jw5oIQ5t~1WQ`+vwON~}c*$czJ&yHV2T$!e+m05S?kmNY-TcaqwZ#2@iQ;?#m+63a65lSQ;yU}xQ7eEw"
+            "G{!KsV%i`wtzvaEFx>+V7f6Se;<7-ZvKyjqmalrJO!RqYsiZJYy=f1~U>DWWoJW&r+8rrILtJ2qIg76`IWdOqa!O1(goStxfB?<1*w=i~6wK*t"
+            "zWV0wke4qy2H^;}Z_i>p|7vI2p9tHlS^?@4ys5`$t5>X>TB7h&vH}<yPq{j^7UA__K4C-4=aHBdE|(e)nN0KmhLN~gJmQ@(PVqv#X@RH+;$u>*"
+            "ID72@!6*AyJlo^O5nSOM^1w)jj?071=|1z8h!wl!(T-+j70vOX!^z$Uh&v0N*2(z%0Vs+DB(QxG6EmVsTc5d?0Ko#0@4c_Kg`6zAVoM<GC>fQc"
+            "!#1_0Y#R%$wgA1oicU*)&#<8-6W}h;>%@H6DO!U%oJo!bp9%a^5dziZ!<VFkDz{NFAA17ir&jJ*)S9Y2!luK#Kj6X5BaErEf@dpQnHOXXu-$A`"
+            "70gpxR#f0O%jv$b<U6TA-Ci$G=kpQwhJh)}Z559jkZF|I{Y{oHx^j<JR<amLX`GD06(dt&)avZ;zFW|Xz1Qk?9qg=1A!qkXe0CCqQ9}fT#&h}!"
+            "udX*L%H0q=FCUmGjF#;zr+|sE)$Ser1Pr5ylBXQie0)|k2Y_nal=En(bhcD!M|^$EfS=NZ7N3*de=M=0Z_JVhl$+<=A+9FojeA?^Z_^FyU?Eva"
+            "Y5}(TqCXv#0%hw-MA%jp-|8x+`a3j6z)Ne5s`imDbf`8|2Z0M5DOs>!w{1wKiy2FEu>)F(HcOONkQKcwtaP_e7K^WBu5-CA_*qcD3e!m9k%?`4"
+            "V~T~I*GbXvB4=zU&+@5=f<dJ?8Yz~ADxfqyP&@nrS`qU(f#Z#vAPAsnch`P)cDW)T^b9EgLaPzVl~~Y=F<*;mKu~lmH>XD2PB%%1J-;3RdOL-1"
+            "G|~b1q*_=HH_N4W>;^3nYMEXxRCF%8oENIDMP1*{cL9+dYy#{k2Eh(YRy0%1FgL$4o4N3Lur)|?!leclCz}X8?(>^`eqxXVt9$ITe+<Ax%wF4a"
+            "*(arSgC$1G*^3RDXQ1~Wr+X%NB0zFvpMPY>EX$n%WFhk)LgN>*+F7H&ytN&U<a?6;4G=Hi_+&RSvZL1z*zT&H5xgPeMKo%GkV`bg>`PHuk~JVT"
+            "kJ^T?U;d|_|GI<7BxnEu&sj@!8a6o)s}~YacFxh^Iz9Vs>td^l7SvZ@5&g|3<T3|5>QTKh_~jQ&EtL)a`0KZ`w!%unDf?RBMJ(mMjtJg#kFWq_"
+            "NQ3|gYlb<lwm~emAK7zizdK@$H`d&%ie-}u&|rwe=L!BqDoOJ3%2a@yEo3}+2vZ%^<_x~dte|kt>>(6+9TDB>*<V3U2v`iEJ~}<vGOcXy>D>Kw"
+            "b(Bj7pe37XE_&WMpf`$$-Hodv9(;t=38n`+&0y^vWp~cKn{zYfeJ*Tw=916(1$0xr=;l<Hrr>a6HwcY^2~r^<JlKB94$IKL5%jaAMz}yD<uEAo"
+            "QWHIEA*91jzLOFk#FKaL4V1P3)(H#}@_umaFE_F;@!E;r2rvIu)?ve`UddhRmdWju>GjIykzW7+u}9gYM2v!aQ+1Xr!*LP3dx$h!Mq7*-COK~%"
+            "Y3*+`gWrj7&jwhMwMj-T^lq#T^R7utvc<MQWymiWYL;5qho@XfhjT>G$Yj|z$HSsh+gk6dyMrbqK^uxJT^gYkVa6OK3_!$8J(bOI?cyC>sw*2@"
+            "#WhZBzp^J7yES*}$!#hb&Ko$qU+h~wR}d04OS})6VF%+g3pU=g5)3Rz^KT?n-V$ErzJ(VP{p*3dwADPh3Ct)a=`<X~O%Yi{XZul)fMgte<Ylg-"
+            "$d6xD^x=Ab#YBMh0Vo5Oje-Kqk_rmiB_E*Vo_xfwK&};G`;&x#)G@=Mo&#GWPZ@PlSjp4@-GqCWA|tkCRO|ykd|-_Oq?OpCC&qr|=No0e5o7^-"
+            "6IccEc<0=wuC*ugJAqr4@szisLSt{vM*W|n8%}B=+1wTL>F6*C{-THqg$q2)rn^wq3JV>s!Fdtf2|5Es$KlK+CfaI{&}_?~9|)Q0#Y((uPFPGw"
+            "u?phY_T^NP)|4(vGDCup@NU(4+tGkQpm+@UiuCOW{tm`0Xd5Br0yi#v0B0sW)iKOYiPoa=IMJ|*<Y5If(_%4usEwdX*l@p&L}&cW(=$jXhE~?O"
+            "E#^zZ=$V*{$V6vzEd;L@)S<x&Uf4@PYL(hnW?DH$DF6?EOE5@b0Iy=Ktd`2Mi=UlVxuf^RULrO8jAnCDQXiZ6kCqqV%K4QB+t4$cVvEu!Y+I5m"
+            "?J$HJf5NldZXp6?y3)5mm5a=({L>+pt<s6TS(6b>8eutoniy=jysewgh(h%X%`>jT)Dx+)$8r*28CwDalDb@&m`>y+?b2ESNmGDcWPsOgy_Q5I"
+            "R#KF`y!UpV0J!xIt8@pOfe*EdDaNq%I@a)J;<^KHf$zYg%^3@Iv7m{NOZDR3lMuFrb!F+Cc*^!u*6^7?^VMpe8cp|<ehJ56b~d2lZuhdN*R|sL"
+            "P;;tR(TM_!_G()dT1p9oeHioVIf{x$bMngloY4tc%Hdrx1V)z7xGxKv<d*nUXct?TAd~3bY@q_p#^L_(k3mR2kDOOG6Y7%Plwygri6?|EXsvV)"
+            "U$Wbhnh#R4Efi2R9O8it73}8{h$6$liMFSA-KzowyMo%%qQ*(k9FU;n@gTY|BQfptn;^c3sXeB=tC3MsHPj2p%-ey8_2@(p4HqlSuzv_VwMqw>"
+            "^m+0}coNWzS{Q7#AK{wu0TUY4*yXXJF|12M1SKP;R%Sg}h0$P$u1Qd=c@sRCV-c}Zy|1)&W{@+9$ax{Ah`hzJNj0=Jf7zHXluKAB*@gUt`)_CA"
+            "WKYvv2&NGp9Jtxl#_BcOhMkgu?frSqj>Fo#n~ae8QoXv!F5W~&6;@Z-I(Wjg!j>1wnKgZc%Ml*6dZP2IYlS^h%0M|Uwqq&gVDVMgkWxUqFUqSS"
+            "rS07>D(PXviV!y%haq@8Hc;lomKM-D02~zXl7%%R+0Y>Hfry9i6@d>~kd14=j(~~%@anFe)x+qmWkrNk7iwd%=tGu?Y_9y+sU$Ns@i_x=WE0fo"
+            "B$~Q?>cz6=$a5_BL`GCW?c1yUw*Y84*k<CP=BH&uD4oaG;4eD?K_!lZ*N^9=rWb#BY#<Xg%d9YXAV{acgF_{i0DO?HQAG0HUBtVuoW+g7BZGlu"
+            "r~`yib-E|Xs1_ASYVM*!!HZ%@BY4jivVu7W*Q~JhLI~;Mx_Z;3-=luNr&_SlX@fWh3DMKr$_`dAczRR?wx_sK3x^HZCy{s3KUNj$-YskK_CC~C"
+            "-|i{x4lS%ltHB-~WRkzt&wn_d@bE5cFUN+ndi#~j=`rkMz>XBsp+Invr6favrP?wDZgjJ}W_yUFc+H+9U19~~!+5lZ)>smt^0k=58Q4}mpi*Q("
+            "IkwRlAAkgyGNQ%R_HRSz;BWb?*f;Y;I{`CD!ebBfh*%h8jVx+FQf+@Q0eMnr4EtAZ4OJtgCRp>y?Nvm~*k`8esUn7foqEZ<ZDFiz8d_5e>8n?V"
+            "tHUc~df%|XO`#z2pduTNDS`Lh62tvXb))D2qEqDEJrKmB86v+#DvxI#76~#a$*0}~wY8|C7Fka%1kFo$Y6m+Z$zJ7?+148|*q1WuH_lV~@yDOP"
+            "d&wZ4>JLJSSzDr|PVZiuWOh{%nWMe)?z#b;ZezMxtHg4X7hD8QOyLZ7W$I{HnUfk&=)KfD1aJ}Tm(<(7cI$+mK6XVV(h}J91l)IXt3+**rRDLE"
+            "IU$G2V(lcy|46QwbFw*njm6ajnvE1kswuSyvQ%+F-hL<F!_Jb~=xi6z<&|{`_9!?fzU5<Zz${>Gq0t0G6J9yNO*T(LQm#0Hl%0SJ>Fq1*6zf)q"
+            "!w`d%pgaRPmNJEdAe(4FPAyaqJ{piIkAbj@aZynhZh@c+wl}*$SG3ug*#h`>DXoQ9>;kilVPRXP3yZ)Qb~Gz!i6M!t2!;hykrD4ihl&i!t{PHL"
+            "sHH(Cl=ORhSQ7)XO9CHJS}#jvtDKs_fmf_Cp!<BK2m|W1g=NMuGZ(mN_i*!#nR>%FtFTNe%xn%sZ*=fZ<~;M2A4R?K_BBmpZ65>6ivanK1hp)9"
+            "d?`|5FP^Me+q*Otl2`q4;&%0{T7rRYjVw<J+__!~o^hLw@v!vrN@KQr2@9JV*Z9-EEEYMf;P|iX|K(F)pBhPSE~f^=NtF-_H`i_$B?l>h;}g8X"
+            "{2eReW;W=+>RB++YJtQi6|Ft%hmk2t>=)osOAXWtYi1FoRGbuxP76(<Z4onrbJHKAxG0r~#`Y{WfnSW(ii{%AKsAX>cN=ijsbU}Q4M{Wgyy*zu"
+            "t$5I(91@v=qy>3JG?VJ`A^tx(G$k<yj~2G-#}M4m);2h>xC}~WbfKzpQmV}>WLK2<p5nNPr}2xu=Nn~6aVY6~$@54$mV`*C<sha91>WeD5Jr6E"
+            ")jUcUNJ;~FBe*IkeIPnMf!-FX9y#fQS{3O259PLuZY9}_YDaz{G)mu32y5#SN;DmQn|yAlcZDP&FQuG<(9pTUXS#G`26oLqGsjtkiDW0<5=nEZ"
+            "pmcNn)TwXp+&2uAOx=Skht<W3X0zCgy8tOd0ufB{GYl0e4e_5dz1ZoFy1ji6lr5uoeK&Z74M7kM-l0G+t4&R!%p^s?<Wb5a(cW1~j*fC>55s)2"
+            "esx#+Z1Fx#L?hbi%{YP_Wp7{^oD^oDSO6iRn{T`8rE9M;S;c8NSsX_f^iJaF_%@3*<E1FKcIniFT*M7jcPNg{_z?wQ+d+%h`~bPX_dl=%x21?m"
+            "3|nFB!N6Vx;Cy{gjCS!hx$jN0X;Y44*~uDO=MlPj_KS3U(0Oe63yU`D>2{kYHY3Wq{6QWFO@Y>|Aox;3v(awKi2(VtDEP8mzk2~#K?o9{riy$<"
+            "GE`SnBV$WR|3-rea-m_4;0K}G3n89#xRcZyEr?*8_vFd3?@dR5iK>Laz}=|)Eu=^yqN7gmuwQLbW$;NS>Kp_Msi(8986;0|gJ(+~yZH@CY!nri"
+            "C=rd5j4H1;UpKjGcJ#n8VDgM4VYF04Q!>PC^z;V}aEm}fkv6u3V$?~PzV}Fm<yrgNlYws8{-AtX3gP??U_lP;68F2RAvRFM?Ns}Pc@JVeqXn@{"
+            "hiYp$?EdL)M%cx&K8zmYMx5Nsd=gbaCB)(-im*V^L!BlxdXrlAc~;53#TKumF50oSonTJROanj&3g@z^l;I@1!=j_}tRP93vC20MSW)6@sMw=c"
+            "%2cjN9ZIr|fyPUPp;BN1zhc)onIKM4xMt~En-Dh<<;6~Aw-SBfi|T^FJlM8zqT>IhQuUCC(1XBRp<E$l3bwml_0t(jp#KgbUmto#EuRP_OL&+S"
+            "Ygf*)_+iJ+M$hO<UICrm(mIM*bdl3r*?5TW1?$1yj(ABzLoEzQ&?u02I3v;JB&msH>5K(2mE9=xT{)rPT~)+kDqwG70XPi93vmX%Kp|6X?ibY<"
+            "T%7*$$S|I*1zd1byu9sCf4qBAdSN;G4sI_3nRnN(7VY&XRg4EqM*(5DWHd}XYvqz|Oouubl}EUQOQW~x?Av}hp(h{}@`p4t9%tUzlBV~W$Wfdl"
+            "_KRn&$jmZGHxh15Ur^Q&k6wb2&MASQF*<jVD&jtuI->G}=e)2g3nKler-G3Qx60+cqC@?z`>mo7EV~dcRF2p|O2(1B;}mz7;w!c3XXtRFLf~Ci"
+            "S5qc=+Z8q)UNnmIdbKdwPrLY{C{0*+3sFI}E>)V4Gdx+Zp!aF<?apelvQxkTYO}{iz4HDB_;_l90doz&#fo%$YH<pV+=Qf@uAND`W4XHx`HMdZ"
+            "ih(4EO$gxF911k4US`wB?hQ+_9hDOkT(9ko!ah~j@o*@$C=Vmbz$};n{N6sD8KP>y#;DATM#e-cARQGMfjE?CXJjic;x4u2jg738r27mUl)RVY"
+            "cy}|xEYMV;&Vf!Z0sMA}N7Zhjil&(s3850kv8}ySbR<Ka-kuh9iO4ZG?*?Bl?)TP0+16uxeUhE6_t-h~;ikvzH$(LuCGq@50&@4QB~}2aVvh<o"
+            "sD>XDw6!TJ9#&IEZQXRXW*Z<7mbB2a3~UBn8n*i9tGk9=U|`Vdazu|7RNHkCFX3q$izWq~2PL_n7ghVuu3`WOy@_x}F%i&vdqIiaqSqgP{P7#1"
+            "<`ulvyY<sbEsK4D3$v^N%X3!Q3a{l6AaX8j-v3p)ICgeiEvAv!8Fr542q4VwqY9vNu2<|*k4IvgA|rDe$qbF~B;YiKXL5jH6g4#Ojo(XX;c~TZ"
+            "F|bu0Lp&(O-{^!lJjah9k@z^h_rH>XB*iWs1Q%}sO_tJbOGih^I8Pl~tD_9NtDbyBY#Fhm`}RN<01tx48c%iz14BP!7*R52pO-ylbPeyLm+w_h"
+            "+nb;>>d2c%=&l8=&YqP8WdN#Zzrr`DM_#Yuc7Q6*U{FieSP%N-rQ&Y+9VKHNbwUe>GH4ZGNViIr>4mdF@RhYrY9%ywswfc>0JK-lq4i)K;VWsW"
+            "K`@gDbvW$Lj}B>1i=a&IVarkZK(Ue7ZUtVzhEj72MHk8|nwOxuS)_o8s!gg!09>R<kFCw4X@vcvzBXCI=s0fu#>|DBuyq5v6p~RKp*o|gAE={n"
+            "v#{UMvO@3^H;w`68X<u9cL2(QhoJNVPPBFitgq6za|ny`*3Y}P=A0bI)1%iP*xCnz9s^5qj%`2n`IRM6i#I%*hA=ufK|H7&M<E$XLDm+unu`V{"
+            "2`W8JTC1>*VZP~|%?SXO+q%$$9)OLoAjD+}(W{ZY&t!0ua2Ei3B_~DbGAOkJz{vp>k|7c+alSvA>YA@+ywSK_wkN6t&KBAKhu*r;b>L86Y6?Ts"
+            "tR;-kKm-ek!$zCn&=z`0XIz;K1ls?W3N|E>S=j(S=LJ%YloH*+Mf=F6r2Qt&i+O<Uw0m5LDAEi~emoK_uWc!_&r73<Fm7xX-8B;KNWpQ~79#lH"
+            "oUNd1o>ICF=i5iI=y=bZV*w#p!0+fpFCgp}ntQcPF<csiIR`<M$&2pqjzm+a%LPh{O0!Lb1bS{s_)2ybFFx9OP90_dfUXkzvjww#?(Xi)zA}#("
+            "!oUN*#BU9@l%yx^Aw4)hBB2xvSzu_bvK%@CUbLfKNGINs!^!mFoKeCAuv^N3CkMp<#QU!2Q(20+neKS$YE(GU=-2w>3Fw(+Sm<Q~*t+tq?@HK<"
+            "PaabBtbBvUNaUbEF+MwQJlTR@TnB@+AVgezrblaovOr{`$v@CQ02Q$lwO3ana8YL>Tahz$ZfP@f1|kp_$z=nO%A93Ep#?M=j@~XFXld!X{E<34"
+            "h6Mzd$n0~^8Z>ywSZ9_F%vvHEAFGVB3#?c=&rvAH*o|VgU5er&G&iCILgqL}O1$+{UZP#@IkZ8@Cbf)j#wUKFwY7kKIWdk4m1ywo)_jgqsd94t"
+            "_Td4G9*+LdCfIa$TQj5OlN0_-ye_r$oZNAW{DVBsrb*O(a*q}zpv_<fsPkhKrOS2AV0tMVppXnj(lbBfKnW96qB#T1^T^AaO)ouCh&&3l0n5j1"
+            "tBYaXqkvd0P@T|67O6e}L$6nuLIL$LJfW{#2cTOo^I{!B%Ll8SK^l=Wn)d*VYnBl%qleu!pO;bMV}S^i%mDxtQgje#pk@ny91l0Z)ZA$=TzoAw"
+            "ZUQSXq@lwLKGJEC<O3}9M=cjw(_;j(V_Db%2usDbZnn@3nGH|)6Zib~!76P2M6BqP5g)sz9YbXr8EqB~S&zM>@7cx%D6$(-9oq=`aSwab81bJr"
+            "xWvhSX!cVC@6|zXQ~NH#{t;+Bx;-xm1;T>LlDGi(lo9#vt!dE`kXLW=;ax6`m3hxku&pR@=u=}Lj>R@nhVYG@uuH(}B+YEjg*xD=Y`24kt~Pcm"
+            "QWbrD+o>r%8;~P+)}kpvCx<_g7>LRSdrKKfhU*P`FQuwA_<$Pk-1Tu9QDl8H<QC=)vp{imZKu1L3Wy-bGu^6UwD75gbBzGT)`j3{9B5}_O{Kdv"
+            "=4KLbl0{DFI<bVdBM^l>AsP{oGket4JnUM@lz~ns$8SmGd_y6QRVk+!>uEPUZ@-~l;+va{&*ntqyVf|NpHvbS-a|(MsC^weN%W(ZeYTMUBxfA0"
+            "JGY6=cn9j?vnBYVwZPcFBM?G+lEZpCdgg$M11_KnA8j|hfeb#Y%nF);UgS)?U1xF3;e6&MVhoPU>@vad?mnJn6uBSg0J1W*J!X!HviCzcH|K?O"
+            "XXG;m3Gvz4Jz78~<>sD30jxQOlkU!}5L!id4Z9fC*v*M6e9+X99x3wB3m0xI6cyvmaF~%uUHX^mCCKYg`%ioR(j1kQUR1IhL%Lf}&n8L^rAE1u"
+            "LFqj*;k(_~V_7@5>`p$Z=}B04WO_rHPSVZtL@;r1A@`7+(AR&{@K8Uv9Ev>4)Ed#HJK=f0nUKp{DTy5I>zl2Vgcj9JihSU@Uhr>+V^p#m(1!9?"
+            "SL56;-1Nv0O`uKJX7_;tYRF_J3BEDrk#VRK+~66%6gb+uJt<lcUSc4-A}#a9{c<8QC?&ST7Ii3Gtg&&z%~gLvk+J~OF0t2K!%1~D!fMpf*!2UK"
+            "BVs8JTIJLy0jf|Xs=jfk3f#gwqe3AG?y(}l1VjyPt<(TRv8;n3kI!NY<Qb!GqbX_{r-HncGaXOqDA+D|x^^Vdh;hW|nF<wWTXBSUJv0eyzf$%C"
+            "4MV^I&@6=BG6btmS-8i&33$4i8k_B8!I$wXtkm<xp+>%k30>0}9>`Nil-OsX@Ze8&iQ~l3egCxOwU0$@5NT_qvM(n<a)RmI7Td<S$Pw<|T}~|{"
+            "?QAw7W=TM5oEI33UJcQ)Te8KC8~ML16iG>;3BHpnAG+@?c$`adOEmkg9~&69Ly%ZC<jsTR?*h}41P(mE-Ym_)q2hEdj+Ck}o(Qx?fvJP0VZt$c"
+            "l%;$PR<TK{poJC<WY~BA@T{Ctp<YFyp*#}~x3h{!+m?(^Nw&Sa@;)MDme1~&nLA`Wz2qu@pifM|12^759cFepEItTF)ql1O_l}SB8mr*+KcbyO"
+            "%-xXLmeybmZIq9!kG&RA5^9%sVKI&`>`H2#(4BA))>J1>{{VMlrnZLv+d0*)aiwCTvLLq|oeoZMq+8dC`@<Qh3+XeK?RF?!h}JzM2RJ_stW**E"
+            "|H`Mn1z1YIK~6bJ2o%n)^&|nXBT(3h6y1Z)@zqS(L_>Vs^nLv_9re?+lEfM8<sWxEcxhWO##$o|?y>GZHpQ`VpIPaWdDJzOOxyKJv}JIw<bh5|"
+            "p2X)5)Y)5oXca+G$a_*PiNSf%cNvG$2%u~x=A=Y)noiKsAavSB*L{)m`=V&e%VI0rRvXTAK(`)<rRosi&|R<DU~XI=IZ9KT%O_#=k^8b|Rd1Nh"
+            "UQD*h(9;baK-euP58?^+t%?3#Mbu!uP1B4O(#4S&^aNy^t)lBj`3g*_Od@o3>B?Sc_io*on$Ryq+PuEJG<mNzm9oY*0ntaXwnh#AKB+?ZjY*<i"
+            "gWM*4E1x3Nmi#dku{9bPbO?J`8skeyvjHTp<i^5t{AM}s;QEF5P1AeG88WwA$$_WlAK+9e`H+06UF6^p$tEB=fZmCs3bMAh<)YdG2e-ga04QX1"
+            "L2}|9!jC`x`*(PWVanLpD<D3h2&p$Ya-{M#jblV33#x7V2-jp8Sz;JGU<i?gaW6$vpJ|Mmy$VHV7j8zGr15?1wfH`<o|%4#LM3Q<;FJPX+4E`l"
+            "f%^IcDSRk!?Vz$hQD!^HAEygiG)Zilyc>d|GdFKvZ8zj*t|hd5jGRr2Xhc)O>`@W<Q5s|Q1(<3xHS0&>!~M$^C1}gkONI#0shcF_Y5>yjjf6PV"
+            "!MOD^&!FP00<7HC*bWq+WDDH^#06x%pZNhk;zG~#aJC++c!-pb?~^%h#mkojvo?uooh;aY$O9yXUfy2f4ogsv_tYF0`D?3-PO_6g8;)ZkI5=CD"
+            "3zB6F-5eem+QipSBM>PdBvg}G*paIFBF`O2e&xJm4sljfNJS2asA?b2_ySbGs9!L_44{Y-6WId4{;-S>;J~DjS;fQqtY%;IIgPpYcKG9z?H}3G"
+            "j}Y#9basJ5M^KNN?1+G#OmLsJ+n(Y+0V*Ng&8N9#s#|m$;}CV|Df12=)Gf66s%URBJKa<tHFfFm>5Y0yWVkdvD>XNug2*CF26;&%(y1sol&_B0"
+            "UeR-hDhb82z^dWAO?0MnfbD<=C4Ecy^GUuAcm<{VX;vO3Xtd=5ea2$Lh}ez4HQ&g`>Y;a`=aJ}dntU?_9LnZm$#=QYY`3>2XtenQqK<64<E&u<"
+            "rRGu~^$x~MT9`Sb`5MgJjrzT2*q>bSK}xtwbSf_{5^SkJHKvVd;_BJPx2|P-I4ry{M3j{;<hZrQua9Qo>I%lKw-bzcZG5NrjVy5b09h1^&sOUQ"
+            "{&)~)p$-;kxA`{GW(6T{q~bA>3X99ox_5EJ80jGZG&PRW`GP`Ykk@cHD!^0lEl{nwNXfpSl404)d=E68nK^f_Id|BdGnB1uQwGSnvw>1wrFM+a"
+            "U~rE@mT+pFDC7{RKN2n~)Azl44%7h1=@%-716}JA8_+0gp#EGGtXMEV>kxsR!$=G>FuQDNHv$>+4y0P$lPyW_7RKIqnxjvoqQna%9LCBRVuA#d"
+            "nzsvOO}?mX*WK8Sx|A#RLNW8m^>R7d4&N*y2U9WLY}X}Hmwfj|{gcg;?8@al50oxx+o^!mm^nW2P#MKH+VIWR5i!H!!VXRQZw>){pmp%jn1X{t"
+            "l@CQ3H?+3+v{SRtb0*CS;UE;JVS;`59cS7=slCt=k0gJihmtdw8?EWg6Nq<#R+$QPjfEj)=^`38!&#=lSQc7g>VbHrxgMOjVJ7)qJ5eNFsJVv$"
+            "Z9U9vSwoXh{6{tdJEX3z&r*HPN7KUUv+ZIF2J!#Fh@nHL!_=nLOV6fBw7Sy8+8U0U%*i9+5P7CPfsO)UPWE4$Awu6Z+ykI|bYOErdRk^sbyE2k"
+            "KsvPqJ#)tYcyU1^b)rhlglv<VF|V|H+R9cMu>bK^W?Zfya;6)Y;7TNQ`$pz+A@2Hd0UxRVrPW;b=l@qtbIdl}EjOT5J0HVg>sCKPU3o_=ci7J_"
+            "m1*}P5va1WnortwYk0a5zPz@<2pac=t^!Urwg(4FVXM@R=~KwN;{%kL4@9Rl`Tx|&wnEBWjNE%kP}hlUaLm#~2Y@3+^v$)pqWF|Fk8FD3xD780"
+            "kp~^IQCSTHYy)<VB8W-b)=xW|P`sUndzkFhz%jmfAq`!)2?2!5l_hc026hO9361JAN*4C~Ha7x)a`8dTO=FQzlMSItahbt5#04q}A4kO*i!|Ni"
+            "ZRxzN#Z2C>*3i<pJ;@>Fxk)g#glzo6(3>ag6zk?O@dOqsr@2_}gR(Z2{75?U#yPzLoSvxO04;o_iqEw6s%UBZwo&6tbe%mBbIH_?V5LQJQ7LlH"
+            "=EyA!=(<+>m{iWUBQPD(w4NJsd3Y_00Ebj#E^p|A)mXpr8`q{K1JSsaqfhAjYh%_vy*@tp!^QL7uCNQt*sdvGnvdbLq^H&S%VBkm0~h)F%z;tA"
+            "M#FDlx~TdC`nQuI6$Bt=AZpGw+7~S^a7vd@V?xHR6AP=weWj}a9&$m#mg=C?L4Y5J`VyrNn4OEfrq(l+y`9EXZmHywx9yD`UXl4DFm$RD&`AVi"
+            "Oy6z8KQZ0s=upNDoC!K=PNjz1RfXsSdQ67uH4S%6NWfL^{yv)ocK2!<vkg1|ui>iRG1p7&XUyWoj;Ce%_U)BAd-k?_(K+{6IZue}C`b{#Iv*49"
+            "WE8Z7N0Kz`Ier(#yG7V?Q_1LVZR)j><pwmfqv9_0H(5Kc8h*StB^^4N&BvUj);97PGtx?MfIklkGQu$Kz%TMVcX{DZY*%_|yJxL8GE|#%`$f4J"
+            "w-$^ACvF>`Ee<A&MeQ>>!Y^H(OAQKhG%E<qw7bw%Z<efp9{DIQb_BgJ2*n~k7k%Y4mzNay#BQw9*1aRt2teh)p$`<(f$m;lXs`=rM)pZlxB2Kr"
+            "AN^<B;t{DCidrJtWk&+deJpGN{x<mLR>ZUAfAZ@s<2+Hn9eM$?>&1dQeR*5($_}oiIizlZR^rP`ThV(ssoN*!8TdZAtijEpuTr?<ggaq6DylMT"
+            "Z{wlbmT&=X37dUO;WzI*(iUm6<IV2HCg0|B$|cDpWGL@Xm0R7@zZ30GYqp@C1P~l-rogGGu4atB3ZHJTpS)d>1%vOko!I;7-&+;syyw1<u-hOb"
+            "Z(>H^X4Yz<WRRu?EJVB7)ZsJ!iVM6mEVwy_toaa9dV&z3hluWhI3}p+HTX|<y5V(!vJPvFXI@%YnqDBO?CP?0tRuZZlzq`{znGTPj*J1#w$8f>"
+            "CTJQw*c#NcA(W$<cg<0YjfI8h+2_80gMejG@oe7@jt^*Bk;gX%Jv=G3;N?gWBbsT7Bo>Y6U{lJEVl-0zRWd&57q<D_Jt{mbs3Vv;hJQnnYT{HQ"
+            "EfWfTWXSAY^W<XBL5qV0zcn@uVUJf9^yX^Ff;m&L)1&}_mjA}w0l_tWQVW@>R^Pwl1a87#_gs;8_(YKLsy>VKK%j_74M`wK@4~3TI{D(xic^aL"
+            "eS~S72BsP1wh^+MGn9z!Z;_Dv`h_+|@W%fEdpAI35c;zS**MKv>P#B&J|)gwzgP_Pb|9yGo_B%eTF5uDFcBO;ViFuBD$Ax_wZ?DEtrA;zc!7Jm"
+            "Ix2eo_~SpnLl1dMjk&wf4T<@^fdn5>ODq(G-Zf`pH*p;ve<v3;mbDb()Lh_rx+*4<X8oN$5$t@q^ib`^FtBZE#?ziFn$3&G2Y?w~n}+GGkt!eY"
+            "pD}&wB8E-n2rwX}g|%nzPlVf@>fQF-1j6wL0nzZrlH~DtL9(d1i;zFFZ7PHdg+2<UAh5;JvQ*&FQ2=_XZ;Dm{RhmaMH05r7gQ5K91Sl{SduSXW"
+            "aFnR;ym%)Ahha%P50(VI?%wKokyE&OsNZdBgZ$R=`K{qamC9Qk=?phsM*GZ+T-voea%obY7~@$egPCt(VuGEDt8|dE7*b=mxF7_jfbR)Mj-h_S"
+            "OM>#~`Vtlj+jT;rK>9AH)a1`dNh>p{X+!HZXb%>npje~fy!H@Bs^D;npyi^&%sMr9e9RTT|BPhVP$|oHzeJoD3A&?JEde;}KUm$v=O&^;e7D_i"
+            "5%?aUeJF{v`IJoEi6HVt;`c8+Zm4R(JN`_Bhs*#EL$13W8i34Zb(5<ku5Eg|B1e?sASa&B&SyZQFuS9~J^+9;t9XHLjDeK)Kd7kO&fKCmUXDzt"
+            "Z%udJs|(O4wQkgQ;?<;z-Tdr))(Dt-IH}ml=gHwv5)FbSv|UUMFSb;mc6~wY8~zadoW8rsK65P`gc?ZUS~|8}K2eo=Mk=v9(G%1?^K6Sq)QEDg"
+            "k^L+U1E36E-oKa)YG-%r1VxALyQE{FrAKb0dBM_(Qsz^_w>c@>P0>HRw#3F8)Skyr8JYv(!;TX04t6xyfA7dS(10zw@2dWX`o9iu!S$XmVOXt@"
+            "`MgC=p}xnFiPUnz581VFY$9b~{J=#*22_4I`RcI1IbP_v<Q}%oUq?<IG@q+s8!MN~n?Z?B^P2@{9I~me3Wcr=s#t*o$Rcvkg%l)BbrcHEYG%0F"
+            "{ufEZ$)l`6@jOUE*d<rayQ$DDXB?AsDM8%;=jTmu+1BmcIt9g_(YZaxKCTmITbxZXhA61hh~wRu$;hOae`urJ$xVGqoDMUC%}l*^`iPUg**mp&"
+            "aA`vZ_O%HaV2Asd;*@ndByoLcI`Lf`z4iX!5ngKOu2VZyK0pR&X%~NXkNmR}B}59Xj9koernR~~OZzjej-#5dCN2G~2{Y&fRu@vdl1tw$L`n0g"
+            "vD4AXiRAyd5kEZ7*;LeSl(pQ48xvSsqQ5&st%=8aj|!sarMrWL4YW*zVZS2Dt`zzK;HM$hNdGquuKu>akuKKnJjTXqyu#TkWv#Ej_rFD;1E>{|"
+            "HHV*0oFi^FKC~&=+S`j}tc}z_1W8}tS>9+!(6v&^#HY$o-)27odzO~nM>w!RiWiX`CfKs-a%**Ol7M8x)fXM!b}nD@+fqF8j(VtT^r`XRA+<h0"
+            "D+hy@&7}KqUn={-Zn57E>e;otZ)rM}@Yj_Hn4%h?!31xq6bfB6cpbGw?R)|Q0-4y;<{vI$=Odr6PrZkqTeivUkxfZKDV71o^TL4b0Fj--?kSGh"
+            "Mjw4qggz-SpHXXJ-Uw0^+Us8ow}BhLV258AFGB<YwXucAf-Ha=&gzMSA*rmcfd1sZZp`w9JQY=^SNQg`^O5NkgSD@mIS?j<KO2|F-l~9}+or4E"
+            "lucLY&~c!u#7*H;$w@TzPaSw#!acthflgYn?>1MV-6Ptv&@7Y>vsu*k_t~^&=8x}6^5o+AR$n;05pucgJrveeN9lz(eAl(mzy`P2z62Loh?++~"
+            "Ah@^x*Oe1G&9*a`ne#ycFYWad!M?v<>b(If8~AjJ!d4}V7*)t_sL2OI9(E3n&hye&7*z1Z%QC20i^QfEluO>ed0R7w3;XmIn&rLwHXxwsCoAAk"
+            "G|g6b2m@;%gklNKb8p?>QWCUy^MpqB9N6_;El{u^7@WMNA=H$NAGLjmAxS&l$5}2Mc0PNv)>Rs*NqP^fb2R~7adtNb)KQXp^ZCt_gdJF?bG7)p"
+            "DyjK)ZaxueZ)Ayzv&1Sq=)FCuy=dWZLzO99<}!ze3%vSF5+BOFrh7ax6{?R$9ry7&Ym@PEtM0XckI(>U2q*i;S^1=*R0aTdP#FmQTXuHOf%D6d"
+            "BOx;AS@7(>r7^%svF9&}dy>cr@<1A0vEDb7=5mQk3~Jp9cIF1&zz(z2y%8wFcrR7z(o_kfc3LDYe9&-TpCka(^4cXLHhACf$=R`-<Gy(P>TVj`"
+            "UgoyZWO9%+d~)n_)0_tm(Z*Y%$=l8)h8O~<9}oNQKm?0`5cM|!gOiGOLY4^Yb8627(ZUHc*jbS$m5vbzBIbe$7ybG3<P0iT2ZzqkGy0Sf*yktv"
+            "nQYUtkI)Iag4g8J-+czCvACQ~W5d7}u24y5*t&Xq+{TB8LEsuP-Uhjm{^-{3TLdNB$BRoJVV;lpzUWb?6u{m=@zVKHfa+(A0rS$09VH@6$EaKm"
+            ">fgj**Xk0aE`^DxsDT+*qgkykT9Fsx`0IsG)-tjM!@&UNSJh56Q1~QNFGtU6{Q4k3%jscMUMFcia7=2ehLzAm@_+-G1mH8$#Xj}9P)OmDqxWoH"
+            "uT+vi{oY+WHZbTcb`t}v-35G_95!!f@FC5OVhS2N^}_mZO*fQvL>pPZ68Gvke|kWWNzV8%2R5<{D->S`h@Aqw0v&i(9!9U?Zu)Gve`_Q|XgO+D"
+            "DjahUtw%L6Plx??Q9MYKquq*%+rbTM9_0N(6bECNdfT`lZf!`{pWzFB{MRqgYc`}@fcep{r(H@x4IfURqCg7dYmH7)lF|;dFiahLB#j;OIlx0`"
+            "^epEBFG|IbUlChdQ=8ecd!=ep7zBNkExHY6`V-CvDgYl|`%|0G9>%=1nU!8JIWX)CO>ye{Lh6J~SX4M7j<9*|g!bqjdd{e{pLxb=Lq*c^SJsmj"
+            "P7kH<|8-Y_DAY<J{_wC}`qrcv?q|Yd>ZU`LXjawqh3TJUc?_%$SYC-ekM2-_uN2okZT+3Q4vpPeqG5&86OyDkT*ufk*>4nWra!{YDq}{}0x-x2"
+            "{+Sa2q473wSobEb`gLQK*k+3x2nueTj0s^e!B2;~CSrv)edYI58MRF`M|0EpK#M&|$Z3q?p|FsW{?WKt0asL<-t)J?r`lpsCWezOOZ%aByJ)!O"
+            "ezn$Z3$qGN(^9dYC<<PnC;}1^nh(}MMpEK5M@_iL4oq_HVjQoI0}vo~Yl-;nTSsU71_(QOfOBBB)`@wu2<|aMP*vF$C_1qP7>#la3<?Ck4(MM}"
+            "Mr*`a(RfdgCriUiqW7q2&ShwSc&R_grDhIiF0`5#atcXI&eZr9n4qy*>^5q&XENR~(V=6}vtwrsL;#TG=LfW*(50<rZf5^bq%4w;@70#!1afwS"
+            "kyHpl^Eq?cR8$;CBW)i~F|;pq-ylzUM{MuWHa?hbK-~k?go8^_YSbrt{WXQKKkUEf#ZoDgbu?SpL7G_!YnxV+mG916WHB6U!ZaK+E5Kso*s9Kl"
+            "R}sV_XC@W|9*@Ab!*jFE4YB75XcNK~^5!AMW*HBt^Ja{|heI?W$sq_rg!M`!s+_%&AEL`kWcQnt)iuxp+6M?)HU0@H87NOj=YT8LN_AF9c}ONv"
+            "0^#Svbcgaz@YJDj<3iAJ^KAN_@~W=sZ-WWatv6CX!K|&_t-kDfWgO1Tn3g?A*azKqAOS)w%ueXK`XEpgB@@NsT4M#yMVqGEVB;3YGTBL*ti3jd"
+            "H^+T)_C~re<iYkPY8oiQAbd4<zDdP~<5R`0W(kc$MdPF%hm*6SpnR4y5a2hZ&zN{f$6190#<-mNjNbO7VjE|3VIBeq+IXfK-(lez@hd;`U<X9t"
+            "x>r{q{<wjAW&fjL7Il4%E2Zcsx?wwxRp`}v!g<j?1CkVO*I*Sog+1D*%rV@FWi)UB7#tuu51K=UF1V#d1gh&Rr=s=<6;Ym=KCMozNBJTqOKJ)y"
+            ")J!UyQWhF1)=6To*>50F-+OEb3PNQILklRIgtl}}=d`cT!GGevkqvd3{gmLPM6ctzqTU*$nX&mafv4>!4|>~qxQS#){rz9&yM>^!zl)E0;4i*?"
+            "(x*fo)})ynaBc_i0G~?83=WlG5@Kczg;_cMrp?BDJ1W)!<2E*~tt>;2yRjeSFL25xO^Ye$LyGSXZL?@#w;XSSrjz}sjsH<0WAK_DTAXCzn*dY;"
+            "eVb784FR~A6SPWEJBGZXCX;DQsiKuhf?(9{o;zsgAeAGz3yAb3;zB_+(87@s*IK@flPOqGLRu?wAS$T<W(_^qu3<f9@K51EMO5IxCQu41$8)#w"
+            "G=X}=7;p)jJa=StVKz{d-X%wxx@y4)mMTbvC~fYPfE&puy+xE^yN`yPvQ2hOZw$NX%-MBpd9}}YxXdT`N@i^#+Y<NAp)QNAR`Uw;6H|^+!A{WP"
+            "#sryXM%8SO99o8w*(w1r(wpumV||N9uBN!uJF38hU&5;8GX`XdubcI-1}O$oZ2GQ7&@{2RN39DOMz)eLh*VQ>!xDr!ESg{BQy)Zt=<j%95B=Go"
+            "2t<pn4+vwNes&v3Ulq%_$2fK<8^}Hrrs2pRjqT=kGTZXTmds6A(uZE6Cb73!r*S*ccBo&Gnv^%}5%l(a%Qa>k<x0daT#N`zS^RJz5>b&A9B5Ie"
+            "vY7^Ab!X#jHQDbo{!>9{MHCBC1Se$IPD6l@0Ro7Cq4Uu;6Jv06m=dHy&3Ys!kuqA|Qb&~6jtFJU5|ACU;%3TUxvP++IwqQSJ3~MI_^;nVLj+l%"
+            "Uf9?L1QF>kwDCZu4Z?Z^Mijvm*A3P}F$ME*61qc)Z<BgoyAK}0)Q8|LyqujF2p6L{0=^EC2^U2%(q{?<tJ0dZfSPo(hLi>-haxrXkSQXS7mB(m"
+            "$BM&PSzSOa18MXltx!q^-nPOcPq|PYi;aLQXR2{@*fR_nq8kLYp3zd9XGDICdYmX?7t7CPu_5}r02wYmGN!bscF9Ygc{HL3o8k^gUUeqz;vQPO"
+            "#uxkX2QV>)ZW|elkJ3{?v!E!Aw2#!WeTz7jwpPxVD0Y9hj_ysW-37rp<X2@qC2#)E-h!1N(nmr46)ja9kOvCViaN*3Tuw(74z`_w+{jAk{$^iP"
+            "Mw!8){SMQS4oC-8kB9Ek#$M_@Qu`V1UPX;!UImtnNvcg%9sPo4&QL@rUo|nF7#%4q7vb%O2fJE4wK^}{G>D>%U=ZINunmx2z`Pa}4$ZLfE9)Mt"
+            "@XAXJ7-XjCxp3l_c@h|}S6cDh-{x#v+)WWD=Btp-M(KmoouGXk*lRD%%D{ZEhbJZ^zmo8=aO~ME8u0rrcg$@Pt>_(?ArMZsz10PTa!e7xz{~T^"
+            "wg8f|#sGPd=#Nx`d>}f*NvtBsdFgsgO{$+W)}u5AE-;ZYVL_0QHd}uVs6xXsJ-!{9D?BhX#g6u4L!K~1*DLL&Hc1vp*<twt(Lr=ZXsR72kD=!l"
+            "liRC$BiSw~itrI#z?+qDbG0u0nxqiZrP8x3PKLZ7z-N`!T_hGs8OVj5^lg}jPkn0P)phF_tjWi$gS|+?9`fdjHr@jO4o*J@YeOy=syT80l{=^F"
+            "fotb#4NXc%Vbt<%yq@&kbOKv<nOcE0be;+a4(m9Nh61=JQxKo4wP8e#eYK~%&$*MH68ft4@QY9+We5+-aUVB}uuZcQ!@lPaq)5(#H`LZ9oS|>!"
+            "874Ahp0Gf{4D#pY$)LFP_P);4T|IIL95PXdG=GtNc|2Jv9IQHrg&v!bWXT;l^O%0k$uM2DkEzOSmA(@SnrI#a9=g)s6Zzjq9E;Hx7<rIh&Sszc"
+            "{5DSmQXZ%M*cteWEM5ELAD;&eEtT=r%G7taEyiuQxWlM;70gt?;u^*9;9os*E<CnPh#(@jz=o&HsuwrrR95cquWrU**0hss!toy5O8_3Bt!Vq#"
+            "wsJl>!a1ad=^#PL6KjRD*9yJ;{8kXwp056a6DV5T2FlgUJq$5lNO$ekqN2X>nm&mz`6A*WFKfO11PZ#}nmdGr1DnimA8g~Qt%Qsv&<L^*2fb=s"
+            "B=>XE?IG*r*4?;=EQYxSTI~OC)Bb#p>T!4Hkn>^x9SWp0>V`6-@&;E+dM^}tPS?gp)L<T=x9vJ`GTDU^87cU-U!ljQ_BEvSmzRwhMgh@G=K}p4"
+            "_GkcZxTyGvdj3`W%R+VRW3V?^U|ZBHN;eUu+$rh$f+;%{6f=Z)<1f_6sTu9Da)(KU!S;IJ5#pM=)`SC*8|;39p7a17W{0xn3%gErNBIhh!=V;Q"
+            "FUMXuFf`g}854)SosYa|HX-P=lz8}bLiQ^)JfKs?hJ5l?ecZ_;eR-A*hfK!xH$oib7En<V+oR3r85i>)>(&T<2)7R6rHk}Dg0N@v9=PoX66X=("
+            "gXWZ{_eOtlv8|fI#b9sEBn7jRKC!6|>T6H*jch3Gn#s@P=fll5qmMiHk$tKgFyD5vl$nsNHafRbnB6C-aHxoRgi)fFoTVK=+$3aG+pRCnyrBly"
+            "hGL3QxK;>-q587Q&ms}!$K3TO5wo`@TzYHX){i8_1OT^n_TRZTs#8!w03{r$PT;&FTEu&#6^Bkm6sx=g9~06$?(W0&C~hq+J_~0b#<THmz1u@N"
+            "OZ(lNm9Crez22=VnEH+1JU;DNfuq8xy0EJL(B>^lV?fhlu5?dbJ?Zx$;v+8v(pOp!N`5ar@+M~ePxP%KHY1<fyH_#dlTE=01lhBS*asNy@>Hiw"
+            ">`yj*N5LaA<-!YRnGgy~t0rIkLT$IV(~dDv?D;B99Pos24ThcIBVUY7OL$yVibtbNB!OTFBjI34vT0CF5y$`zSW_?dF_-LdUh%&7felALqQbH1"
+            "@PcRstKA2w@)YnmF_0K>;K=4yS1;}}2GD@^j`|vOEl}t%`;C6LCtRR+B8?GsDW5de8Xw^nU!fObCOk2sNeiPriF!W>n>pYxWW;(W#;{Ew7cgN8"
+            "k`>16Jm6<t8hQHE`voNJfY&=z2j0_zozvUDczF4LSlWC&;&{@i&qTpIY`Re}O#H|=iyLz%X1~j;Tc9>6Lc=L|VaO|yF>Ub;xvdVqBgjpmrAmC|"
+            "0}&UUME!~ME8-0!QyZs<jb4>&xt<?U5jt*JmyfE8bB0l?WI6@ljPxSAo-{I(3ecu27_>xY4VWOB0pA_tqlI&>J#$Ziksc<)o8un7_36x*zi}y>"
+            "5H4U(Zw|jDkZ>?_xs`AamQP&v#XHT=zX9eYttkRRBsJt#Z<QFcIJp<qVNsc4)`MersiuOn25ja+Aer%w?5jjRgv1$x)j?USBw<#dB|3EMu0-$1"
+            "j&3bBsESTl!F8@^|9e+*hQT&7xA~Y*tt4F&?d52%#i$N89-%9V<Ilqv#TQ5dX7;6~OIEZ4)nqU*Zc;hBx+-@XMWeQm_7{ZwGvrHvUI3W4(-k!e"
+            "oX2Ynt&eh-7*?yiQ}2;OTW%!tMl3!OsT_o9UbAaTWAPn3J2)pk-*PZ~;DoVJGe%NEb|!LID8xuI7{$GyYh+DdI(X3Nd{WhtB9N#t?o{%P2OC3n"
+            "4FsWFTjLHT%EGS6OEhqT&7VU4$Ti>W8yM#+HP2B30bh2L$OZZaB^b2%Ot1|g<w;4ng$m!BMw{t0o|G%u{@;+|Q(@=ksm$FSH$g*f^WvaH6&hnr"
+            "ui5vrS<qcAs<Jl&P633#Nt)R1z$PqsaNoziv%4?(?x<s3_A`k9r^F(!<2Zy$L%Xug0>|u`fnD%slAM~E+*>X5L?e!aYfY)yII$M9yK_QVssRDG"
+            "WHfJU>IFoJ&29nXhMMAq=WM6r0CCuE@EsS;DWLzu{3eZWs>R##004%p0M@0bM{$zfpaJy2VJFaG7mf4$g+Y%P=!F6uJRkBo9K^<JW9KYq?ODtQ"
+            ")O-uS^6n$d0c0$kE{u#<Ldchsl|_v~Pd?Nv#GyOHX{I_;h3xbYdX#}6&*ZZ@hc(yH4&CwYhA*5s4AWSJtXs@KdfQdFJC=9ga*SNBMn*1Vds6zu"
+            "&f(Q}5xgp9c_@)mMF5lDW_DU}Kw|gN8=C_=G-t9&kn({_vRSl}dUOSoxQv2Sk)l3k!zl?Y7}OlmUpf)xhAhF@QFQ!SeGut420#-EZA-Pde-ZB_"
+            "w~+PHykitykoPZV#&|W-pbJ7%4^JTuKt|&hNA;X;k|MfK)6+GXF_&lYX=RIA52qV<-Bc&?deHT>NErYHxX%~XmtsQDDhrgAI0(2?fXdEUz8D#9"
+            ">0}VNExCB?*~9?GaEGD1jQiBBj=7WE>!D<ue11d<>}voQV>Z143Du9K`Kw<@6#+1FtgUmas)htPk{D;^g-;douSjJ8<Ux@01WV%pC}ttz!1{mi"
+            "IfWX5cc}lxrv((-RRt6Qbk5YNc4T~f0o1}6Cd~N7x7CcH<u^Dr(m0t&2@aQMaESv~NNNGWLLw)FvN~$h@r5SY_e?$eGZ$cNeI1!ULC+#S?EIiJ"
+            "-p-BX2ApLAuAsi0#7Z<$H@5N<B#Nt#5V&OmsDWqat#TY9YEqmLwRI#&GF^zB?OHoWI~fEcPSn{w$jESsfN)TS@92^xGh+Kw(j|djlo%*b7nRb*"
+            "9ztQ9siW^3iZ{>PCLBE?p+89*7b<K~QV^0_(2h`>c4n708*o(`T`M`#KtDEie+B9GmB5M<WffZ~G#t(s1f-lluIJYBqnk>gkwCSLg;9Igot!*&"
+            "fdN<J*k(2$72zTEX8)gK8_rBw416E?wJtu>kFizSze)Tl!ox^4kM<Z_9e0J@)my4mG+1iUk0`F+s;tjIWfxMh?JYSm9pY~223UNO*2TuMm5e6~"
+            "8zdo%Y4i-xEDmJxid8gwf@4&_Wm6ZbqqN`D&YM;d5!%VU7=c_faxb*n0O=+P*P{7l?piQZ`pz{r)NC^Zu5jU;EmXM3METZXSRml{LY%?z8*Q-2"
+            "oBjz>S{!6NUDOi-lZ+FMQQp18Bx@<Z)cNCHTw~6so%ijWH_=KYf4yoQoVjHO4Sni}T+o8h&>d8*kl5ppy#&3p302>gThy04-8RXuW7Y<389QAM"
+            "ON%k{E%g@ueMPjFp_2q6bm)fJIp-<-1ds8l3O*(x(b*KK?O3iD$}GqnDs~H}Ei4>kwgjKGweUyCyP~uh986(-EB5Y>?tUXQpmEk>Z1cd0uv3v*"
+            "Y=)6qswavM;w^xb)`4_p(PNH^{dQd;J9E~&v_`b!o}L*#+6dkmw;`h$q1}<~&7iLe*?Er5+ZX$1JFY%;*}QVjY;Z?EflePiMXyGM>X>CM8a_4N"
+            "lJuBCG&YQ~euBcc4?o3-1tODiYvTv-)x6q;SP)Y;sgDSD=}D|lBkq_xp{g4ShE92tQBfYvrrvyNK6kp*mqX@1UPbREYf1pc#S!fwoRJ6NS@9J`"
+            "Ep|1Wm~+dy$UalN3Yh*%CxHlj<cn1uBuLN|h18~I$G;My%8qrvH;AC|`tirVe}g6)(s*@uA)Y#H1&kl_H{k??9Z)8<)3vDD)s$|a`rXIKW*;>>"
+            "@2M5NPJb1f=X=WAk?**xJq$-K5ykA2&)4(Vdq`+jI8<A<V9YjerO+PLBAT>|tE#h#%rS^Kmx9E35)n08>O_}K$g{PNp}@?!&5d_d7mQ(ZmEuHC"
+            "#~$Wt2a|~JR9D%;nd)&f^veo4M2`6reBldl6Cv(&9-PiWyx-@oy!B$?#KgO=1Cw`_M4{rH^<?xDnor&+4$$ss1xUu?GI=O#q%1NTr`L+2j$NPl"
+            "pX@Ip=&`y+N$)JrPqUCW?nn%PIa&iOaY(#J1d0Rgr(RFK`+PP{;kxV1n}C#ex;dpKSRkW0F$wfCG$`RncYCp;{gzO4h65a2ESk9HS--)W>F%NH"
+            "8gaE@8*OU9nej1Di?H)p*jWd8%F7~(LKW{saR3xm`R9cL^#BVZ_FK_BM6Db;DW5#9aWJX%%^~8Snxy0^D2})wvhsqott8|PUy&SlJBWiFv+idK"
+            "w!gY}m@yM>a2OXv5oRoB=iLt=3v6mBIeEe$4PkCfuw@^f(!piZw8geAyNq8!;Vk;Nb4qL|ieys?kDnQdNI80lYEeJ{01W)u;&N!L7RMEn$7Xab"
+            "(aCY9vIUb>GcAStdb{1CXwuI0b`LJ#>{}eC30*1hc?SlUAq-_#9kliyiHgl&Ln;{q)_5Y^SMw+{G8}^$<I^81X)i(G<Eroy1J1;aA$>0+NyKEW"
+            "XM})e9VMY{&JXG!&}A)NFE#_f0E<$5ns7zTpRt?m^Xz)xKm$Op#=Ilip{AZ;*)ue$&Vl3Xw(z_=RH9S0IR(#4!Wx6;tQe>NyLzkU_IN7Rgc;}t"
+            "(bGtr<YyYPxxuGX`Zp;+?G`+djE8iLjVj<HQ0(twQWmO;#i<3M`>o#UPEXZF#|fdi_z@I0?-yMU7$qiDQknOX%5+ig#j?)Dhb_r2$ki=E4OLtM"
+            "|6q@vb!l|v1>uJ7+K#=W7^Ox0$hv?+Ugk+O^aUp?s0gR17{^PcHZ*D%^bK}(Ha~|cFGu$a>JhMm5S!e~%wbL7cck30IrW4PVaLHtQfHgwZ^AHh"
+            "p7q`Yh})PrhceW1t*O^%n?T#Ipo{nRJPrhhpj=s!V7XX+JR;PLAaO84s*57|_jbl>&3J8R$ek9r4uldl9r*rr0E!ER^c4c*G=+8Su%^@7yweI5"
+            "0A*n;5}|p|M+R?1b!PTw0l~o1aOl<MT_VCQSjl^`+VkW{2t<mM)Mw)AW2C(g1bo7^VNTAH6IgLDsCB^twjyrq$@Aiy;&te1slVa;YC6b>$pQUW"
+            "T0rw{z&0?2Z%tK*BKa7FGlaL>(l`9whsv=Fiy(&2E<zvowLl_)U0w;p$G+5YZuuMGyBz~dcOY(iMgxQ5M4#tzw=T-z9G{r+dlRECOFK(`lKRGt"
+            "I=9e@_(zipaD8J=i8!iA8DMxq)H*YeoFoBK5l)`*Ryee{a*^mw1-}_5tH{1x%p!2UcJ_wfWw|S&-2r+9>~3^bIZN#6<EWTW_np&EFCb8BkaqHc"
+            ";Sv;AVsDQv(c1z{FnG+PH5T<(re`w~HF7*f_kw{(Eu3F0s$}b~c{@5ec726~of4#|TvS&^(L^xGPL-z0ZgmTtsG9>o*8-|d7`~s&n{+-3cw9wN"
+            "5Wa{237!=pqWW(JXg4=~BlMqnRLfEs>n=EG_J0;p%GLiHbl(POjTvsN+R8;Jk3;Tr?!Xo4Ep<zF%C2sr5YMzy@R&*<2~ECI9tM(sm_vg%oXZB9"
+            "6h}Q<K030=T)gnYV`+=Sx->dUC;*L?6bm4y%&3tktRyNDkB9+Zn2(@2VAPy~W6C@?kzl;${M_idd_rotym}_Wx7d#Q(k`2bd3i1`?&F>~-$=qC"
+            "n&#$`0vhpW@tx<Pd)E96yJcG|u4~5$@EHrHPPO1VQHzo^)W_SvzeTk#HsT)q{mw@yi=x|#VDL76!uVTJlODapXrh8Bid?8nz<s5Le>ls89dKq6"
+            ";K_CeK!_fWJZvN-nk%_-ca0lIik@Vcj5=XBv20XNBrGOPj<kfync3H&%<uZAQd6%W!P4AFS2-IstGp3P3(-M3KR=HWX9B)}88M@sMSxCq0hS-S"
+            ">eb?Ujp{)vz!NM3gjWMvQs8G%w1GI^EbV1b9|1<%7ca!xXU&vun3D8$KhxHz;OC&eL>SZ<kH4YzTTfkn+wZ7dL(74U&itpDVW({$bi+2j&X8GT"
+            "8UwVs#{l^(%Uxn=$MVBO(LCI|)aJD!dYIzRBcpJ3b&t5FpFmK^owq2IQfjE7MMNoJorr&FvE>&^l5=LHHE~KVRzWf4=&d0PE>{wSH_o0x<#FlR"
+            "{n5BvdpK_>9~wmtnK)oVqTRyH;O5(W8`xV^+FGiQk&%cXw1MHCKq@g?y;g7UfUV}VcKknpKVMvP&BdTyTV!)idvfQf$sU_?IaD<Bmg<O|UE1Uk"
+            ")~SaeX<v0i<I#}YY8kKvlAUcLG*7RcrcfN-b>;Q6y>aJRx${9?nC=H%AIP>J^%4gj%?{L#=1^Xc4bM)z)T_G(1hvLuzJ_w$#WFIs6Ma^t?9l}#"
+            "EF~QX97@RrW0^6xSCas{ve+@n7>rboOZvPTfJG?8QgLVl+G*}{_pald-}a}@<9CcqHLpa{QdqZ6mQVu#e4KB``j`FIp%O2T)5ZRlQ0##sR)^x7"
+            "rs0tB$(<uKM52B6Vt-2zK(g<>G)T`@8E8|)eCR^&=&nx+=8Prv56&zMprX|Eg<4sJC0(a_Ow?;gggyEu;ntLE*oERmdy71PF`zgdDH(v<ejtdX"
+            "N`M8XlNlC^D}4l=PSmiF6A6@irjSJn8a2J4;GQ)9?MZn4>5zRu`E!9ZE;|VW8hCJw#_V)R7+06SVD%a$rdBJHG}iuXL!H*v@VN*WL6hzSXARRU"
+            "0F$W8b%ib|yV=#j&B6d><1rBpb8^KUv4k!*`iK|xo4=G=^RDw&(zoGFyYsmwGnR;9+*jUJHGBODC~o<o^wDBjeJaO?y7{I+Y#WbuYCgcBZ`XZQ"
+            "w$LDh0SbL%X>z|RzNKyp+hQO#dAJ0v_hdncd=?|WHeOc?P-T|z3K?B<uH<=;vB{xQ?$r*F7Y;;P69w*oigX-qDt<G@Gxqj>@kXv)^E=Q+eW5%i"
+            "{YJ`oVNxTITa*~s@9aELrjh`n0n@-eoQbktu0e3A=xkx;z^-1<J1t^m?Ho*#C@rthlf)(6c@YliTZQ<8Twb6DX<rWWnqy?U!;6&%3uXTg@zyz8"
+        ),
+    }
+    return (FREQ_DATA,)
+
+
+@app.cell(hide_code=True)
+def _():
+    # The phrase kit of game mode (a data cell: the game, the reader's level and the story's checks all use it).
+
+    # Scene words that make a group of phrases fit (matched against the latest reply, the player's message and the quest).
+    GAME_TAGS = {
+        "cafe": ["cafe", "café", "kaffee", "coffee", "latte", "cappuccino", "kuchen", "cake", "bäcker", "bakery", "barista",
+                 "order", "bestell", "menu", "speisekarte", "tea", "tee", "kopi", "croissant", "brötchen"],
+        "mensa": ["mensa", "canteen", "cafeteria", "tray", "tablett", "lunch", "mittag", "essen", "food", "meal", "eat",
+                  "queue", "schlange"],
+        "shop": ["shop", "store", "laden", "supermarkt", "supermarket", "kasse", "cashier", "price", "preis", "euro", "buy",
+                 "kauf", "rewe", "aldi", "edeka", "lidl", "receipt"],
+        "campus": ["uni", "university", "universität", "campus", "lecture", "vorlesung", "seminar", "hörsaal", "class", "kurs",
+                   "professor", "prof", "exam", "prüfung", "library", "bibliothek", "student", "studium", "homework",
+                   "hausaufgabe", "notes", "lesson", "teacher", "tutor"],
+        "directions": ["where", "way", "weg", "street", "straße", "left", "right", "links", "rechts", "map", "karte", "lost",
+                       "corner", "ecke", "building", "gebäude", "station", "find"],
+        "transport": ["bus", "train", "zug", "bahn", "tram", "straßenbahn", "ticket", "fahrkarte", "bahnhof", "haltestelle",
+                      "platform", "gleis", "seat", "platz"],
+        "greet": ["hello", "hallo", "morning", "meet", "kennen", "name", "introduce", "bye", "tschüss", "wave", "arrive",
+                  "enter", "stranger", "new"],
+        "feelings": ["tired", "müde", "happy", "sad", "nervous", "angry", "smile", "laugh", "cry", "worried", "excited",
+                     "glad", "upset", "hungry", "cold", "sick", "krank"],
+        "plans": ["tonight", "tomorrow", "weekend", "wochenende", "later", "plan", "treffen", "party", "time", "zeit",
+                  "free", "invite", "together", "abend", "join"],
+        "smalltalk": ["weather", "wetter", "day", "weekend", "family", "hobby", "music", "chat", "talk", "question", "home"],
+        "help": ["help", "hilfe", "understand", "verstehen", "repeat", "explain", "confused", "frage", "slow", "again", "pen"],
+        "agree": ["yes", "agree", "right", "okay", "sure", "idea", "good", "nod"],
+        "disagree": ["disagree", "wrong", "doubt", "argue", "frown", "shake"],
+        "thanks": ["thank", "danke", "gift", "favor", "gives", "hands"],
+        "sorry": ["sorry", "late", "spät", "mistake", "bump", "spill", "forgot", "apolog"],
+        "time": ["clock", "late", "early", "uhr", "minutes", "hour", "deadline", "when"],
+        "weather": ["rain", "regen", "snow", "schnee", "sun", "sonne", "cold", "kalt", "warm", "wind", "umbrella", "schirm"],
+        "home": ["wg", "flat", "apartment", "wohnung", "kitchen", "küche", "room", "zimmer", "roommate", "mitbewohner",
+                 "clean", "dishes", "night"],
+        "phone": ["phone", "handy", "number", "nummer", "text", "message", "nachricht", "whatsapp", "call", "anruf"],
+        "party": ["party", "feier", "beer", "bier", "drink", "club", "birthday", "geburtstag", "dance", "celebrate"],
+        "slang": ["friend", "dude", "kumpel", "buddy", "cool"],
+    }
+
+    # (key, phrase, English meaning, Indonesian meaning, band, tags). "___" is a slot the player fills.
+    _DE = [
+        ("hallo", "Hallo!", "Hello!", "Halo!", "A0", "greet"),
+        ("wie_gehts", "Hey, wie geht's?", "Hey, how's it going?", "Hai, apa kabar?", "A0", "greet smalltalk"),
+        ("morgen", "Guten Morgen!", "Good morning!", "Pagi!", "A0", "greet"),
+        ("tag", "Guten Tag!", "Hello! (polite)", "Selamat siang!", "A0", "greet"),
+        ("abend", "Guten Abend!", "Good evening!", "Malam!", "A0", "greet"),
+        ("tschuess", "Tschüss!", "Bye!", "Dadah!", "A0", "greet"),
+        ("bis_spaeter", "Bis später!", "See you later!", "Sampai nanti ya!", "A0", "greet plans"),
+        ("bis_morgen", "Bis morgen!", "See you tomorrow!", "Sampai besok ya!", "A0", "greet plans"),
+        ("danke", "Danke!", "Thanks!", "Makasih!", "A0", "thanks"),
+        ("danke_schoen", "Danke schön!", "Thank you so much!", "Makasih banyak ya!", "A0", "thanks"),
+        ("bitte", "Bitte.", "Please. / You're welcome.", "Tolong. / Sama-sama.", "A0", "thanks cafe"),
+        ("ja_klar", "Ja, klar!", "Yes, sure!", "Iya dong!", "A0", "agree"),
+        ("nein_danke", "Nein, danke.", "No, thanks.", "Nggak, makasih.", "A0", "disagree cafe"),
+        ("genau", "Genau!", "Exactly!", "Nah, bener!", "A0", "agree"),
+        ("okay_passt", "Okay, passt.", "Okay, that works.", "Oke, sip.", "A0", "agree plans"),
+        ("keine_ahnung", "Keine Ahnung.", "No idea.", "Nggak tahu deh.", "A0", "smalltalk help"),
+        ("alles_gut", "Alles gut?", "All good?", "Aman?", "A0", "feelings greet"),
+        ("alles_klar", "Alles klar!", "Got it! / All good!", "Oke, siap!", "A0", "agree"),
+        ("komm", "Komm!", "Come on!", "Ayo!", "A0", "plans"),
+        ("los_gehts", "Los geht's!", "Let's go!", "Yuk, gas!", "A0", "plans party"),
+        ("entschuldigung", "Entschuldigung!", "Excuse me! / Sorry!", "Permisi! / Maaf!", "A0", "sorry help"),
+        ("kein_problem", "Kein Problem.", "No problem.", "Nggak masalah.", "A0", "agree sorry thanks"),
+        ("wie_bitte", "Wie bitte?", "Sorry, what?", "Hah, gimana?", "A0", "help"),
+        ("ich_heisse", "Ich heiße ___.", "My name is ___.", "Namaku ___.", "A0", "greet smalltalk"),
+        ("wie_heisst_du", "Wie heißt du?", "What's your name?", "Namamu siapa?", "A0", "greet smalltalk"),
+        ("freut_mich", "Freut mich!", "Nice to meet you!", "Senang kenalan!", "A0", "greet"),
+        ("aus_indonesien", "Ich komme aus Indonesien.", "I'm from Indonesia.", "Aku dari Indonesia.", "A0", "smalltalk greet"),
+        ("verstehe_nicht", "Ich verstehe nicht.", "I don't understand.", "Aku nggak ngerti.", "A0", "help"),
+        ("noch_einmal", "Noch einmal, bitte.", "Once more, please.", "Sekali lagi dong.", "A0", "help"),
+        ("langsamer", "Langsamer, bitte.", "Slower, please.", "Pelan-pelan dong.", "A0", "help"),
+        ("haette_gern", "Ich hätte gern ___.", "I'd like ___.", "Aku mau ___ ya.", "A0", "cafe shop mensa"),
+        ("kaffee_bitte", "Einen Kaffee, bitte.", "A coffee, please.", "Kopi satu ya.", "A0", "cafe"),
+        ("was_kostet", "Was kostet das?", "How much is it?", "Ini berapa?", "A0", "shop cafe"),
+        ("zahlen_bitte", "Zahlen, bitte.", "The bill, please.", "Minta bill-nya ya.", "A0", "cafe"),
+        ("wo_ist", "Wo ist ___?", "Where is ___?", "___ di mana?", "A0", "directions"),
+        ("toilette", "Wo ist die Toilette?", "Where's the toilet?", "Toiletnya di mana?", "A0", "directions"),
+        ("lecker", "Lecker!", "Yummy!", "Enak!", "A0", "cafe mensa"),
+        ("super", "Super!", "Great!", "Mantap!", "A0", "feelings agree"),
+        ("muede", "Ich bin müde.", "I'm tired.", "Aku capek.", "A0", "feelings"),
+        ("hunger", "Ich habe Hunger.", "I'm hungry.", "Aku laper.", "A0", "feelings mensa cafe"),
+        ("moment", "Moment mal!", "Wait a sec!", "Bentar!", "A0", "help"),
+        ("echt", "Echt?", "Really?", "Serius?", "A0", "smalltalk"),
+        ("stimmt", "Stimmt.", "True.", "Bener juga.", "A0", "agree"),
+        ("vielleicht", "Vielleicht.", "Maybe.", "Mungkin.", "A0", "plans"),
+        ("gute_nacht", "Gute Nacht!", "Good night!", "Selamat tidur!", "A0", "greet home"),
+        ("prost", "Prost!", "Cheers!", "Cheers!", "A0", "party"),
+        ("mir_gehts_gut", "Mir geht's gut.", "I'm good.", "Aku baik kok.", "A0", "feelings greet"),
+        ("und_dir", "Und dir?", "And you?", "Kamu gimana?", "A0", "greet smalltalk"),
+        ("schade", "Schade!", "Too bad!", "Sayang banget!", "A0", "feelings"),
+        ("weiss_nicht", "Ich weiß nicht.", "I don't know.", "Aku nggak tahu.", "A0", "smalltalk help"),
+        ("tut_mir_leid", "Tut mir leid.", "I'm sorry.", "Maaf ya.", "A0", "sorry"),
+        ("viel_glueck", "Viel Glück!", "Good luck!", "Semoga sukses ya!", "A0", "feelings campus"),
+        ("gute_idee", "Gute Idee!", "Good idea!", "Ide bagus!", "A0", "agree plans"),
+        ("schreib_mir", "Schreib mir!", "Text me!", "Chat aku ya!", "A0", "phone plans"),
+        ("darf_ich", "Darf ich?", "May I?", "Boleh?", "A0", "help"),
+        ("wirklich", "Wirklich?", "Really?", "Beneran?", "A0", "smalltalk"),
+        ("woher", "Woher kommst du?", "Where are you from?", "Kamu dari mana?", "A1", "smalltalk greet"),
+        ("was_studierst", "Was studierst du?", "What do you study?", "Kamu kuliah jurusan apa?", "A1", "campus smalltalk"),
+        ("ich_studiere", "Ich studiere ___.", "I study ___.", "Aku kuliah ___.", "A1", "campus smalltalk"),
+        ("wo_mensa", "Wo ist die Mensa?", "Where's the Mensa?", "Mensa di mana ya?", "A1", "mensa directions campus"),
+        ("mensa_heute", "Was gibt's heute in der Mensa?", "What's on at the Mensa today?", "Hari ini Mensa ada menu apa?", "A1",
+         "mensa"),
+        ("noch_frei", "Ist hier noch frei?", "Is this seat free?", "Di sini kosong nggak?", "A1", "mensa cafe campus transport"),
+        ("ich_nehme", "Ich nehme ___.", "I'll have ___.", "Aku ambil ___.", "A1", "cafe shop mensa"),
+        ("mitnehmen", "Zum Mitnehmen, bitte.", "To go, please.", "Dibungkus ya.", "A1", "cafe"),
+        ("fuer_hier", "Für hier, bitte.", "For here, please.", "Makan di sini ya.", "A1", "cafe"),
+        ("karte_zahlen", "Kann ich mit Karte zahlen?", "Can I pay by card?", "Bisa bayar pakai kartu?", "A1", "shop cafe"),
+        ("schau_nur", "Ich schau nur.", "I'm just looking.", "Lihat-lihat aja kok.", "A1", "shop"),
+        ("ich_suche", "Ich suche ___.", "I'm looking for ___.", "Aku lagi nyari ___.", "A1", "directions shop"),
+        ("bahnhof", "Wie komme ich zum Bahnhof?", "How do I get to the station?", "Ke stasiun lewat mana ya?", "A1",
+         "directions transport"),
+        ("geradeaus", "Geradeaus und dann links.", "Straight on, then left.", "Lurus terus belok kiri.", "A1", "directions"),
+        ("ist_das_weit", "Ist das weit?", "Is it far?", "Jauh nggak?", "A1", "directions"),
+        ("bus_uni", "Welcher Bus fährt zur Uni?", "Which bus goes to the uni?", "Bus yang ke kampus yang mana?", "A1",
+         "transport campus"),
+        ("naechster_zug", "Wann fährt der nächste Zug?", "When's the next train?", "Kereta berikutnya jam berapa?", "A1",
+         "transport time"),
+        ("wie_spaet", "Wie spät ist es?", "What time is it?", "Jam berapa sekarang?", "A1", "time"),
+        ("hast_du_zeit", "Hast du Zeit?", "Do you have time?", "Kamu ada waktu?", "A1", "plans"),
+        ("heute_abend", "Hast du heute Abend Zeit?", "Are you free tonight?", "Nanti malam kamu free?", "A1", "plans party"),
+        ("wollen_wir", "Wollen wir ___?", "Shall we ___?", "Gimana kalau kita ___?", "A1", "plans"),
+        ("lass_uns", "Lass uns ___!", "Let's ___!", "Yuk kita ___!", "A1", "plans"),
+        ("bin_dabei", "Ich bin dabei!", "I'm in!", "Aku ikut!", "A1", "agree plans party"),
+        ("wann_treffen", "Wann treffen wir uns?", "When do we meet?", "Kita ketemu jam berapa?", "A1", "plans time"),
+        ("bis_gleich", "Bis gleich!", "See you in a bit!", "Sampai ketemu bentar lagi!", "A1", "greet plans"),
+        ("es_geht", "Es geht.", "So-so.", "Lumayan lah.", "A1", "feelings"),
+        ("freue_mich", "Ich freue mich!", "I'm so happy! / I can't wait!", "Aku seneng banget!", "A1", "feelings"),
+        ("nervoes", "Ich bin nervös.", "I'm nervous.", "Aku deg-degan.", "A1", "feelings campus"),
+        ("kein_stress", "Kein Stress.", "No stress.", "Santai aja.", "A1", "feelings slang"),
+        ("wiederholen", "Kannst du das wiederholen?", "Can you say that again?", "Bisa diulang nggak?", "A1", "help"),
+        ("was_heisst", "Was heißt ___ auf Deutsch?", "How do you say ___ in German?", "___ bahasa Jermannya apa?", "A1", "help"),
+        ("was_bedeutet", "Was bedeutet das?", "What does that mean?", "Itu artinya apa?", "A1", "help"),
+        ("bisschen_deutsch", "Ich spreche nur ein bisschen Deutsch.", "I only speak a little German.",
+         "Aku cuma bisa dikit bahasa Jerman.", "A1", "help smalltalk"),
+        ("helfen", "Kannst du mir helfen?", "Can you help me?", "Bisa bantu aku nggak?", "A1", "help"),
+        ("finde_ich_gut", "Das finde ich gut.", "I like that.", "Aku suka itu.", "A1", "agree"),
+        ("glaube_nicht", "Ich glaube nicht.", "I don't think so.", "Kayaknya nggak deh.", "A1", "disagree"),
+        ("stimmt_nicht", "Das stimmt nicht.", "That's not true.", "Nggak bener tuh.", "A1", "disagree"),
+        ("na_ja", "Na ja ...", "Well ...", "Ya gimana ya ...", "A1", "disagree smalltalk"),
+        ("klingt_gut", "Das klingt gut.", "That sounds good.", "Kedengarannya oke.", "A1", "agree plans"),
+        ("na_klar", "Na klar!", "Of course!", "Ya iyalah!", "A1", "agree"),
+        ("mal_sehen", "Mal sehen.", "We'll see.", "Lihat nanti deh.", "A1", "plans"),
+        ("kalt_heute", "Heute ist es kalt.", "It's cold today.", "Hari ini dingin.", "A1", "weather smalltalk"),
+        ("regnet", "Es regnet schon wieder.", "It's raining again.", "Hujan lagi deh.", "A1", "weather"),
+        ("mir_ist_kalt", "Mir ist kalt.", "I'm cold.", "Aku kedinginan.", "A1", "feelings weather"),
+        ("dein_tag", "Wie war dein Tag?", "How was your day?", "Harimu gimana?", "A1", "smalltalk"),
+        ("wochenende", "Was machst du am Wochenende?", "What are you doing this weekend?", "Weekend ini mau ngapain?", "A1",
+         "plans smalltalk"),
+        ("muss_los", "Ich muss los.", "I have to go.", "Aku cabut dulu ya.", "A1", "greet plans"),
+        ("spaet_dran", "Ich bin spät dran.", "I'm running late.", "Aku telat nih.", "A1", "sorry time"),
+        ("hoersaal", "Wo ist der Hörsaal?", "Where's the lecture hall?", "Ruang kuliahnya di mana?", "A1", "campus directions"),
+        ("vorlesung", "Wann beginnt die Vorlesung?", "When does the lecture start?", "Kuliahnya mulai jam berapa?", "A1",
+         "campus time"),
+        ("stift", "Hast du einen Stift?", "Do you have a pen?", "Ada pulpen nggak?", "A1", "campus help"),
+        ("muss_lernen", "Ich muss noch lernen.", "I still have to study.", "Aku masih harus belajar.", "A1", "campus plans"),
+        ("wg", "Ich wohne in einer WG.", "I live in a shared flat.", "Aku tinggal di WG, kayak kos bareng gitu.", "A1",
+         "home smalltalk"),
+        ("wlan", "Gibt's hier WLAN?", "Is there Wi-Fi here?", "Di sini ada WiFi nggak?", "A1", "cafe home phone"),
+        ("nummer", "Schick mir deine Nummer.", "Send me your number.", "Kirim nomormu ya.", "A1", "phone plans"),
+        ("komme_gleich", "Ich komme gleich.", "I'll be right there.", "Bentar lagi aku dateng.", "A1", "plans"),
+        ("echt_leid", "Es tut mir echt leid.", "I'm really sorry.", "Maaf banget ya.", "A1", "sorry"),
+        ("macht_nichts", "Macht nichts.", "Never mind.", "Nggak apa-apa kok.", "A1", "sorry agree"),
+        ("spass", "Das macht Spaß!", "This is fun!", "Seru banget!", "A1", "feelings party"),
+        ("glueckwunsch", "Herzlichen Glückwunsch!", "Congratulations!", "Selamat ya!", "A1", "feelings party"),
+        ("besserung", "Gute Besserung!", "Get well soon!", "Cepet sembuh ya!", "A1", "feelings"),
+        ("wie_wars", "Wie war's?", "How was it?", "Gimana tadi?", "A1", "smalltalk"),
+        ("zeig_mal", "Zeig mal!", "Show me!", "Coba lihat!", "A1", "slang help"),
+        ("na_alles_klar", "Na, alles klar?", "Hey, all good?", "Gimana, aman?", "A1", "greet slang"),
+        ("krass", "Krass!", "Wow, that's wild!", "Gila!", "A1", "slang feelings"),
+        ("alter", "Alter!", "Dude!", "Bro!", "A1", "slang"),
+        ("hab_vergessen", "Ich hab's vergessen.", "I forgot.", "Aku lupa.", "A2", "sorry"),
+        ("keine_lust", "Ich hab keine Lust.", "I don't feel like it.", "Aku males.", "A2", "feelings slang"),
+        ("lust_auf", "Hast du Lust auf ___?", "Do you feel like ___?", "Mau ___ nggak?", "A2", "plans"),
+        ("recht", "Da hast du recht.", "You're right.", "Iya, kamu bener.", "A2", "agree"),
+        ("anders", "Ich sehe das anders.", "I see it differently.", "Menurutku beda sih.", "A2", "disagree"),
+        ("meinst_du", "Meinst du?", "You think so?", "Masa sih?", "A2", "disagree smalltalk"),
+        ("ehrlich", "Ehrlich gesagt ...", "Honestly ...", "Jujur aja ...", "A2", "smalltalk"),
+        ("verlaufen", "Ich hab mich verlaufen.", "I'm lost.", "Aku nyasar.", "A2", "directions"),
+        ("umsteigen", "Wo muss ich umsteigen?", "Where do I change?", "Aku harus transit di mana?", "A2", "transport"),
+        ("unterwegs", "Ich bin gerade unterwegs.", "I'm on my way.", "Aku lagi di jalan.", "A2", "plans phone transport"),
+        ("kaputt", "Ich bin total kaputt.", "I'm completely worn out.", "Aku capek banget, sumpah.", "A2", "feelings slang"),
+        ("nervt", "Das nervt.", "That's annoying.", "Nyebelin banget.", "A2", "feelings slang"),
+        ("bock", "Hast du Bock?", "You up for it?", "Mau ikut nggak?", "A2", "slang plans"),
+        ("laeuft", "Läuft bei dir!", "You're on a roll!", "Keren lo!", "A2", "slang"),
+        ("wie_laeufts", "Wie läuft's mit ___?", "How's it going with ___?", "___ gimana, lancar?", "A2", "smalltalk"),
+        ("bestanden", "Ich hab die Prüfung bestanden!", "I passed the exam!", "Aku lulus ujian!", "A2", "campus feelings"),
+        ("abgabe", "Wann ist die Abgabe?", "When's the deadline?", "Deadline-nya kapan?", "A2", "campus time"),
+        ("notizen", "Kannst du mir deine Notizen schicken?", "Can you send me your notes?", "Bisa kirimin catatanmu nggak?",
+         "A2", "campus help"),
+        ("kaffee_trinken", "Gehen wir einen Kaffee trinken?", "Shall we grab a coffee?", "Ngopi yuk?", "A2", "cafe plans"),
+        ("lade_ein", "Ich lade dich ein.", "My treat.", "Aku traktir.", "A2", "cafe party"),
+        ("stimmt_so", "Stimmt so.", "Keep the change.", "Kembaliannya ambil aja.", "A2", "cafe"),
+        ("auch_in", "Haben Sie das auch in ___?", "Do you have this in ___ too?", "Ada yang ___ juga nggak?", "A2", "shop"),
+        ("vermisse", "Ich vermisse meine Familie.", "I miss my family.", "Aku kangen keluargaku.", "A2", "feelings smalltalk"),
+        ("kein_ding", "Kein Ding.", "No biggie.", "Santai, bukan apa-apa.", "A2", "slang thanks"),
+        ("geil", "Geil!", "Awesome!", "Mantul!", "A2", "slang"),
+        ("putzen", "Wer ist dran mit Putzen?", "Whose turn is it to clean?", "Giliran siapa bersih-bersih?", "A2", "home"),
+        ("koennten_sie", "Könnten Sie mir bitte helfen?", "Could you help me, please?", "Permisi, bisa bantu saya?", "A2",
+         "help"),
+        ("hat_spass", "Hat Spaß gemacht!", "That was fun!", "Tadi seru banget!", "A2", "feelings party"),
+    ]
+
+    # English: "en" says when to use it (the phrase is English already).
+    _EN = [
+        ("hi", "Hey, how's it going?", "a friendly greeting", "Hai, apa kabar?", "A0", "greet smalltalk"),
+        ("nice_meet", "Nice to meet you.", "when you meet someone new", "Senang kenalan.", "A0", "greet"),
+        ("name", "What's your name?", "asking someone's name", "Namamu siapa?", "A0", "greet smalltalk"),
+        ("from", "I'm from Indonesia.", "saying where you come from", "Aku dari Indonesia.", "A0", "smalltalk greet"),
+        ("thanks", "Thanks so much!", "a warm thank you", "Makasih banyak!", "A0", "thanks"),
+        ("no_worries", "No worries.", "it's fine, or you're welcome", "Santai aja.", "A1", "thanks sorry"),
+        ("sorry_late", "Sorry, I'm late.", "apologizing for being late", "Maaf, aku telat.", "A1", "sorry time"),
+        ("excuse_me", "Excuse me.", "getting someone's attention politely", "Permisi.", "A0", "help sorry"),
+        ("say_again", "Could you say that again?", "asking someone to repeat", "Bisa diulang?", "A1", "help"),
+        ("what_mean", "What does ___ mean?", "asking for a meaning", "___ artinya apa?", "A1", "help"),
+        ("help_me", "Can you help me?", "asking for help", "Bisa bantu aku?", "A0", "help"),
+        ("dont_get", "I don't get it.", "you don't understand", "Aku nggak ngerti.", "A1", "help"),
+        ("like", "I'd like ___, please.", "ordering politely", "Aku mau ___ ya.", "A0", "cafe shop mensa"),
+        ("coffee", "Can I get a coffee?", "ordering a coffee", "Kopi satu ya?", "A0", "cafe"),
+        ("how_much", "How much is this?", "asking the price", "Ini berapa?", "A0", "shop cafe"),
+        ("card", "Can I pay by card?", "paying by card", "Bisa bayar pakai kartu?", "A1", "shop cafe"),
+        ("here_go", "For here or to go?", "what staff ask when you order", "Makan sini atau bungkus?", "A1", "cafe"),
+        ("bathroom", "Where's the bathroom?", "asking for the toilet", "Toiletnya di mana?", "A0", "directions"),
+        ("get_to", "How do I get to ___?", "asking the way", "Ke ___ lewat mana?", "A1", "directions transport"),
+        ("far", "Is it far from here?", "asking how far", "Jauh nggak dari sini?", "A1", "directions"),
+        ("straight", "Go straight and turn left.", "giving directions", "Lurus terus belok kiri.", "A1", "directions"),
+        ("lost", "I'm lost.", "you don't know where you are", "Aku nyasar.", "A1", "directions"),
+        ("time", "What time is it?", "asking the time", "Jam berapa sekarang?", "A0", "time"),
+        ("free_tonight", "Are you free tonight?", "inviting someone", "Nanti malam free nggak?", "A1", "plans party"),
+        ("grab_coffee", "Let's grab a coffee.", "a casual invitation", "Ngopi yuk.", "A1", "plans cafe"),
+        ("sounds_good", "Sounds good!", "agreeing to a plan", "Oke, boleh!", "A0", "agree plans"),
+        ("im_in", "I'm in!", "joining a plan", "Aku ikut!", "A1", "agree plans party"),
+        ("next_time", "Maybe next time.", "saying no softly", "Lain kali aja ya.", "A1", "plans disagree"),
+        ("see_later", "See you later!", "saying bye", "Sampai nanti!", "A0", "greet"),
+        ("take_care", "Take care!", "a warm goodbye", "Hati-hati ya!", "A0", "greet"),
+        ("tired", "I'm so tired.", "you need a rest", "Aku capek banget.", "A0", "feelings"),
+        ("starving", "I'm starving.", "you are very hungry", "Aku laper banget.", "A1", "feelings mensa cafe"),
+        ("awesome", "That's awesome!", "something is great", "Keren banget!", "A0", "feelings"),
+        ("too_bad", "That's too bad.", "showing sympathy", "Sayang banget.", "A1", "feelings"),
+        ("nervous", "I'm a bit nervous.", "you feel nervous", "Aku agak deg-degan.", "A1", "feelings campus"),
+        ("agree", "I agree.", "you think the same", "Aku setuju.", "A0", "agree"),
+        ("not_sure", "I'm not sure about that.", "polite doubt", "Aku nggak yakin sih.", "A2", "disagree"),
+        ("fair_enough", "Fair enough.", "accepting a point", "Oke, masuk akal.", "A2", "agree"),
+        ("no_way", "No way!", "surprise or disbelief", "Masa sih!", "A1", "smalltalk slang"),
+        ("study", "What do you study?", "asking someone's major", "Kamu kuliah jurusan apa?", "A1", "campus smalltalk"),
+        ("deadline", "When's the deadline?", "asking when work is due", "Deadline-nya kapan?", "A2", "campus time"),
+        ("notes", "Can you send me the notes?", "asking for class notes", "Bisa kirim catatannya?", "A2", "campus help"),
+        ("weekend", "How was your weekend?", "small talk on a Monday", "Weekend kemarin gimana?", "A1", "smalltalk"),
+        ("freezing", "It's freezing today.", "very cold weather", "Dingin banget hari ini.", "A1", "weather"),
+        ("text_me", "Text me!", "keeping in touch", "Chat aku ya!", "A0", "phone plans"),
+        ("have_to_go", "I have to go.", "leaving", "Aku harus pergi.", "A0", "greet plans"),
+        ("good_luck", "Good luck!", "wishing someone well", "Semoga sukses!", "A0", "feelings campus"),
+        ("congrats", "Congrats!", "celebrating someone", "Selamat ya!", "A0", "feelings party"),
+        ("my_bad", "My bad.", "a casual sorry", "Salahku.", "A2", "sorry slang"),
+        ("never_mind", "Never mind.", "forget it", "Nggak jadi deh.", "A1", "sorry"),
+        ("hang_on", "Hang on a sec.", "wait a moment", "Bentar ya.", "A1", "help slang"),
+        ("whats_up", "What's up?", "a casual hello", "Gimana, ada apa?", "A1", "greet slang"),
+    ]
+
+    GAME_CHUNKS = {lang: [{"id": f"{lang}_{k}", "text": t, "en": en, "id_": idn, "band": b, "tags": tags.split()}
+                          for k, t, en, idn, b, tags in rows]
+                   for lang, rows in (("de", _DE), ("en", _EN))}
+    return GAME_CHUNKS, GAME_TAGS
 
 
 @app.cell(hide_code=True)
@@ -4015,6 +5315,8 @@ def _(CARDS, STORE, json, time):
 def _(
     CARDS,
     Cards,
+    Freq,
+    GAME_CHUNKS,
     STORE,
     STORIES,
     TXT,
@@ -4669,6 +5971,80 @@ def _(
                 return (f"most short lines in {label}, 5-10 words each, everyday words; longer speeches are written in "
                         f"{narr}.")
             return ""
+
+        # ---------- quality gates of game mode ----------
+
+        # What a reply may show a beginner, by band: (most target-language lines or None, most words in a line, the common
+        # words that should cover them: the top N of the frequency list). Twice the lines or words is far too much.
+        LIMITS = {"A0": (3, 4, 500), "A1": (5, 6, 1000), "A2": (None, 10, 2000)}
+        COVER = 0.85
+
+        @staticmethod
+        def names(cards):
+            """The words of the story's names (characters with their aliases, the player's character), lowercase: they are
+            no vocabulary."""
+            cards = cards or {}
+            names = [x.get("name") for x in cards.get("character") or [] if isinstance(x, dict)]
+            names += [a for x in cards.get("character") or [] if isinstance(x, dict)
+                      for a in ((x.get("data") or {}).get("aliases") or [])]
+            names.append((cards.get("persona") or {}).get("name"))
+            return {w for n in names if n for w in Freq.tokens(n)}
+
+        @classmethod
+        def known(cls, code, band):
+            """Words the reader is shown at this band anyway: the phrase kit up to that band and the band's examples. They
+            count as known whatever the frequency list says ("Hallo", "Kaffee")."""
+            top = cls.order(band)
+            out = {w for ch in GAME_CHUNKS.get(code, []) if cls.order(ch["band"]) <= top
+                   for w in Freq.tokens(ch["text"].replace("___", " "))}
+            return out | set(Freq.tokens(cls.EXAMPLES.get(code, "")))
+
+        @classmethod
+        def amount(cls, lines, code, band, skip=()):
+            """Whether the target-language lines of a reply suit a reader at a beginner band (no model involved). None when
+            they do (or the band has no limits), else {"lines", "longest", "coverage", "max_lines", "max_words", "top",
+            "why": [what is over], "way_over": twice the lines or the words}."""
+            if band not in cls.LIMITS or not lines:
+                return None
+            max_lines, max_words, top = cls.LIMITS[band]
+            sizes = [len(Freq.tokens(x)) for x in lines]
+            longest = max(sizes)
+            cover = Freq.coverage(" ".join(lines), code, top, skip=skip, known=cls.known(code, band))
+            why = []
+            if max_lines and len(lines) > max_lines:
+                why.append(f"{len(lines)} lines (at most {max_lines})")
+            if longest > max_words:
+                why.append(f"a line of {longest} words (at most {max_words})")
+            if cover < cls.COVER:
+                why.append(f"{round(cover * 100)}% everyday words (at least {round(cls.COVER * 100)}%)")
+            if not why:
+                return None
+            return {"lines": len(lines), "longest": longest, "coverage": round(cover, 3), "max_lines": max_lines,
+                    "max_words": max_words, "top": top, "why": why,
+                    "way_over": bool((max_lines and len(lines) > 2 * max_lines) or longest > 2 * max_words)}
+
+        @staticmethod
+        def amount_fix(band, label, narr):
+            """The note for the next turn when a reply had too much of the target language for the reader."""
+            if band == "A0":
+                rule = f"at most 3 short {label} phrases of 1-4 everyday words; say everything else in {narr}."
+            elif band == "A1":
+                rule = f"at most 5 short {label} lines of 3-6 everyday words; say everything else in {narr}."
+            else:
+                rule = f"{label} lines of at most 10 everyday words; say longer speeches in {narr}."
+            return f"The previous turn had too much {label} for a reader at {band}: {rule}"
+
+        @staticmethod
+        def gate(store, key, n=1):
+            """Count a decision of a quality gate (meta learn_stats["gates"]), for the page's quality line."""
+            if not n:
+                return
+            with store.lock:
+                stats = store.meta_get("learn_stats") or {}
+                gates = dict(stats.get("gates") or {})
+                gates[key] = int(gates.get(key) or 0) + int(n)
+                stats["gates"] = gates
+                store.meta_set("learn_stats", stats)
 
 
     RELATIONS = Relations(STORE)
@@ -8393,6 +9769,7 @@ def _(
     MEM,
     PROMPT,
     RELATIONS,
+    Reader,
     SERVERS,
     SLOP,
     STORE,
@@ -9523,10 +10900,17 @@ def _(
             rewrite_lang = None
             fixes = []
             wrong_lang = dom != expected and shares.get(dom, 0) > 0.5
+            lv = used.get("lang")
+            # game mode, a beginner reader: how much of the target language the reply shows them (no model call)
+            much = None
+            if lv and lv.get("reader_band") in Reader.LIMITS:
+                much = Reader.amount(TXT.lines_in(full, lv["code"]), lv["code"], lv["reader_band"],
+                                     skip=Reader.names(c["cards"]))
+            way_over = bool(much and much["way_over"])
             lang_fails = int((self.store.chat(chat_id) or {}).get("settings", {}).get("lang_fail") or 0)
             if getattr(self, "_rewriting", False):  # this reply is itself a rewrite: count whether it fixed the language
-                self.store.chat_settings(chat_id, lang_fail=lang_fails + 1 if wrong_lang else 0)
-            elif not wrong_lang and lang_fails:
+                self.store.chat_settings(chat_id, lang_fail=lang_fails + 1 if wrong_lang or way_over else 0)
+            elif not (wrong_lang or way_over) and lang_fails:
                 self.store.chat_settings(chat_id, lang_fail=0)
             if wrong_lang:
                 flags.append({"kind": "language", "text": f"Narration seems to be in {dom}, not {expected}."})
@@ -9536,7 +10920,18 @@ def _(
                     rewrite_lang = (f"The previous answer was not written in {narr}. Write this turn again: the narration in "
                                     f"{narr}; characters' lines in a foreign language stay in that language, with a {narr} "
                                     f"translation.")
-            lv = used.get("lang")
+            german_rewrite = False
+            if much:
+                band = lv["reader_band"]
+                flags.append({"kind": "lang_much", "text": f"Too much {lv['label']} for a reader at {band}: "
+                                                           + ", ".join(much["why"]) + "."})
+                fixes.append(Reader.amount_fix(band, lv["label"], narr))
+                Reader.gate(self.store, "story_too_much_german")
+                if way_over and lang_fails < 2:  # far too much: written again once (same guard as the language rewrite)
+                    again = (f"The previous answer had far too much {lv['label']} for the reader, who is at {band}. Write "
+                             f"this turn again: " + Reader.rule(band, lv["label"], narr, lv["code"]))
+                    german_rewrite = not rewrite_lang
+                    rewrite_lang = f"{rewrite_lang}\n{again}" if rewrite_lang else again
             if lv:
                 lines_ = TXT.dialogue_lines(full, lv["code"])
                 if len(lines_) >= 2 and sum(n for n, _ in lines_) / len(lines_) < lv["lo"] * 0.8:
@@ -9575,7 +10970,9 @@ def _(
             self.store.update_message(mid, meta=m["meta"])
             if rewrite_lang and not getattr(self, "_rewriting", False) and not self.stop.is_set() \
                     and os.environ.get("QCHAT_LANG_REWRITE", "1") != "0":
-                self.emit("toast", {"text": f"Narration is not in {narr}; the turn was rewritten. Swipe to see the old version.",
+                self.emit("toast", {"text": (f"Too much {lv['label']} for your level; the turn was rewritten. Swipe to see the "
+                                             f"old version.") if german_rewrite else
+                                    f"Narration is not in {narr}; the turn was rewritten. Swipe to see the old version.",
                                     "kind": "warn"})
                 self._rewrite(chat_id, mid, rewrite_lang)
                 return
@@ -11045,6 +12442,7 @@ def _(
 @app.cell(hide_code=True)
 def _(
     AnyEvent,
+    Freq,
     GameMixin,
     LLM,
     LLM_CLIENT,
@@ -11565,7 +12963,7 @@ def _(
                 self.engine.vocab_add(original[:500], data["corrected"], "; ".join(data["why"]), data["natural"], lang, "mistake")
             try:
                 if data["ok"] and self.game_on(chat_id, c) and Lang.code(c["cards"]) == lang \
-                        and self.own_words(typed, lang, (m.get("meta") or {}).get("inserted") or []):
+                        and self.own_words(typed, lang, (m.get("meta") or {}).get("inserted") or [], Reader.names(c["cards"])):
                     self._gain(chat_id, lang, self.OK_XP, "right first time")
             except Exception:
                 pass
@@ -11951,9 +13349,9 @@ def _(
                         head = lemma.split()[-1].lower()
                         ex = next((s for s in part if head[:4] in s.lower()), part[0])
                     if len(words) < self.MAX_WORDS and lemma.lower() not in {x["lemma"].lower() for x in words}:
-                        rarity = str(w.get("rarity") or "").strip().lower()
+                        rarity = self._rarity_merge(lemma, "de", str(w.get("rarity") or "").strip().lower())
                         words.append({"lemma": lemma, "en": str(w.get("en") or "").strip(), "id": str(w.get("id") or "").strip(),
-                                      "example": ex, "rarity": rarity if rarity in self.RARITIES else ""})
+                                      "example": ex, "rarity": rarity})
             if not made:
                 return None
             for s, data in made.items():
@@ -11978,19 +13376,27 @@ def _(
                 id_ += [{"text": x["text"], "chunk": x["chunk"] + off} for x in d["id"]]
             return {"text": text, "chunks": chunks, "en": en, "id": id_}
 
+        HARD_ZIPF = 4.5  # an English word this common (or a phrase whose rarest word is) is no C1 word for a B1 reader
+
         def _hard_words(self, c, text, stop):
-            """[{"word", "id"}] of the C1+ English words in the text, or None when the answer was unusable."""
+            """[{"word", "id"}] of the C1+ English words in the text, or None when the answer was unusable. A word the
+            frequency list knows as common is dropped (the model marks some everyday words)."""
             got = self._ask_json(c, LEARN_HARD.format(n=8, text=text[:6000], id_style=LEARN_ID_STYLE), 1200, stop,
                                  temperature=0.3)
             if not isinstance(got.get("hard"), list):
                 return None
-            low, out = text.lower(), []
+            low, out, dropped = text.lower(), [], 0
             for x in got["hard"]:
                 if not isinstance(x, dict):
                     continue
                 w, mean = re.sub(r"\s+", " ", str(x.get("word") or "")).strip(), str(x.get("id") or "").strip()
                 if w and mean and w.lower() in low and w.lower() not in {y["word"].lower() for y in out}:
+                    toks = Freq.tokens(w)
+                    if toks and min(Freq.zipf(t, "en") for t in toks) >= self.HARD_ZIPF:
+                        dropped += 1
+                        continue
                     out.append({"word": w, "id": mean})
+            Reader.gate(self.store, "hard_word_dropped", dropped)
             return out[:8]
 
     return LearnError, Learner
@@ -11999,6 +13405,9 @@ def _(
 @app.cell(hide_code=True)
 def _(
     AnyEvent,
+    Freq,
+    GAME_CHUNKS,
+    GAME_TAGS,
     LLM,
     LLM_CLIENT,
     Lang,
@@ -12011,18 +13420,19 @@ def _(
     threading,
     time,
 ):
-    GAME_QUEST = """Make one small quest for a player who is learning {lang} through a roleplay story. It is a fun game, not a
-    test: one small thing their character can do in the current scene by saying something in {lang}.
+    GAME_QUEST = """Make three different small quests for a player who is learning {lang} through a roleplay story. It is a fun
+    game, not a test: each is one small thing their character can do in the current scene by saying something in {lang}.
     The reader is at level {band}, so the {lang} it needs is {size}.
     The scene (the latest story reply):
     {scene}
     Phrases the player knows from the game (id: phrase = meaning):
     {kit}
-
-    Return ONLY JSON: {{"title": "...", "goal": "...", "hint_chunks": ["id"], "check": "...", "reward": "..."}}
-    Rules:
+    {avoid}
+    Return ONLY JSON: {{"quests": [{{"title": "...", "goal": "...", "hint_chunks": ["id"], "check": "...", "reward": "..."}}]}}
+    with three quests, the best one first. Rules for each:
     - "title": at most 5 English words, playful, like "Order a coffee" or "Ask her name".
-    - "goal": one English sentence: what the player's character does in this scene by saying it in {lang}.
+    - "goal": one English sentence: what the player's character does in this scene by saying it in {lang}. It uses who and
+      what is in the scene above.
     - "hint_chunks": up to 3 ids from the list above that help with the goal (an empty list when none fits).
     - "check": what counts as done, for a judge who reads the player's next messages. Be generous: an attempt in {lang} that
       gets the meaning across counts; mistakes are fine.
@@ -12038,8 +13448,9 @@ def _(
 
     Which quests does this message complete? Be generous: an attempt in {lang} that gets the meaning across counts, and
     mistakes are fine. A quest needs some {lang} in the message; the same thing said only in {others} does not count.
-    Return ONLY JSON: {{"done": ["quest id"], "why": {{"quest id": "a short, warm reason in English"}}}} ("done" is an empty
-    list when no quest is complete)."""
+    Return ONLY JSON: {{"done": ["quest id"], "quote": {{"quest id": "the exact words from the player's message that do it"}},
+    "why": {{"quest id": "a short, warm reason in English"}}}} ("done" is an empty list when no quest is complete; "quote"
+    copies the words of the message as written)."""
 
     GAME_BOSS = """Write a short voicemail that {who} leaves for the player in a roleplay story. The player is learning {lang}
     and reads at level {band}; write it one step harder, at {step}: {size}. It fits the story so far:
@@ -12049,277 +13460,33 @@ def _(
     "answer": 0}}], "reply_prompt": "..."}}
     Rules:
     - "text": what {who} says, only in {lang}: 2-5 short sentences of natural spoken {lang}, the way people talk on a
-      voicemail. No translation in it.
+      voicemail, with the most common everyday words. No translation in it.
     - "en": the same message in natural English.
-    - "questions": exactly 3 questions in simple English about what the message says. Each has 4 short English options;
-      "answer" is the index (0-3) of the one right option.
+    - "questions": exactly 5 questions in simple English about what the message says. Each needs the message to answer (not
+      common sense) and has 4 short, different English options; "answer" is the index (0-3) of the one right option.
     - "reply_prompt": one short English line that asks the player to answer {who} in {lang} (a short phrase is fine)."""
+
+    GAME_BOSS_SOLVE = """Read this {lang} voicemail, then answer each question about it.
+    The voicemail:
+    {text}
+
+    The questions (each with its options, numbered from 0):
+    {questions}
+
+    Return ONLY JSON: {{"answers": [0]}} with one number per question, in order: the option the voicemail says."""
+
+    GAME_BOSS_GUESS = """These are questions about a voicemail you cannot hear. Guess the most likely answer to each one from
+    the question and its options alone (common sense, how such messages usually go).
+    {questions}
+
+    Return ONLY JSON: {{"answers": [0]}} with one number per question, in order: your best guess (options are numbered from
+    0)."""
 
     GAME_RARITY = """How rare is each numbered {lang} word or phrase below for a learner? Return ONLY JSON:
     {{"items": [{{"n": 1, "rarity": "common"}}]}} with one item per numbered line, in order.
     "common": among the ~500 most used words. "uncommon": among the ~2000 most used. "rare": beyond that. "epic": an idiom,
     slang, or a particle used the way speakers do (doch, halt, mal).
     {lines}"""
-
-    # Scene words that make a group of phrases fit (matched against the latest reply, the player's message and the quest).
-    GAME_TAGS = {
-        "cafe": ["cafe", "café", "kaffee", "coffee", "latte", "cappuccino", "kuchen", "cake", "bäcker", "bakery", "barista",
-                 "order", "bestell", "menu", "speisekarte", "tea", "tee", "kopi", "croissant", "brötchen"],
-        "mensa": ["mensa", "canteen", "cafeteria", "tray", "tablett", "lunch", "mittag", "essen", "food", "meal", "eat",
-                  "queue", "schlange"],
-        "shop": ["shop", "store", "laden", "supermarkt", "supermarket", "kasse", "cashier", "price", "preis", "euro", "buy",
-                 "kauf", "rewe", "aldi", "edeka", "lidl", "receipt"],
-        "campus": ["uni", "university", "universität", "campus", "lecture", "vorlesung", "seminar", "hörsaal", "class", "kurs",
-                   "professor", "prof", "exam", "prüfung", "library", "bibliothek", "student", "studium", "homework",
-                   "hausaufgabe", "notes", "lesson", "teacher", "tutor"],
-        "directions": ["where", "way", "weg", "street", "straße", "left", "right", "links", "rechts", "map", "karte", "lost",
-                       "corner", "ecke", "building", "gebäude", "station", "find"],
-        "transport": ["bus", "train", "zug", "bahn", "tram", "straßenbahn", "ticket", "fahrkarte", "bahnhof", "haltestelle",
-                      "platform", "gleis", "seat", "platz"],
-        "greet": ["hello", "hallo", "morning", "meet", "kennen", "name", "introduce", "bye", "tschüss", "wave", "arrive",
-                  "enter", "stranger", "new"],
-        "feelings": ["tired", "müde", "happy", "sad", "nervous", "angry", "smile", "laugh", "cry", "worried", "excited",
-                     "glad", "upset", "hungry", "cold", "sick", "krank"],
-        "plans": ["tonight", "tomorrow", "weekend", "wochenende", "later", "plan", "treffen", "party", "time", "zeit",
-                  "free", "invite", "together", "abend", "join"],
-        "smalltalk": ["weather", "wetter", "day", "weekend", "family", "hobby", "music", "chat", "talk", "question", "home"],
-        "help": ["help", "hilfe", "understand", "verstehen", "repeat", "explain", "confused", "frage", "slow", "again", "pen"],
-        "agree": ["yes", "agree", "right", "okay", "sure", "idea", "good", "nod"],
-        "disagree": ["disagree", "wrong", "doubt", "argue", "frown", "shake"],
-        "thanks": ["thank", "danke", "gift", "favor", "gives", "hands"],
-        "sorry": ["sorry", "late", "spät", "mistake", "bump", "spill", "forgot", "apolog"],
-        "time": ["clock", "late", "early", "uhr", "minutes", "hour", "deadline", "when"],
-        "weather": ["rain", "regen", "snow", "schnee", "sun", "sonne", "cold", "kalt", "warm", "wind", "umbrella", "schirm"],
-        "home": ["wg", "flat", "apartment", "wohnung", "kitchen", "küche", "room", "zimmer", "roommate", "mitbewohner",
-                 "clean", "dishes", "night"],
-        "phone": ["phone", "handy", "number", "nummer", "text", "message", "nachricht", "whatsapp", "call", "anruf"],
-        "party": ["party", "feier", "beer", "bier", "drink", "club", "birthday", "geburtstag", "dance", "celebrate"],
-        "slang": ["friend", "dude", "kumpel", "buddy", "cool"],
-    }
-
-    # (key, phrase, English meaning, Indonesian meaning, band, tags). "___" is a slot the player fills.
-    _DE = [
-        ("hallo", "Hallo!", "Hello!", "Halo!", "A0", "greet"),
-        ("wie_gehts", "Hey, wie geht's?", "Hey, how's it going?", "Hai, apa kabar?", "A0", "greet smalltalk"),
-        ("morgen", "Guten Morgen!", "Good morning!", "Pagi!", "A0", "greet"),
-        ("tag", "Guten Tag!", "Hello! (polite)", "Selamat siang!", "A0", "greet"),
-        ("abend", "Guten Abend!", "Good evening!", "Malam!", "A0", "greet"),
-        ("tschuess", "Tschüss!", "Bye!", "Dadah!", "A0", "greet"),
-        ("bis_spaeter", "Bis später!", "See you later!", "Sampai nanti ya!", "A0", "greet plans"),
-        ("bis_morgen", "Bis morgen!", "See you tomorrow!", "Sampai besok ya!", "A0", "greet plans"),
-        ("danke", "Danke!", "Thanks!", "Makasih!", "A0", "thanks"),
-        ("danke_schoen", "Danke schön!", "Thank you so much!", "Makasih banyak ya!", "A0", "thanks"),
-        ("bitte", "Bitte.", "Please. / You're welcome.", "Tolong. / Sama-sama.", "A0", "thanks cafe"),
-        ("ja_klar", "Ja, klar!", "Yes, sure!", "Iya dong!", "A0", "agree"),
-        ("nein_danke", "Nein, danke.", "No, thanks.", "Nggak, makasih.", "A0", "disagree cafe"),
-        ("genau", "Genau!", "Exactly!", "Nah, bener!", "A0", "agree"),
-        ("okay_passt", "Okay, passt.", "Okay, that works.", "Oke, sip.", "A0", "agree plans"),
-        ("keine_ahnung", "Keine Ahnung.", "No idea.", "Nggak tahu deh.", "A0", "smalltalk help"),
-        ("alles_gut", "Alles gut?", "All good?", "Aman?", "A0", "feelings greet"),
-        ("alles_klar", "Alles klar!", "Got it! / All good!", "Oke, siap!", "A0", "agree"),
-        ("komm", "Komm!", "Come on!", "Ayo!", "A0", "plans"),
-        ("los_gehts", "Los geht's!", "Let's go!", "Yuk, gas!", "A0", "plans party"),
-        ("entschuldigung", "Entschuldigung!", "Excuse me! / Sorry!", "Permisi! / Maaf!", "A0", "sorry help"),
-        ("kein_problem", "Kein Problem.", "No problem.", "Nggak masalah.", "A0", "agree sorry thanks"),
-        ("wie_bitte", "Wie bitte?", "Sorry, what?", "Hah, gimana?", "A0", "help"),
-        ("ich_heisse", "Ich heiße ___.", "My name is ___.", "Namaku ___.", "A0", "greet smalltalk"),
-        ("wie_heisst_du", "Wie heißt du?", "What's your name?", "Namamu siapa?", "A0", "greet smalltalk"),
-        ("freut_mich", "Freut mich!", "Nice to meet you!", "Senang kenalan!", "A0", "greet"),
-        ("aus_indonesien", "Ich komme aus Indonesien.", "I'm from Indonesia.", "Aku dari Indonesia.", "A0", "smalltalk greet"),
-        ("verstehe_nicht", "Ich verstehe nicht.", "I don't understand.", "Aku nggak ngerti.", "A0", "help"),
-        ("noch_einmal", "Noch einmal, bitte.", "Once more, please.", "Sekali lagi dong.", "A0", "help"),
-        ("langsamer", "Langsamer, bitte.", "Slower, please.", "Pelan-pelan dong.", "A0", "help"),
-        ("haette_gern", "Ich hätte gern ___.", "I'd like ___.", "Aku mau ___ ya.", "A0", "cafe shop mensa"),
-        ("kaffee_bitte", "Einen Kaffee, bitte.", "A coffee, please.", "Kopi satu ya.", "A0", "cafe"),
-        ("was_kostet", "Was kostet das?", "How much is it?", "Ini berapa?", "A0", "shop cafe"),
-        ("zahlen_bitte", "Zahlen, bitte.", "The bill, please.", "Minta bill-nya ya.", "A0", "cafe"),
-        ("wo_ist", "Wo ist ___?", "Where is ___?", "___ di mana?", "A0", "directions"),
-        ("toilette", "Wo ist die Toilette?", "Where's the toilet?", "Toiletnya di mana?", "A0", "directions"),
-        ("lecker", "Lecker!", "Yummy!", "Enak!", "A0", "cafe mensa"),
-        ("super", "Super!", "Great!", "Mantap!", "A0", "feelings agree"),
-        ("muede", "Ich bin müde.", "I'm tired.", "Aku capek.", "A0", "feelings"),
-        ("hunger", "Ich habe Hunger.", "I'm hungry.", "Aku laper.", "A0", "feelings mensa cafe"),
-        ("moment", "Moment mal!", "Wait a sec!", "Bentar!", "A0", "help"),
-        ("echt", "Echt?", "Really?", "Serius?", "A0", "smalltalk"),
-        ("stimmt", "Stimmt.", "True.", "Bener juga.", "A0", "agree"),
-        ("vielleicht", "Vielleicht.", "Maybe.", "Mungkin.", "A0", "plans"),
-        ("gute_nacht", "Gute Nacht!", "Good night!", "Selamat tidur!", "A0", "greet home"),
-        ("prost", "Prost!", "Cheers!", "Cheers!", "A0", "party"),
-        ("mir_gehts_gut", "Mir geht's gut.", "I'm good.", "Aku baik kok.", "A0", "feelings greet"),
-        ("und_dir", "Und dir?", "And you?", "Kamu gimana?", "A0", "greet smalltalk"),
-        ("schade", "Schade!", "Too bad!", "Sayang banget!", "A0", "feelings"),
-        ("weiss_nicht", "Ich weiß nicht.", "I don't know.", "Aku nggak tahu.", "A0", "smalltalk help"),
-        ("tut_mir_leid", "Tut mir leid.", "I'm sorry.", "Maaf ya.", "A0", "sorry"),
-        ("viel_glueck", "Viel Glück!", "Good luck!", "Semoga sukses ya!", "A0", "feelings campus"),
-        ("gute_idee", "Gute Idee!", "Good idea!", "Ide bagus!", "A0", "agree plans"),
-        ("schreib_mir", "Schreib mir!", "Text me!", "Chat aku ya!", "A0", "phone plans"),
-        ("darf_ich", "Darf ich?", "May I?", "Boleh?", "A0", "help"),
-        ("wirklich", "Wirklich?", "Really?", "Beneran?", "A0", "smalltalk"),
-        ("woher", "Woher kommst du?", "Where are you from?", "Kamu dari mana?", "A1", "smalltalk greet"),
-        ("was_studierst", "Was studierst du?", "What do you study?", "Kamu kuliah jurusan apa?", "A1", "campus smalltalk"),
-        ("ich_studiere", "Ich studiere ___.", "I study ___.", "Aku kuliah ___.", "A1", "campus smalltalk"),
-        ("wo_mensa", "Wo ist die Mensa?", "Where's the Mensa?", "Mensa di mana ya?", "A1", "mensa directions campus"),
-        ("mensa_heute", "Was gibt's heute in der Mensa?", "What's on at the Mensa today?", "Hari ini Mensa ada menu apa?", "A1",
-         "mensa"),
-        ("noch_frei", "Ist hier noch frei?", "Is this seat free?", "Di sini kosong nggak?", "A1", "mensa cafe campus transport"),
-        ("ich_nehme", "Ich nehme ___.", "I'll have ___.", "Aku ambil ___.", "A1", "cafe shop mensa"),
-        ("mitnehmen", "Zum Mitnehmen, bitte.", "To go, please.", "Dibungkus ya.", "A1", "cafe"),
-        ("fuer_hier", "Für hier, bitte.", "For here, please.", "Makan di sini ya.", "A1", "cafe"),
-        ("karte_zahlen", "Kann ich mit Karte zahlen?", "Can I pay by card?", "Bisa bayar pakai kartu?", "A1", "shop cafe"),
-        ("schau_nur", "Ich schau nur.", "I'm just looking.", "Lihat-lihat aja kok.", "A1", "shop"),
-        ("ich_suche", "Ich suche ___.", "I'm looking for ___.", "Aku lagi nyari ___.", "A1", "directions shop"),
-        ("bahnhof", "Wie komme ich zum Bahnhof?", "How do I get to the station?", "Ke stasiun lewat mana ya?", "A1",
-         "directions transport"),
-        ("geradeaus", "Geradeaus und dann links.", "Straight on, then left.", "Lurus terus belok kiri.", "A1", "directions"),
-        ("ist_das_weit", "Ist das weit?", "Is it far?", "Jauh nggak?", "A1", "directions"),
-        ("bus_uni", "Welcher Bus fährt zur Uni?", "Which bus goes to the uni?", "Bus yang ke kampus yang mana?", "A1",
-         "transport campus"),
-        ("naechster_zug", "Wann fährt der nächste Zug?", "When's the next train?", "Kereta berikutnya jam berapa?", "A1",
-         "transport time"),
-        ("wie_spaet", "Wie spät ist es?", "What time is it?", "Jam berapa sekarang?", "A1", "time"),
-        ("hast_du_zeit", "Hast du Zeit?", "Do you have time?", "Kamu ada waktu?", "A1", "plans"),
-        ("heute_abend", "Hast du heute Abend Zeit?", "Are you free tonight?", "Nanti malam kamu free?", "A1", "plans party"),
-        ("wollen_wir", "Wollen wir ___?", "Shall we ___?", "Gimana kalau kita ___?", "A1", "plans"),
-        ("lass_uns", "Lass uns ___!", "Let's ___!", "Yuk kita ___!", "A1", "plans"),
-        ("bin_dabei", "Ich bin dabei!", "I'm in!", "Aku ikut!", "A1", "agree plans party"),
-        ("wann_treffen", "Wann treffen wir uns?", "When do we meet?", "Kita ketemu jam berapa?", "A1", "plans time"),
-        ("bis_gleich", "Bis gleich!", "See you in a bit!", "Sampai ketemu bentar lagi!", "A1", "greet plans"),
-        ("es_geht", "Es geht.", "So-so.", "Lumayan lah.", "A1", "feelings"),
-        ("freue_mich", "Ich freue mich!", "I'm so happy! / I can't wait!", "Aku seneng banget!", "A1", "feelings"),
-        ("nervoes", "Ich bin nervös.", "I'm nervous.", "Aku deg-degan.", "A1", "feelings campus"),
-        ("kein_stress", "Kein Stress.", "No stress.", "Santai aja.", "A1", "feelings slang"),
-        ("wiederholen", "Kannst du das wiederholen?", "Can you say that again?", "Bisa diulang nggak?", "A1", "help"),
-        ("was_heisst", "Was heißt ___ auf Deutsch?", "How do you say ___ in German?", "___ bahasa Jermannya apa?", "A1", "help"),
-        ("was_bedeutet", "Was bedeutet das?", "What does that mean?", "Itu artinya apa?", "A1", "help"),
-        ("bisschen_deutsch", "Ich spreche nur ein bisschen Deutsch.", "I only speak a little German.",
-         "Aku cuma bisa dikit bahasa Jerman.", "A1", "help smalltalk"),
-        ("helfen", "Kannst du mir helfen?", "Can you help me?", "Bisa bantu aku nggak?", "A1", "help"),
-        ("finde_ich_gut", "Das finde ich gut.", "I like that.", "Aku suka itu.", "A1", "agree"),
-        ("glaube_nicht", "Ich glaube nicht.", "I don't think so.", "Kayaknya nggak deh.", "A1", "disagree"),
-        ("stimmt_nicht", "Das stimmt nicht.", "That's not true.", "Nggak bener tuh.", "A1", "disagree"),
-        ("na_ja", "Na ja ...", "Well ...", "Ya gimana ya ...", "A1", "disagree smalltalk"),
-        ("klingt_gut", "Das klingt gut.", "That sounds good.", "Kedengarannya oke.", "A1", "agree plans"),
-        ("na_klar", "Na klar!", "Of course!", "Ya iyalah!", "A1", "agree"),
-        ("mal_sehen", "Mal sehen.", "We'll see.", "Lihat nanti deh.", "A1", "plans"),
-        ("kalt_heute", "Heute ist es kalt.", "It's cold today.", "Hari ini dingin.", "A1", "weather smalltalk"),
-        ("regnet", "Es regnet schon wieder.", "It's raining again.", "Hujan lagi deh.", "A1", "weather"),
-        ("mir_ist_kalt", "Mir ist kalt.", "I'm cold.", "Aku kedinginan.", "A1", "feelings weather"),
-        ("dein_tag", "Wie war dein Tag?", "How was your day?", "Harimu gimana?", "A1", "smalltalk"),
-        ("wochenende", "Was machst du am Wochenende?", "What are you doing this weekend?", "Weekend ini mau ngapain?", "A1",
-         "plans smalltalk"),
-        ("muss_los", "Ich muss los.", "I have to go.", "Aku cabut dulu ya.", "A1", "greet plans"),
-        ("spaet_dran", "Ich bin spät dran.", "I'm running late.", "Aku telat nih.", "A1", "sorry time"),
-        ("hoersaal", "Wo ist der Hörsaal?", "Where's the lecture hall?", "Ruang kuliahnya di mana?", "A1", "campus directions"),
-        ("vorlesung", "Wann beginnt die Vorlesung?", "When does the lecture start?", "Kuliahnya mulai jam berapa?", "A1",
-         "campus time"),
-        ("stift", "Hast du einen Stift?", "Do you have a pen?", "Ada pulpen nggak?", "A1", "campus help"),
-        ("muss_lernen", "Ich muss noch lernen.", "I still have to study.", "Aku masih harus belajar.", "A1", "campus plans"),
-        ("wg", "Ich wohne in einer WG.", "I live in a shared flat.", "Aku tinggal di WG, kayak kos bareng gitu.", "A1",
-         "home smalltalk"),
-        ("wlan", "Gibt's hier WLAN?", "Is there Wi-Fi here?", "Di sini ada WiFi nggak?", "A1", "cafe home phone"),
-        ("nummer", "Schick mir deine Nummer.", "Send me your number.", "Kirim nomormu ya.", "A1", "phone plans"),
-        ("komme_gleich", "Ich komme gleich.", "I'll be right there.", "Bentar lagi aku dateng.", "A1", "plans"),
-        ("echt_leid", "Es tut mir echt leid.", "I'm really sorry.", "Maaf banget ya.", "A1", "sorry"),
-        ("macht_nichts", "Macht nichts.", "Never mind.", "Nggak apa-apa kok.", "A1", "sorry agree"),
-        ("spass", "Das macht Spaß!", "This is fun!", "Seru banget!", "A1", "feelings party"),
-        ("glueckwunsch", "Herzlichen Glückwunsch!", "Congratulations!", "Selamat ya!", "A1", "feelings party"),
-        ("besserung", "Gute Besserung!", "Get well soon!", "Cepet sembuh ya!", "A1", "feelings"),
-        ("wie_wars", "Wie war's?", "How was it?", "Gimana tadi?", "A1", "smalltalk"),
-        ("zeig_mal", "Zeig mal!", "Show me!", "Coba lihat!", "A1", "slang help"),
-        ("na_alles_klar", "Na, alles klar?", "Hey, all good?", "Gimana, aman?", "A1", "greet slang"),
-        ("krass", "Krass!", "Wow, that's wild!", "Gila!", "A1", "slang feelings"),
-        ("alter", "Alter!", "Dude!", "Bro!", "A1", "slang"),
-        ("hab_vergessen", "Ich hab's vergessen.", "I forgot.", "Aku lupa.", "A2", "sorry"),
-        ("keine_lust", "Ich hab keine Lust.", "I don't feel like it.", "Aku males.", "A2", "feelings slang"),
-        ("lust_auf", "Hast du Lust auf ___?", "Do you feel like ___?", "Mau ___ nggak?", "A2", "plans"),
-        ("recht", "Da hast du recht.", "You're right.", "Iya, kamu bener.", "A2", "agree"),
-        ("anders", "Ich sehe das anders.", "I see it differently.", "Menurutku beda sih.", "A2", "disagree"),
-        ("meinst_du", "Meinst du?", "You think so?", "Masa sih?", "A2", "disagree smalltalk"),
-        ("ehrlich", "Ehrlich gesagt ...", "Honestly ...", "Jujur aja ...", "A2", "smalltalk"),
-        ("verlaufen", "Ich hab mich verlaufen.", "I'm lost.", "Aku nyasar.", "A2", "directions"),
-        ("umsteigen", "Wo muss ich umsteigen?", "Where do I change?", "Aku harus transit di mana?", "A2", "transport"),
-        ("unterwegs", "Ich bin gerade unterwegs.", "I'm on my way.", "Aku lagi di jalan.", "A2", "plans phone transport"),
-        ("kaputt", "Ich bin total kaputt.", "I'm completely worn out.", "Aku capek banget, sumpah.", "A2", "feelings slang"),
-        ("nervt", "Das nervt.", "That's annoying.", "Nyebelin banget.", "A2", "feelings slang"),
-        ("bock", "Hast du Bock?", "You up for it?", "Mau ikut nggak?", "A2", "slang plans"),
-        ("laeuft", "Läuft bei dir!", "You're on a roll!", "Keren lo!", "A2", "slang"),
-        ("wie_laeufts", "Wie läuft's mit ___?", "How's it going with ___?", "___ gimana, lancar?", "A2", "smalltalk"),
-        ("bestanden", "Ich hab die Prüfung bestanden!", "I passed the exam!", "Aku lulus ujian!", "A2", "campus feelings"),
-        ("abgabe", "Wann ist die Abgabe?", "When's the deadline?", "Deadline-nya kapan?", "A2", "campus time"),
-        ("notizen", "Kannst du mir deine Notizen schicken?", "Can you send me your notes?", "Bisa kirimin catatanmu nggak?",
-         "A2", "campus help"),
-        ("kaffee_trinken", "Gehen wir einen Kaffee trinken?", "Shall we grab a coffee?", "Ngopi yuk?", "A2", "cafe plans"),
-        ("lade_ein", "Ich lade dich ein.", "My treat.", "Aku traktir.", "A2", "cafe party"),
-        ("stimmt_so", "Stimmt so.", "Keep the change.", "Kembaliannya ambil aja.", "A2", "cafe"),
-        ("auch_in", "Haben Sie das auch in ___?", "Do you have this in ___ too?", "Ada yang ___ juga nggak?", "A2", "shop"),
-        ("vermisse", "Ich vermisse meine Familie.", "I miss my family.", "Aku kangen keluargaku.", "A2", "feelings smalltalk"),
-        ("kein_ding", "Kein Ding.", "No biggie.", "Santai, bukan apa-apa.", "A2", "slang thanks"),
-        ("geil", "Geil!", "Awesome!", "Mantul!", "A2", "slang"),
-        ("putzen", "Wer ist dran mit Putzen?", "Whose turn is it to clean?", "Giliran siapa bersih-bersih?", "A2", "home"),
-        ("koennten_sie", "Könnten Sie mir bitte helfen?", "Could you help me, please?", "Permisi, bisa bantu saya?", "A2",
-         "help"),
-        ("hat_spass", "Hat Spaß gemacht!", "That was fun!", "Tadi seru banget!", "A2", "feelings party"),
-    ]
-
-    # English: "en" says when to use it (the phrase is English already).
-    _EN = [
-        ("hi", "Hey, how's it going?", "a friendly greeting", "Hai, apa kabar?", "A0", "greet smalltalk"),
-        ("nice_meet", "Nice to meet you.", "when you meet someone new", "Senang kenalan.", "A0", "greet"),
-        ("name", "What's your name?", "asking someone's name", "Namamu siapa?", "A0", "greet smalltalk"),
-        ("from", "I'm from Indonesia.", "saying where you come from", "Aku dari Indonesia.", "A0", "smalltalk greet"),
-        ("thanks", "Thanks so much!", "a warm thank you", "Makasih banyak!", "A0", "thanks"),
-        ("no_worries", "No worries.", "it's fine, or you're welcome", "Santai aja.", "A1", "thanks sorry"),
-        ("sorry_late", "Sorry, I'm late.", "apologizing for being late", "Maaf, aku telat.", "A1", "sorry time"),
-        ("excuse_me", "Excuse me.", "getting someone's attention politely", "Permisi.", "A0", "help sorry"),
-        ("say_again", "Could you say that again?", "asking someone to repeat", "Bisa diulang?", "A1", "help"),
-        ("what_mean", "What does ___ mean?", "asking for a meaning", "___ artinya apa?", "A1", "help"),
-        ("help_me", "Can you help me?", "asking for help", "Bisa bantu aku?", "A0", "help"),
-        ("dont_get", "I don't get it.", "you don't understand", "Aku nggak ngerti.", "A1", "help"),
-        ("like", "I'd like ___, please.", "ordering politely", "Aku mau ___ ya.", "A0", "cafe shop mensa"),
-        ("coffee", "Can I get a coffee?", "ordering a coffee", "Kopi satu ya?", "A0", "cafe"),
-        ("how_much", "How much is this?", "asking the price", "Ini berapa?", "A0", "shop cafe"),
-        ("card", "Can I pay by card?", "paying by card", "Bisa bayar pakai kartu?", "A1", "shop cafe"),
-        ("here_go", "For here or to go?", "what staff ask when you order", "Makan sini atau bungkus?", "A1", "cafe"),
-        ("bathroom", "Where's the bathroom?", "asking for the toilet", "Toiletnya di mana?", "A0", "directions"),
-        ("get_to", "How do I get to ___?", "asking the way", "Ke ___ lewat mana?", "A1", "directions transport"),
-        ("far", "Is it far from here?", "asking how far", "Jauh nggak dari sini?", "A1", "directions"),
-        ("straight", "Go straight and turn left.", "giving directions", "Lurus terus belok kiri.", "A1", "directions"),
-        ("lost", "I'm lost.", "you don't know where you are", "Aku nyasar.", "A1", "directions"),
-        ("time", "What time is it?", "asking the time", "Jam berapa sekarang?", "A0", "time"),
-        ("free_tonight", "Are you free tonight?", "inviting someone", "Nanti malam free nggak?", "A1", "plans party"),
-        ("grab_coffee", "Let's grab a coffee.", "a casual invitation", "Ngopi yuk.", "A1", "plans cafe"),
-        ("sounds_good", "Sounds good!", "agreeing to a plan", "Oke, boleh!", "A0", "agree plans"),
-        ("im_in", "I'm in!", "joining a plan", "Aku ikut!", "A1", "agree plans party"),
-        ("next_time", "Maybe next time.", "saying no softly", "Lain kali aja ya.", "A1", "plans disagree"),
-        ("see_later", "See you later!", "saying bye", "Sampai nanti!", "A0", "greet"),
-        ("take_care", "Take care!", "a warm goodbye", "Hati-hati ya!", "A0", "greet"),
-        ("tired", "I'm so tired.", "you need a rest", "Aku capek banget.", "A0", "feelings"),
-        ("starving", "I'm starving.", "you are very hungry", "Aku laper banget.", "A1", "feelings mensa cafe"),
-        ("awesome", "That's awesome!", "something is great", "Keren banget!", "A0", "feelings"),
-        ("too_bad", "That's too bad.", "showing sympathy", "Sayang banget.", "A1", "feelings"),
-        ("nervous", "I'm a bit nervous.", "you feel nervous", "Aku agak deg-degan.", "A1", "feelings campus"),
-        ("agree", "I agree.", "you think the same", "Aku setuju.", "A0", "agree"),
-        ("not_sure", "I'm not sure about that.", "polite doubt", "Aku nggak yakin sih.", "A2", "disagree"),
-        ("fair_enough", "Fair enough.", "accepting a point", "Oke, masuk akal.", "A2", "agree"),
-        ("no_way", "No way!", "surprise or disbelief", "Masa sih!", "A1", "smalltalk slang"),
-        ("study", "What do you study?", "asking someone's major", "Kamu kuliah jurusan apa?", "A1", "campus smalltalk"),
-        ("deadline", "When's the deadline?", "asking when work is due", "Deadline-nya kapan?", "A2", "campus time"),
-        ("notes", "Can you send me the notes?", "asking for class notes", "Bisa kirim catatannya?", "A2", "campus help"),
-        ("weekend", "How was your weekend?", "small talk on a Monday", "Weekend kemarin gimana?", "A1", "smalltalk"),
-        ("freezing", "It's freezing today.", "very cold weather", "Dingin banget hari ini.", "A1", "weather"),
-        ("text_me", "Text me!", "keeping in touch", "Chat aku ya!", "A0", "phone plans"),
-        ("have_to_go", "I have to go.", "leaving", "Aku harus pergi.", "A0", "greet plans"),
-        ("good_luck", "Good luck!", "wishing someone well", "Semoga sukses!", "A0", "feelings campus"),
-        ("congrats", "Congrats!", "celebrating someone", "Selamat ya!", "A0", "feelings party"),
-        ("my_bad", "My bad.", "a casual sorry", "Salahku.", "A2", "sorry slang"),
-        ("never_mind", "Never mind.", "forget it", "Nggak jadi deh.", "A1", "sorry"),
-        ("hang_on", "Hang on a sec.", "wait a moment", "Bentar ya.", "A1", "help slang"),
-        ("whats_up", "What's up?", "a casual hello", "Gimana, ada apa?", "A1", "greet slang"),
-    ]
-
-    GAME_CHUNKS = {lang: [{"id": f"{lang}_{k}", "text": t, "en": en, "id_": idn, "band": b, "tags": tags.split()}
-                          for k, t, en, idn, b, tags in rows]
-                   for lang, rows in (("de", _DE), ("en", _EN))}
 
     GAME_BADGES = [
         ("first_sentence", "First sentence", "You wrote a whole sentence yourself."),
@@ -12361,6 +13528,18 @@ def _(
                      "B1": "sentences of 8-15 words that may join two ideas", "B2": "natural speed with some idioms",
                      "C1": "like a native speaker, slang allowed"}
         INTERNATIONAL = {"okay", "ok", "super", "hi", "cool", "wifi", "wlan", "bro", "deadline", "party"}
+        # quality gates: the model's mistakes (a wrong answer key, text too hard, a quest done that was not) never reach the
+        # reader; a failed gate means another try, then something safe (counted in meta learn_stats["gates"])
+        SIMILAR = 0.5        # word overlap (Jaccard) of title and goal that makes a quest a repeat
+        RECENT = 10          # quests done, skipped or marked bad that a new one must not repeat
+        BAD_KEEP = 20        # what the reader marked bad (meta learn_bad)
+        BOSS_ASK, BOSS_SHOW, BOSS_TRIES = 5, 3, 2   # questions asked of the model, shown, and generations at most
+        BOSS_COVER, BOSS_SLACK = 0.9, 2             # everyday words in the voicemail, and words over the band's sentences
+        BOSS_TOP = {"A0": 1000, "A1": 1000, "A2": 2000, "B1": 4000}  # the frequency list's top N per band (B2 up: no check)
+        QUOTE_SHARE = 0.8    # how much of the judge's quote must be in the player's message, in order
+        GENERIC = {"say", "ask", "tell", "use", "try", "make", "get", "give", "someone", "something", "player", "character",
+                   "scene", "story", "phrase", "word", "words", "german", "english", "indonesian", "deutsch", "small", "short",
+                   "simple", "quest", "goal", "speak", "talk"}
 
         def _game_init(self):
             self.game_listeners = []  # fn(chat_id, event) for small celebrations (the widget's game_event)
@@ -12420,6 +13599,27 @@ def _(
         def norm(text):
             """Lowercase words separated by single spaces (punctuation and quote marks gone): how phrases are matched."""
             return re.sub(r"\s+", " ", re.sub(r"[^\w\s]", " ", str(text or "").casefold())).strip()
+
+        # ---------- the quality log ----------
+
+        def _gate(self, key, n=1):
+            """Count a decision of a quality gate (shown on the page as the quality line)."""
+            try:
+                Reader.gate(self.store, key, n)
+            except Exception:
+                pass  # bookkeeping never stops the game
+
+        def _remember_bad(self, kind, text):
+            """Something the reader marked as bad (a quest, a boss answer): meta learn_bad, the last 20."""
+            with self.store.lock:
+                rows = [x for x in self.store.meta_get("learn_bad") or [] if isinstance(x, dict)]
+                rows.append({"kind": kind, "text": str(text or "")[:300], "at": round(time.time(), 1)})
+                self.store.meta_set("learn_bad", rows[-self.BAD_KEEP:])
+
+        def quality(self):
+            """{gate: count} of the gates that fired (none: {})."""
+            gates = (self.store.meta_get("learn_stats") or {}).get("gates") or {}
+            return {k: int(v) for k, v in gates.items() if isinstance(v, (int, float)) and v}
 
         # ---------- the reader's level ----------
 
@@ -12619,10 +13819,17 @@ def _(
                     return m["content"]
             return ""
 
-        def chunks(self, chat_id, n=6):
+        @staticmethod
+        def _tag_hits(text):
+            """{tag: how many of its scene words the text has} (GAME_TAGS)."""
+            blob = " " + " ".join(set(TXT.words(text))) + " "  # a key matches a whole word, or the start of one of 4+ letters
+            return {tag: sum(1 for k in keys if (" " + k + ("" if len(k) >= 4 else " ")) in blob)
+                    for tag, keys in GAME_TAGS.items()}
+
+        def chunks(self, chat_id, n=6, extra=""):
             """Phrases for this scene and the reader's band, no model call: the active quests' phrases first, then those
-            whose tags match the latest messages, near the reader's band, not mastered yet (rotating daily). Each with
-            "uses" and "mastered"."""
+            whose tags match the latest messages (and `extra`, e.g. a quest's goal), near the reader's band, not mastered
+            yet (rotating daily). Each with "uses" and "mastered"."""
             lang = self._game_lang(chat_id)
             kit = GAME_CHUNKS.get(lang) or []
             if not kit:
@@ -12631,10 +13838,8 @@ def _(
             uses = self.chunk_uses(lang)
             active = self._quests(chat_id)["active"] if chat_id and self.store.chat(chat_id) else []
             hints = {h for q in active for h in q.get("hint_chunks") or []}
-            words = set(TXT.words(self._scene_text(chat_id) + " " + " ".join(q.get("goal", "") for q in active)))
-            blob = " " + " ".join(words) + " "  # a key matches a whole word, or the start of one when it has 4+ letters
-            tag_hits = {tag: sum(1 for k in keys if (" " + k + ("" if len(k) >= 4 else " ")) in blob)
-                        for tag, keys in GAME_TAGS.items()}
+            tag_hits = self._tag_hits(self._scene_text(chat_id) + " " + " ".join(q.get("goal", "") for q in active) + " "
+                                      + str(extra or ""))
             day = self._today()
             scored = []
             for ch in kit:
@@ -12670,10 +13875,12 @@ def _(
             return cache[lang]
 
         @classmethod
-        def own_words(cls, text, lang, inserted=()):
+        def own_words(cls, text, lang, inserted=(), names=()):
             """How many words of `lang` the reader typed themselves in a message: text they inserted from suggestions or
-            phrase chips does not count, translations in parentheses do not count, Indonesian never counts. A sentence
-            in `lang` counts its words; elsewhere only known words of `lang` count ("Aku bilang danke")."""
+            phrase chips does not count, translations in parentheses do not count, the story's names (`names`, lowercase
+            words as Reader.names gives them) do not count, Indonesian never counts. A sentence
+            in `lang` counts its words; elsewhere only words of `lang` count: the phrase kit's, and any the frequency lists
+            clearly put in `lang` ("Aku bilang danke", "Aku pesan Kaffee")."""
             t = str(text or "")
             for s in inserted or ():
                 s = str(s or "").strip()
@@ -12693,9 +13900,11 @@ def _(
             for seg in segs:
                 is_lang = TXT.lang_of(seg) == lang
                 for w in TXT.words(seg):
-                    if w.isdigit() or w in cls.INTERNATIONAL:
+                    if w.isdigit() or w in cls.INTERNATIONAL or w in names:
                         continue
-                    if (is_lang and (w not in other or w in lex)) or (not is_lang and w in lex and w not in other):
+                    if is_lang:
+                        n += w not in other or w in lex
+                    elif w not in other and (w in lex or Freq.word_lang(w) == lang):
                         n += 1
             return n
 
@@ -12712,7 +13921,7 @@ def _(
             if not lang or not m or m["role"] != "user" or m["chat_id"] != chat_id:
                 return False
             typed = self._typed(m)
-            n = self.own_words(typed, lang, (m.get("meta") or {}).get("inserted") or [])
+            n = self.own_words(typed, lang, (m.get("meta") or {}).get("inserted") or [], Reader.names(c["cards"]))
             if n:
                 self._gain(chat_id, lang, min(self.WORD_XP_MAX, self.WORD_XP * n), "own words")
                 if n >= 3:
@@ -12788,21 +13997,113 @@ def _(
             q = ((self.store.chat(chat_id) or {}).get("settings") or {}).get("quests") or {}
             return {"active": [x for x in q.get("active") or [] if isinstance(x, dict)],
                     "done": [x for x in q.get("done") or [] if isinstance(x, dict)],
+                    "recent": [x for x in q.get("recent") or [] if isinstance(x, dict)],
                     "next_at": q.get("next_at"), "turns": int(q.get("turns") or 0)}
 
         def _save_quests(self, chat_id, q):
             self.store.chat_settings(chat_id, quests={"active": q["active"][-self.MAX_QUESTS:], "done": q["done"][-30:],
+                                                      "recent": (q.get("recent") or [])[-self.RECENT:],
                                                       "next_at": q.get("next_at"), "turns": int(q.get("turns") or 0)})
 
         def quests(self, chat_id):
-            """{"active": [quest], "done": [quest, newest first, up to 10], "next_at", "turns"}."""
+            """{"active": [quest], "done": [quest, newest first, up to 10], "recent": [skipped or bad: {"title", "goal",
+            "kind", "at"}], "next_at", "turns"}."""
             q = self._quests(chat_id)
             return {**q, "done": list(reversed(q["done"]))[:10]}
 
+        @staticmethod
+        def _clean(text, n):
+            return re.sub(r"\s+", " ", str(text or "")).strip()[:n]
+
+        @classmethod
+        def _quest_words(cls, text):
+            """The words that make a quest what it is (stopwords and language names aside), for spotting repeats."""
+            return {w for w in TXT.words(text) if len(w) > 1 and w not in TXT.ALL_STOP and w not in cls.GENERIC}
+
+        @classmethod
+        def _similar(cls, a, b):
+            wa, wb = cls._quest_words(a), cls._quest_words(b)
+            return bool(wa and wb) and len(wa & wb) / len(wa | wb) >= cls.SIMILAR
+
+        @classmethod
+        def _scene_fit(cls, goal, scene, names=()):
+            """The goal is about this scene: one of its words (3+ letters, not a stopword) is in the scene, or the story
+            character it names is there. True when there is no scene yet or the goal has no such word to look for."""
+            if not str(scene or "").strip():
+                return True
+
+            def stem(w):  # "orders" and "order", "coffees" and "coffee"
+                return w[:5] if len(w) > 5 else w
+            seen = {stem(w) for w in TXT.words(scene)}
+            names = set(names or ())
+            named = [w for w in TXT.words(goal) if w in names]
+            if named:
+                return any(stem(w) in seen for w in named)
+            words = [w for w in TXT.words(goal) if len(w) >= 3 and w not in TXT.ALL_STOP and w not in cls.GENERIC]
+            return not words or any(stem(w) in seen for w in words)
+
+        @staticmethod
+        def _quest_cands(got):
+            """The quests in the model's answer: {"quests": [...]} or one quest object."""
+            if not isinstance(got, dict):
+                return []
+            if isinstance(got.get("quests"), list):
+                return [x for x in got["quests"] if isinstance(x, dict)][:5]
+            return [got] if got.get("title") or got.get("goal") else []
+
+        def _quest_pick(self, chat_id, lang, band, cands, scene, names):
+            """The best of the model's quests that passes the checks (no model call): a title and a goal, not a repeat of
+            an active, recent, skipped or bad quest, about this scene; its phrases are real ones up to the reader's band
+            (more of them is better). Each rejection is counted. The quest's fields, or None."""
+            kit = {ch["id"]: ch for ch in GAME_CHUNKS.get(lang, [])}
+            rb = Reader.order(band)
+            q = self._quests(chat_id)
+            seen = [f"{x.get('title', '')} {x.get('goal', '')}" for x in q["active"] + q["done"][-self.RECENT:]
+                    + q["recent"][-self.RECENT:]]
+            best, best_score = None, None
+            for cand in cands:
+                title, goal = self._clean(cand.get("title"), 60), self._clean(cand.get("goal"), 300)
+                if not title or not goal:
+                    continue
+                if any(self._similar(f"{title} {goal}", s) for s in seen):
+                    self._gate("quest_similar")
+                    continue
+                if not self._scene_fit(goal, scene, names):
+                    self._gate("quest_off_scene")
+                    continue
+                raw = cand.get("hint_chunks") if isinstance(cand.get("hint_chunks"), list) else []
+                hints = [h for h in dict.fromkeys(str(x).strip() for x in raw)
+                         if h in kit and Reader.order(kit[h]["band"]) <= rb][:3]
+                if best_score is None or len(hints) > best_score:
+                    best_score = len(hints)
+                    best = {"title": title, "goal": goal, "hint_chunks": hints,
+                            "check": self._clean(cand.get("check"), 300) or goal, "reward": self._clean(cand.get("reward"), 300)}
+                seen.append(f"{title} {goal}")  # two alike in one answer: the first stays
+            if best and not best["hint_chunks"] and band in ("A0", "A1"):  # a beginner gets phrases that fit the goal
+                want = {t for t, n in self._tag_hits(best["goal"]).items() if n}
+                best["hint_chunks"] = [ch["id"] for ch in self.chunks(chat_id, 12, extra=best["goal"])
+                                       if want & set(ch["tags"]) and Reader.order(ch["band"]) <= rb][:2]
+            return best
+
+        def _quest_template(self, chat_id, lang, band):
+            """A safe quest when the model gave none that passes: say a phrase of the kit that fits the scene."""
+            rb = Reader.order(band)
+            q = self._quests(chat_id)
+            used = " ".join(x.get("goal", "") for x in q["active"] + q["recent"][-self.RECENT:] + q["done"][-self.RECENT:])
+            label = Lang.LABEL.get(lang, lang)
+            for ch in self.chunks(chat_id, 12):
+                if Reader.order(ch["band"]) > rb or f'"{ch["text"]}"' in used:
+                    continue
+                return {"title": "Use a phrase", "goal": f'Say "{ch["text"]}" to someone in this scene.',
+                        "hint_chunks": [ch["id"]], "check": f"The player uses this phrase or something close to it in {label}.",
+                        "reward": "They react warmly and the scene goes on.", "template": True}
+            return None
+
         def quest_new(self, chat_id, stop=None, auto=False):
-            """A small quest for the current scene at the reader's band (one model request, JSON). auto: offered by the
-            story after a reply (background lane; nothing when one is active by then). Returns the quest, or None when the
-            model gave nothing usable or it was cancelled."""
+            """A small quest for the current scene at the reader's band: the model offers three (one request, JSON), the
+            best that passes the checks is taken, else a quest made from a phrase of the kit. auto: offered by the story
+            after a reply (background lane; nothing when one is active by then). Returns the quest, or None when it was
+            cancelled (or no phrase fits either)."""
             stop = stop or self.halt
             chat = self.store.chat(chat_id)
             if not chat or chat["kind"] not in ("rp", "group"):
@@ -12819,24 +14120,25 @@ def _(
             label = Lang.LABEL.get(lang, lang)
             rd = self.reader(lang)
             kit = self.chunks(chat_id, 12)
-            scene = self._last_reply(chat_id)[-1500:] or "(the story is just starting)"
+            scene = self._last_reply(chat_id)[-1500:]
+            recent = [x.get("title") for x in q["active"] + q["done"][-self.RECENT:] + q["recent"][-self.RECENT:]
+                      if x.get("title")]
+            avoid = ("Not one of these (the player had them lately): " + "; ".join(dict.fromkeys(recent)) + "\n") \
+                if recent else ""
             prompt = GAME_QUEST.format(lang=label, band=rd["band"], size=self.QUEST_SIZE.get(rd["band"], "a few sentences"),
-                                       scene=scene, kit="\n".join(f"{ch['id']}: {ch['text']} = {ch['en']}" for ch in kit) or "-")
+                                       scene=scene or "(the story is just starting)", avoid=avoid,
+                                       kit="\n".join(f"{ch['id']}: {ch['text']} = {ch['en']}" for ch in kit) or "-")
             with LLM_CLIENT.lane(LLM.BACKGROUND if auto else LLM.ASKED):
-                got = self._ask_json(c, prompt, 700, stop, temperature=0.7)
+                got = self._ask_json(c, prompt, 1400, stop, temperature=0.7)
             if self.dead or stop.is_set():
                 return None
-            title = re.sub(r"\s+", " ", str(got.get("title") or "")).strip()[:60]
-            goal = re.sub(r"\s+", " ", str(got.get("goal") or "")).strip()[:300]
-            if not title or not goal:
-                return None
-            ids = {ch["id"] for ch in GAME_CHUNKS.get(lang, [])}
-            hints = [str(h).strip() for h in (got.get("hint_chunks") or []) if str(h).strip() in ids] \
-                if isinstance(got.get("hint_chunks"), list) else []
-            quest = {"id": "q" + secrets.token_hex(4), "lang": lang, "title": title, "goal": goal,
-                     "hint_chunks": list(dict.fromkeys(hints))[:3],
-                     "check": re.sub(r"\s+", " ", str(got.get("check") or "")).strip()[:300] or goal,
-                     "reward": re.sub(r"\s+", " ", str(got.get("reward") or "")).strip()[:300],
+            fields = self._quest_pick(chat_id, lang, rd["band"], self._quest_cands(got), scene, Reader.names(c["cards"]))
+            if not fields:
+                fields = self._quest_template(chat_id, lang, rd["band"])
+                if not fields:
+                    return None
+                self._gate("quest_template")
+            quest = {"id": "q" + secrets.token_hex(4), "lang": lang, **fields,
                      "xp": self.QUEST_XP, "created": round(time.time(), 1), "turn": chat.get("head_id"), "done_at": None}
             with self.store.lock:  # read again: a quest may have started meanwhile
                 q = self._quests(chat_id)
@@ -12848,19 +14150,53 @@ def _(
             self._event(chat_id, {"type": "quest_new", "quest": quest})
             return quest
 
-        def quest_skip(self, chat_id, qid):
-            """Drop an active quest, no penalty. The next one comes after a few turns. Returns quests()."""
+        def _drop_quest(self, chat_id, qid, kind):
+            """An active quest out, remembered as skipped or bad (a new quest must not repeat it). Returns it."""
             with self.store.lock:
                 q = self._quests(chat_id)
-                if not any(x.get("id") == qid for x in q["active"]):
+                quest = next((x for x in q["active"] if x.get("id") == qid), None)
+                if not quest:
                     raise self.Error("That quest is no longer there.")
                 q["active"] = [x for x in q["active"] if x.get("id") != qid]
                 q["turns"] = 0
+                q["recent"].append({"title": quest.get("title", ""), "goal": quest.get("goal", ""), "kind": kind,
+                                    "at": round(time.time(), 1)})
                 self._save_quests(chat_id, q)
+            return quest
+
+        def quest_skip(self, chat_id, qid):
+            """Drop an active quest, no penalty. The next one comes after a few turns. Returns quests()."""
+            self._drop_quest(chat_id, qid, "skip")
             return self.quests(chat_id)
 
+        def quest_bad(self, chat_id, qid, stop=None):
+            """The reader says a quest is bad (it makes no sense, does not fit): dropped like a skip, remembered (meta
+            learn_bad), and a new one made at once (the reader's lane). {"quests": quests(), "quest": the new one, or None
+            when cancelled}."""
+            quest = self._drop_quest(chat_id, qid, "bad")
+            self._gate("quest_bad")
+            self._remember_bad("quest", f"{quest.get('title', '')}: {quest.get('goal', '')}")
+            with LLM_CLIENT.lane(LLM.ASKED):
+                new = self.quest_new(chat_id, stop=stop)
+            return {"quests": self.quests(chat_id), "quest": new}
+
+        def _quote_ok(self, quote, text, lang):
+            """The judge's quote is really in the player's message: at least 80% of its words there, in order (case,
+            punctuation and spacing aside), and it holds a word of the language."""
+            qt, mt = self.norm(quote).split(), self.norm(text).split()
+            if not qt or not mt:
+                return False
+            prev = [0] * (len(mt) + 1)  # the longest common subsequence of the two word lists
+            for a in qt:
+                cur = [0]
+                for j, b in enumerate(mt):
+                    cur.append(prev[j] + 1 if a == b else max(prev[j + 1], cur[j]))
+                prev = cur
+            return prev[-1] >= self.QUOTE_SHARE * len(qt) and self.own_words(quote, lang) > 0
+
         def quest_judge(self, chat_id, uid, stop=None):
-            """Did this player message complete active quests? One request for all of them. Done quests give XP, a
+            """Did this player message complete active quests? One request for all of them. A quest counts only with
+            evidence: the judge quotes the words that do it, and the quote must be in the message. Done quests give XP, a
             quest_done event, and their reward goes into the next turn's note. {"done": [ids], "why": {id: str}}, or None
             when cancelled. No request when the message has no word of the quests' language."""
             stop = stop or self.halt
@@ -12879,16 +14215,23 @@ def _(
                                        scene=self._last_reply(chat_id, before=uid)[-1200:] or "-",
                                        quests="\n".join(f"- id {x['id']}: {x['goal']} Counts when: {x.get('check') or x['goal']}"
                                                         for x in active))
-            got = self._ask_json(self._ctx(chat_id), prompt, 400, stop, temperature=0.2)
+            got = self._ask_json(self._ctx(chat_id), prompt, 500, stop, temperature=0.2)
             if self.dead or stop.is_set():
                 return None
             ids = {x["id"] for x in active}
             done = [str(i) for i in (got.get("done") or []) if str(i) in ids] if isinstance(got.get("done"), list) else []
-            why_raw = got.get("why") if isinstance(got.get("why"), dict) else {}
-            why = {i: re.sub(r"\s+", " ", str(why_raw.get(i) or "")).strip()[:200] for i in done}
+            quotes = got.get("quote") if isinstance(got.get("quote"), dict) else {}
+            kept = []
             for i in dict.fromkeys(done):
+                if self._quote_ok(str(quotes.get(i) or ""), typed, lang):
+                    kept.append(i)
+                else:
+                    self._gate("judge_no_quote")
+            why_raw = got.get("why") if isinstance(got.get("why"), dict) else {}
+            why = {i: re.sub(r"\s+", " ", str(why_raw.get(i) or "")).strip()[:200] for i in kept}
+            for i in kept:
                 self._quest_done(chat_id, i, why.get(i, ""), uid)
-            return {"done": list(dict.fromkeys(done)), "why": why}
+            return {"done": kept, "why": why}
 
         def _quest_done(self, chat_id, qid, why, uid):
             with self.store.lock:
@@ -12953,9 +14296,23 @@ def _(
                 return False
             return bool(self.store.one("SELECT id FROM vocab WHERE kind = 'word' AND rarity = '' LIMIT 1"))
 
+        def _rarity_merge(self, term, lang, model):
+            """A card's rarity from the model's word and the frequency list: the model's "epic" (idioms, slang, particles:
+            no list knows those) wins; else the list's "common" or "uncommon"; else the model's word; else "rare" when the
+            list is sure the word is beyond the 2000 most common; else "". A list decision is counted (rarity_list)."""
+            model = model if model in self.RARITIES else ""
+            if model == "epic":
+                return model
+            listed, sure = Freq.rarity(term, lang)
+            out = listed if listed in ("common", "uncommon") else model or ("rare" if sure else "")
+            if out != model:
+                self._gate("rarity_list")
+            return out
+
         def fill_rarity(self, stop=None, limit=20):
-            """Rarity for old word cards that have none (background, one request for up to `limit` cards of one language).
-            A card the model leaves out twice is given up. Returns how many got one."""
+            """Rarity for old word cards that have none (background, one request for up to `limit` cards of one language:
+            epic needs the model), merged with the frequency list (_rarity_merge). A card that still has none after two
+            tries is given up. Returns how many got one."""
             stop = stop or self.halt
             rows = [r for r in self.store.q("SELECT id, term, lang FROM vocab WHERE kind = 'word' AND rarity = '' "
                                             "ORDER BY id DESC LIMIT 200") if self._rarity_tries.get(r["id"], 0) < 2]
@@ -12973,7 +14330,7 @@ def _(
                 it = next((x for x in items if str(x.get("n")) == str(k + 1)), None)
                 if it is None and len(items) == len(rows):
                     it = items[k]
-                rar = str((it or {}).get("rarity") or "").strip().lower()
+                rar = self._rarity_merge(r["term"], lang, str((it or {}).get("rarity") or "").strip().lower())
                 if rar in self.RARITIES:
                     self.store.x("UPDATE vocab SET rarity = ? WHERE id = ? AND rarity = ''", (rar, r["id"]))
                     n += 1
@@ -13030,9 +14387,77 @@ def _(
                 here = []
             return (here or chars)[0]["name"]
 
+        @classmethod
+        def _boss_words(cls, band):
+            """Most words in a sentence of the voicemail at this band (BOSS_SIZE "a-b words", with slack), or None."""
+            m = re.search(r"(\d+)-(\d+) words", cls.BOSS_SIZE.get(band, ""))
+            return int(m.group(2)) + cls.BOSS_SLACK if m else None
+
+        def _boss_level(self, data, lang, step, names=()):
+            """The checks of a voicemail that need no model: in the language, sentences no longer than the band's (two
+            words of slack), 90% of its words among the band's most common ones (names and the phrase kit aside), an English
+            version. What is wrong, as rules for the next try ([] when it passes)."""
+            why = []
+            text = data["text"]
+            if TXT.lang_of(text) != lang:
+                why.append(f"the message only in {Lang.LABEL.get(lang, lang)}")
+            most = self._boss_words(step)
+            if most and max((len(Freq.tokens(s)) for s in TXT.sentences(text)), default=0) > most:
+                why.append(f"sentences of at most {most - self.BOSS_SLACK} words")
+            top = self.BOSS_TOP.get(step)
+            if top and Freq.coverage(text, lang, top, skip=names, known=Reader.known(lang, step)) < self.BOSS_COVER:
+                why.append("only the most common everyday words")
+            if not data.get("en"):
+                why.append('"en": the message in English')
+            return why
+
+        @staticmethod
+        def _boss_qtext(qs):
+            return "\n".join(f"{i + 1}. {q['q']}\n" + "\n".join(f"   {j}) {o}" for j, o in enumerate(q["options"]))
+                             for i, q in enumerate(qs))
+
+        def _boss_answers(self, c, prompt, n, stop):
+            """The model's pick per question ([index or None] * n; temperature 0), or None when cancelled."""
+            got = self._ask_json(c, prompt, 200 + 20 * n, stop, temperature=0)
+            if self.dead or stop.is_set():
+                return None
+            raw = got.get("answers") if isinstance(got.get("answers"), list) else []
+            out = []
+            for i in range(n):
+                try:
+                    a = int(raw[i])
+                except (IndexError, TypeError, ValueError):
+                    a = None
+                out.append(a if a is not None and 0 <= a < 4 else None)
+            return out
+
+        def _boss_verify(self, c, data, lang, stop):
+            """Two more requests check the questions. With the voicemail but not the key (the blind solve): a question
+            answered otherwise has a wrong key or is unclear, and is dropped. Without the voicemail (the guess check): one
+            answered right anyway is guessable, used only to fill up. The questions to show (up to 3, in their order), or
+            None when cancelled."""
+            qs = data["questions"]
+            solved = self._boss_answers(c, GAME_BOSS_SOLVE.format(lang=Lang.LABEL.get(lang, lang), text=data["text"],
+                                                                  questions=self._boss_qtext(qs)), len(qs), stop)
+            if solved is None:
+                return None
+            self._gate("boss_wrong_key", sum(1 for q, a in zip(qs, solved) if a is not None and a != q["answer"]))
+            kept = [q for q, a in zip(qs, solved) if a == q["answer"]]
+            if len(kept) < self.BOSS_SHOW:
+                return kept
+            guessed = self._boss_answers(c, GAME_BOSS_GUESS.format(questions=self._boss_qtext(kept)), len(kept), stop)
+            if guessed is None:
+                return None
+            easy = [a == q["answer"] for q, a in zip(kept, guessed)]
+            self._gate("boss_guessable", sum(easy))
+            pick = sorted(range(len(kept)), key=lambda i: easy[i])[:self.BOSS_SHOW]  # stable: the hard ones first
+            return [kept[i] for i in sorted(pick)]
+
         def boss(self, chat_id, stop=None, force=False):
             """A short voicemail from a character of the story, one step above the reader's band, with 3 questions and a
-            reply to write. The answers are checked by boss_check. None when the model gave nothing usable."""
+            reply to write (boss_check scores it). The model writes 5 questions; the voicemail must pass the checks that
+            need no model (_boss_level), then a blind solve and a guess check (_boss_verify) keep 3 sound questions.
+            Otherwise it is written again (two tries at most), then a friendly error. None when cancelled."""
             stop = stop or self.halt
             sid = self._story_chat(chat_id)
             if not sid:
@@ -13045,21 +14470,37 @@ def _(
             rd = self.reader(lang)
             step = rd["next_band"] or rd["band"]
             who = self._boss_from(sid, c)
-            prompt = GAME_BOSS.format(who=who, lang=label, band=rd["band"], step=step,
-                                      size=self.BOSS_SIZE.get(step, "sentences of 3-6 words"),
-                                      scene=self._last_reply(sid)[-1200:] or "(the story is just starting)")
-            data = None
+            names = Reader.names(c["cards"])
+            base = GAME_BOSS.format(who=who, lang=label, band=rd["band"], step=step,
+                                    size=self.BOSS_SIZE.get(step, "sentences of 3-6 words"),
+                                    scene=self._last_reply(sid)[-1200:] or "(the story is just starting)")
+            data, why = None, []
             with LLM_CLIENT.lane(LLM.ASKED):
-                for attempt in range(2):
-                    got = self._ask_json(c, prompt + ("" if not attempt else "\nExactly 3 questions, 4 options each."),
-                                         1500, stop, temperature=0.7)
+                for attempt in range(self.BOSS_TRIES):
+                    prompt = base if not attempt else (base + "\nThe last try did not work. " + (
+                        "Keep to this: " + "; ".join(why) + ". " if why else "")
+                        + f"Exactly {self.BOSS_ASK} questions, 4 different options each.")
+                    got = self._ask_json(c, prompt, 2000, stop, temperature=0.7)
                     if self.dead or stop.is_set():
                         return None
-                    data = self._boss_parse(got)
-                    if data:
+                    data, why = self._boss_parse(got), []
+                    if not data:
+                        continue
+                    self._gate("boss_options", data.pop("dropped", 0))
+                    why = self._boss_level(data, lang, step, names)
+                    if why:
+                        self._gate("boss_level")
+                        continue
+                    qs = self._boss_verify(c, data, lang, stop)
+                    if qs is None:
+                        return None
+                    if len(qs) >= self.BOSS_SHOW:
+                        data["questions"] = qs
                         break
-            if not data:
-                return None
+                    why = ["questions the message answers clearly, each with exactly one right option"]
+                else:
+                    self._gate("boss_failed")
+                    raise self.Error("The boss could not be made well this time. Try again in a minute.")
             boss = {"id": "b" + secrets.token_hex(4), "lang": lang, "kind": "voicemail", "from": who, **data}
             with self.store.lock:
                 open_ = self.store.meta_get("learn_boss_open") or {}
@@ -13068,12 +14509,14 @@ def _(
                 self.store.meta_set("learn_boss_open", {k: open_[k] for k in keep})
             return boss
 
-        @staticmethod
-        def _boss_parse(got):
+        @classmethod
+        def _boss_parse(cls, got):
+            """The voicemail in the model's answer with 3-5 sound questions (4 different options, a key in range; options
+            shuffled), "dropped": how many had repeated options. None when it is not usable."""
             text = re.sub(r"\s+", " ", str(got.get("text") or "")).strip()
             if not text:
                 return None
-            questions = []
+            questions, dropped = [], 0
             for x in got.get("questions") or [] if isinstance(got.get("questions"), list) else []:
                 if not isinstance(x, dict):
                     continue
@@ -13086,20 +14529,49 @@ def _(
                 q = re.sub(r"\s+", " ", str(x.get("q") or "")).strip()
                 if not q or len(opts) != 4 or not all(opts) or not 0 <= ans < 4:
                     continue
+                if len({cls.norm(o) for o in opts}) < 4:
+                    dropped += 1
+                    continue
                 order = list(range(4))
                 random.shuffle(order)  # the model tends to put the right one first
                 questions.append({"q": q, "options": [opts[i] for i in order], "answer": order.index(ans)})
-            if len(questions) < 3:
+            if len(questions) < cls.BOSS_SHOW:
                 return None
-            return {"text": text, "en": re.sub(r"\s+", " ", str(got.get("en") or "")).strip(), "questions": questions[:3],
+            return {"text": text, "en": re.sub(r"\s+", " ", str(got.get("en") or "")).strip(),
+                    "questions": questions[:cls.BOSS_ASK], "dropped": dropped,
                     "reply_prompt": re.sub(r"\s+", " ", str(got.get("reply_prompt") or "")).strip()
                     or "Answer in a few words (a short phrase is fine)."}
+
+        def _boss_pass(self, cid, lang, score, nxt):
+            """What passing a boss does: the next one in a week, +5 and at least the start of the next band (`nxt`, the band
+            above the one the reader had at the boss), the boss_passed event and its badge."""
+            with self.store.lock:
+                data = self.store.meta_get("learn_boss") or {}
+                row = dict(data.get(lang) or {})
+                row.update(last=round(time.time(), 1), retry_at=None)
+                data[lang] = row
+                self.store.meta_set("learn_boss", data)
+            self._gain(cid, lang, self.BOSS_XP, "boss", floor=Reader.start_of(nxt) if nxt else None)
+            with self.store.lock:  # the boss's own points do not count toward the next one
+                data = self.store.meta_get("learn_boss") or {}
+                data.setdefault(lang, {})["points_at_last"] = self._earned(lang)
+                self.store.meta_set("learn_boss", data)
+            self._event(cid, {"type": "boss_passed", "lang": lang, "score": score, "band": self.reader(lang)["band"]})
+            self._badge(cid, "first_boss")
+
+        def _boss_done_set(self, boss_id, record):
+            """A finished boss (meta learn_boss_done, the last 3): what boss_dispute needs."""
+            with self.store.lock:
+                done = {k: v for k, v in (self.store.meta_get("learn_boss_done") or {}).items() if isinstance(v, dict)}
+                done[str(boss_id)] = record
+                keep = sorted(done, key=lambda k: done[k].get("at") or 0)[-3:]
+                self.store.meta_set("learn_boss_done", {k: done[k] for k in keep})
 
         def boss_check(self, boss_id, answers, reply="", chat_id=None, stop=None):
             """Score a boss: the questions here (70 points), the reply through the correction (30: right 30, an attempt
             in the language 20, anything else 5). {"score", "passed" (70 or more), "right": [bool], "reply_fix": the
             correction shape or None, "band_before", "band_after"}. Passed: +5 and at least the next band; failed: no
-            penalty, ready again in 2 days. None when cancelled."""
+            penalty, ready again in 2 days. The result is kept for boss_dispute. None when cancelled."""
             stop = stop or self.halt
             b = (self.store.meta_get("learn_boss_open") or {}).get(str(boss_id))
             if not b:
@@ -13107,12 +14579,14 @@ def _(
             lang = b["lang"]
             qs = b["questions"]
             answers = list(answers or [])
-            right = []
+            right, picked = [], []
             for i, q in enumerate(qs):
                 try:
-                    right.append(int(answers[i]) == int(q["answer"]))
+                    a = int(answers[i])
                 except (IndexError, TypeError, ValueError):
-                    right.append(False)
+                    a = -1
+                picked.append(a)
+                right.append(a == int(q["answer"]))
             reply = str(reply or "").strip()[:500]
             fix, pts = None, 0.0
             if reply:
@@ -13134,26 +14608,61 @@ def _(
                 self.store.meta_set("learn_boss_open", open_)
                 data = self.store.meta_get("learn_boss") or {}
                 row = dict(data.get(lang) or {})
-                row["history"] = ((row.get("history") or []) + [{"at": round(time.time(), 1), "score": score,
-                                                                 "passed": passed}])[-20:]
-                if passed:
-                    row.update(last=round(time.time(), 1), retry_at=None)
-                else:
+                row["history"] = ((row.get("history") or []) + [{"id": str(boss_id), "at": round(time.time(), 1),
+                                                                 "score": score, "passed": passed}])[-20:]
+                if not passed:
                     row["retry_at"] = round(time.time() + self.BOSS_RETRY_DAYS * 86400, 1)
                 data[lang] = row
                 self.store.meta_set("learn_boss", data)
             if passed:
-                nxt = before["next_band"]
-                self._gain(cid, lang, self.BOSS_XP, "boss", floor=Reader.start_of(nxt) if nxt else None)
-                with self.store.lock:  # the boss's own points do not count toward the next one
-                    data = self.store.meta_get("learn_boss") or {}
-                    data.setdefault(lang, {})["points_at_last"] = self._earned(lang)
-                    self.store.meta_set("learn_boss", data)
-                after = self.reader(lang)
-                self._event(cid, {"type": "boss_passed", "lang": lang, "score": score, "band": after["band"]})
-                self._badge(cid, "first_boss")
-            return {"score": score, "passed": passed, "right": right, "reply_fix": fix, "band_before": before["band"],
-                    "band_after": self.reader(lang)["band"]}
+                self._boss_pass(cid, lang, score, before["next_band"])
+            res = {"score": score, "passed": passed, "right": right, "reply_fix": fix, "band_before": before["band"],
+                   "band_after": self.reader(lang)["band"]}
+            self._boss_done_set(boss_id, {**res, "lang": lang, "questions": qs, "answers": picked, "reply_pts": pts,
+                                          "next_before": before["next_band"], "chat_id": cid, "disputed": [],
+                                          "at": round(time.time(), 3)})
+            return res
+
+        def boss_dispute(self, boss_id, qi, chat_id=None):
+            """The reader says an answer marked wrong is right ("This answer is right"): it counts as right (once per
+            question), the boss is scored again, and when that passes it, it does what passing does in boss_check. The
+            result in boss_check's shape plus "disputed": [question indexes]. For the last 3 finished bosses."""
+            try:
+                qi = int(qi)
+            except (TypeError, ValueError):
+                raise self.Error("That question is not in this boss.")
+            with self.store.lock:
+                r = (self.store.meta_get("learn_boss_done") or {}).get(str(boss_id))
+                if not isinstance(r, dict):
+                    raise self.Error("That boss result is no longer there.")
+                right = [bool(x) for x in r.get("right") or []]
+                if not 0 <= qi < len(right):
+                    raise self.Error("That question is not in this boss.")
+                if right[qi]:
+                    raise self.Error("That answer counts as right already.")
+                right[qi] = True
+                was = bool(r.get("passed"))
+                score = int(round(70.0 * sum(right) / max(1, len(right)) + float(r.get("reply_pts") or 0)))
+                r = {**r, "right": right, "score": score, "passed": was or score >= self.BOSS_PASS,
+                     "disputed": list(r.get("disputed") or []) + [qi]}
+                self._boss_done_set(boss_id, r)  # the store's lock is re-entrant
+                data = self.store.meta_get("learn_boss") or {}
+                for h in (data.get(r["lang"]) or {}).get("history") or []:
+                    if isinstance(h, dict) and h.get("id") == str(boss_id):
+                        h.update(score=score, passed=r["passed"], disputed=True)
+                self.store.meta_set("learn_boss", data)
+            lang, cid = r["lang"], chat_id or r.get("chat_id")
+            self._gate("boss_dispute")
+            q = (r.get("questions") or [])[qi] if qi < len(r.get("questions") or []) else {}
+            a = (r.get("answers") or [])[qi] if qi < len(r.get("answers") or []) else -1
+            opts = q.get("options") or []
+            self._remember_bad("boss_answer", f"{q.get('q', '')} {opts[a] if 0 <= a < len(opts) else ''}".strip())
+            if r["passed"] and not was:
+                self._boss_pass(cid, lang, score, r.get("next_before"))
+                r = {**r, "band_after": self.reader(lang)["band"]}
+                self._boss_done_set(boss_id, r)
+            return {"score": r["score"], "passed": r["passed"], "right": r["right"], "reply_fix": r.get("reply_fix"),
+                    "band_before": r.get("band_before"), "band_after": r.get("band_after"), "disputed": r["disputed"]}
 
         # ---------- badges and the whole picture ----------
 
@@ -13178,7 +14687,8 @@ def _(
 
         def game_state(self, chat_id):
             """The page's game panel: {"chat_id", "on", "lang", "reader", "quests", "chunks", "boss": {"ready", "next_at",
-            ...}, "badges", "daily": {"done_today", "due"}, "collection": {"total", "mastered"}}."""
+            ...}, "badges", "daily": {"done_today", "due"}, "collection": {"total", "mastered"}, "quality": {gate: count}
+            (what the quality gates caught), "bad": [{"kind", "text", "at"}] (what the reader marked bad, the last 20)}."""
             chat = self.store.chat(chat_id) if chat_id else None
             c = self.prompt.ctx(chat_id) if chat else None
             on = bool(c) and Reader.game_on(c)
@@ -13186,10 +14696,12 @@ def _(
             col = self.collection(lang)
             due = len(self.daily(chat_id)["cards"])
             return {"chat_id": chat_id, "on": on, "lang": lang, "reader": self.reader(lang),
-                    "quests": self.quests(chat_id) if chat else {"active": [], "done": [], "next_at": None, "turns": 0},
+                    "quests": self.quests(chat_id) if chat else {"active": [], "done": [], "recent": [], "next_at": None,
+                                                                 "turns": 0},
                     "chunks": self.chunks(chat_id) if on else [], "boss": self.boss_status(lang), "badges": self.badges(),
                     "daily": {"done_today": self._daily_done_today(), "due": due},
-                    "collection": {"total": col["total"], "mastered": col["mastered"]}}
+                    "collection": {"total": col["total"], "mastered": col["mastered"]}, "quality": self.quality(),
+                    "bad": [x for x in self.store.meta_get("learn_bad") or [] if isinstance(x, dict)][-self.BAD_KEEP:]}
 
     return (GameMixin,)
 
@@ -15393,7 +16905,8 @@ def _():
         box.innerHTML = head + (min ? "" : qs.map((q, i) => {
           const hints = (q.hint_chunks || []).map(chunkBy).filter(Boolean);
           return `<div class="qr-quest-row">${i ? `<b class="qr-quest-t2">${esc(q.title)}</b>` : ""}<div class="qr-quest-goal">${esc(q.goal)}</div>
-            ${hints.length ? `<div class="qr-quest-hints" role="group" aria-label="Phrases for this quest">${hints.map(chunkChip).join("")}</div>` : ""}</div>`;
+            ${hints.length ? `<div class="qr-quest-hints" role="group" aria-label="Phrases for this quest">${hints.map(chunkChip).join("")}</div>` : ""}
+            <div class="qr-quest-acts">${questBadBtn(q)}</div></div>`;
         }).join(""));
       }
       function renderPhrases() {
@@ -15467,16 +16980,52 @@ def _():
             <button type="button" class="qr-btn qr-sm" data-act="g-adjust" data-dir="harder" aria-label="Too easy: a bit more ${esc(L)} from the next reply">Too easy</button></div>
           <div class="qr-help">The story sizes the ${esc(L)} you read to this level (${Math.round(val)}/100). Your own ${esc(L)} words move it up.</div></div>`;
       }
+      // "Bad quest": the quest makes no sense or does not fit; it goes and a new one comes at once
+      const questBadBtn = (q) => `<button type="button" class="qr-btn qr-sm qr-quest-bad" data-act="quest-bad" data-qid="${esc(q.id)}" ${state.questWait ? "disabled" : ""}
+        title="This quest makes no sense or does not fit: get another one" aria-label="Bad quest: ${esc(q.title)}. Get another one">Bad quest</button>`;
+      // what the quality checks caught (game_state quality), in words
+      const GATE_TEXT = {
+        boss_wrong_key: ["wrong answer key caught", "wrong answer keys caught"],
+        boss_guessable: ["guessable boss question set aside", "guessable boss questions set aside"],
+        boss_options: ["boss question with repeated options dropped", "boss questions with repeated options dropped"],
+        boss_level: ["voicemail too hard for the level, written again", "voicemails too hard for the level, written again"],
+        boss_failed: ["boss that could not be made well", "bosses that could not be made well"],
+        boss_dispute: ["boss answer you marked right", "boss answers you marked right"],
+        quest_similar: ["repeated quest skipped", "repeated quests skipped"],
+        quest_off_scene: ["quest that did not fit the scene skipped", "quests that did not fit the scene skipped"],
+        quest_template: ["quest made from a phrase instead", "quests made from a phrase instead"],
+        quest_bad: ["quest you marked bad", "quests you marked bad"],
+        judge_no_quote: ["quest not counted without your own words", "quests not counted without your own words"],
+        rarity_list: ["word rarity taken from the word list", "word rarities taken from the word list"],
+        hard_word_dropped: ["everyday word not shown as hard", "everyday words not shown as hard"],
+        story_too_much_german: ["reply with too much {L} for your level", "replies with too much {L} for your level"],
+      };
+      function gateText(k, n, L) {
+        const lab = GATE_TEXT[k] || [String(k).replace(/_/g, " "), String(k).replace(/_/g, " ")];
+        return `${fmtN(n)} ${(n === 1 ? lab[0] : lab[1]).replace("{L}", L)}`;
+      }
+      function qualityHTML(g) {
+        const q = g.quality && typeof g.quality === "object" ? g.quality : {}, L = LANG_NAMES[g.lang] || "German";
+        const rows = Object.entries(q).map(([k, n]) => [k, Math.max(0, Math.round(Number(n) || 0))]).filter(([, n]) => n > 0)
+          .sort((a, b) => b[1] - a[1]);
+        if (!rows.length) return "";
+        const line = rows.slice(0, 2).map(([k, n]) => gateText(k, n, L)).join(", ") + (rows.length > 2 ? "…" : "");
+        const bad = Array.isArray(g.bad) ? g.bad.filter((x) => x && typeof x === "object").slice(-5).reverse() : [];
+        return `<details class="qr-gquality" data-key="g-quality" ${state.open.has("g-quality") ? "open" : ""}><summary>${icon("right", "qr-sum-i")}<b>Quality checks</b><span class="qr-muted">${esc(line)}</span></summary>
+          <div class="qr-help">What the game caught before it reached you: a mistake of the model means another try or something simpler, never a penalty.</div>
+          <ul class="qr-gq-list">${rows.map(([k, n]) => `<li>${esc(gateText(k, n, L))}</li>`).join("")}</ul>
+          ${bad.length ? `<div class="qr-help">You marked lately:</div><ul class="qr-gq-list">${bad.map((x) => `<li>${x.kind === "quest" ? "Quest" : "Boss answer"}: ${esc(x.text || "")}</li>`).join("")}</ul>` : ""}</details>`;
+      }
       function questsHTML(g) {
         const Q = g.quests || {}, act = Q.active || [], done = Q.done || [];
         const rows = act.map((q) => {
           const hints = (q.hint_chunks || []).map(chunkBy).filter(Boolean);
           return `<div class="qr-gquest"><div class="qr-gquest-top">${icon("flag")}<b>${esc(q.title)}</b>
-              <button type="button" class="qr-btn qr-sm" data-act="quest-skip" data-qid="${esc(q.id)}" aria-label="Skip the quest ${esc(q.title)}">Skip</button></div>
+              <button type="button" class="qr-btn qr-sm" data-act="quest-skip" data-qid="${esc(q.id)}" aria-label="Skip the quest ${esc(q.title)}">Skip</button>${questBadBtn(q)}</div>
             <div class="qr-gquest-goal">${esc(q.goal)}</div>${hints.length ? `<div class="qr-quest-hints" role="group" aria-label="Phrases for this quest">${hints.map(chunkChip).join("")}</div>` : ""}</div>`;
         }).join("");
         const full = act.length >= 2;
-        return `<div class="qr-gsec"><div class="qr-gsec-h"><b>Quests</b>${done.length ? `<span class="qr-muted">${done.length} done lately</span>` : ""}</div>
+        return `<div class="qr-gsec"><div class="qr-gsec-h" data-qhead tabindex="-1"><b>Quests</b>${done.length ? `<span class="qr-muted">${done.length} done lately</span>` : ""}</div>
           ${rows || '<div class="qr-muted">No quest right now. The story offers one every few turns, or ask for one.</div>'}
           <div class="qr-row"><button type="button" class="qr-btn qr-sm" data-act="quest-new" ${state.questWait || full ? "disabled" : ""} ${full ? 'title="Two quests are running. Finish or skip one first."' : ""}>${icon("plus")}${state.questWait ? "Thinking of a quest…" : "New quest"}</button></div>
           ${done.length ? `<details class="qr-gdone" data-key="g-done" ${state.open.has("g-done") ? "open" : ""}><summary>Done lately</summary>${done.map((q) =>
@@ -15542,7 +17091,7 @@ def _():
         const h = (on) => `<h4>${icon("gamepad")}Play <span class="qr-play-sw">${gameSwitch(on)}</span></h4>`;
         if (!g) return `${h(false)}<div class="qr-muted">Loading…</div>`;
         if (!g.on) return `${h(false)}<div class="qr-muted">Game mode turns the story into play: German sized to your level, quests, phrases to try, a word collection and a weekly boss. No penalties.</div>`;
-        return `${h(true)}${readerHTML(g)}${questsHTML(g)}${bossCardHTML(g)}${dailyHTML(g)}${collHTML(g)}${badgesHTML(g)}`;
+        return `${h(true)}${readerHTML(g)}${questsHTML(g)}${bossCardHTML(g)}${dailyHTML(g)}${collHTML(g)}${badgesHTML(g)}${qualityHTML(g)}`;
       }
       function playHTML() {
         const c = get("chat");
@@ -15593,12 +17142,17 @@ def _():
           const r = B.result, sc = Math.max(0, Math.min(100, Math.round(Number(r.score) || 0))), right = Array.isArray(r.right) ? r.right : [];
           const fix = r.reply_fix && typeof r.reply_fix === "object" ? r.reply_fix : null;
           const up = r.band_after && r.band_before && r.band_after !== r.band_before;
+          const disputed = Array.isArray(r.disputed) ? r.disputed.map(Number) : [];
           return `<div class="qr-boss-res">
             <div class="qr-score ${r.passed ? "ok" : ""}"><b>${sc}</b><span>/100</span></div>
             <p class="qr-boss-msg" tabindex="-1" data-focus><b>${r.passed ? "You beat the boss!" : "Good try! The next voicemail comes in two days."}</b></p>
             <p class="qr-boss-band">${up ? `${icon("trophy")}<span>Level <b>${esc(r.band_before)}</b> → <b>${esc(r.band_after)}</b></span>` : `<span class="qr-muted">Your level: ${esc(r.band_after || r.band_before || "")}</span>`}</p>
-            <ol class="qr-bres">${qs.map((q, i) => { const ok = !!right[i], ans = (q.options || [])[q.answer];
-              return `<li class="${ok ? "ok" : "miss"}">${icon(ok ? "check" : "right")}<span><span>${esc(q.q)}</span><small>${ok ? "Right" : "The answer"}: ${esc(ans ?? "")}</small><span class="qr-sr">${ok ? "you got it" : "not this time"}</span></span></li>`; }).join("")}</ol>
+            <ol class="qr-bres">${qs.map((q, i) => { const ok = !!right[i], ans = (q.options || [])[q.answer], fixed = disputed.includes(i);
+              const mine = Array.isArray(B.answers) ? (q.options || [])[B.answers[i]] : undefined;
+              return `<li class="${ok ? "ok" : "miss"}" data-qi="${i}">${icon(ok ? "check" : "right")}<span><span>${esc(q.q)}</span><small>${ok ? "Right" : "The answer"}: ${esc(ans ?? "")}</small>${
+                fixed ? '<small>Counted as right: you said your answer is right.</small>' : !ok && mine != null ? `<small>You picked: ${esc(mine)}</small>` : ""}<span class="qr-sr">${ok ? "you got it" : "not this time"}</span>${
+                !ok ? `<button type="button" class="qr-btn qr-sm qr-bdispute" data-act="boss-dispute" data-qi="${i}" ${B.disputing != null ? "disabled" : ""}
+                  aria-label="Question ${i + 1}: my answer is right">${B.disputing === i ? "Saving…" : "This answer is right"}</button>` : ""}</span></li>`; }).join("")}</ol>
             ${fix ? `<details class="qr-corr ${fix.ok ? "ok" : "fix"} qr-boss-fix" data-key="boss-fix"><summary>${fix.ok ? `${icon("check")}<span>Your reply looks right</span>` : `${icon("edit")}<span>See a better way to say your reply</span>`}</summary>
               <div class="qr-corr-body"><div class="qr-corr-row"><span class="qr-corr-k">You wrote</span><span lang="${lang}">${esc(fix.original || B.reply || "")}</span></div>${corrBody(fix, "boss", 0)}</div></details>` : ""}
             <details class="qr-boss-tr"><summary>Show the voicemail with its translation</summary><div class="qr-boss-text" lang="${lang}">${esc(d.text)}</div>${d.en ? `<div class="qr-muted">${esc(d.en)}</div>` : ""}</details>
@@ -15624,6 +17178,14 @@ def _():
         // the result's message, or Play (not the first answer: nothing is picked before listening)
         const f = modalBody.querySelector(state.boss.result ? "[data-focus]" : '[data-act="boss-play"]');
         if (f) f.focus({ preventScroll: true });
+      }
+      // the result again after a dispute; focus goes to the next "This answer is right", else to the question's row
+      function bossRedraw(qi) {
+        if (!state.boss || !state.bossOpen || modal.hidden) return;
+        modalBody.innerHTML = bossHTML();
+        const f = modalBody.querySelector('[data-act="boss-dispute"]') || modalBody.querySelector(`.qr-bres li[data-qi="${Number(qi)}"]`)
+          || modalBody.querySelector("[data-focus]");
+        if (f) { if (f.tagName === "LI") f.tabIndex = -1; f.focus({ preventScroll: true }); }
       }
       function bossSync() {  // the Submit button and the error line, without redrawing what was typed
         const B = state.boss, btn = modalBody.querySelector('[data-act="boss-submit"]'), err = modalBody.querySelector(".qr-boss-err");
@@ -16315,6 +17877,24 @@ def _():
             clearTimeout(state.questTimer); state.questTimer = setTimeout(() => { if (state.questWait) { state.questWait = 0; renderPlay(); } }, 90000); break;
           case "quest-skip": { const qid = btn.dataset.qid; if (!qid || !guard(`skip-${qid}`, 3000)) break;
             ask("quest_skip", "game", { qid }); break; }
+          case "quest-bad": { const qid = btn.dataset.qid; if (!qid || state.questWait || !guard(`bad-${qid}`, 3000)) break;
+            state.questWait = ask("quest_bad", "quest", { qid });
+            const Q = state.game && state.game.quests;  // it goes at once; the fresh panel follows
+            if (Q && Array.isArray(Q.active)) Q.active = Q.active.filter((x) => x.id !== qid);
+            toast("Thanks for telling us. That quest is gone; a new one is on its way.");
+            const inStrip = !!btn.closest(".qr-quest");
+            renderGame();
+            if (inStrip) { const tog = $(".qr-quest:not([hidden]) .qr-quest-tog"); (tog || input).focus({ preventScroll: true }); }
+            else refocus("[data-qhead]");
+            clearTimeout(state.questTimer); state.questTimer = setTimeout(() => { if (state.questWait) { state.questWait = 0; renderPlay(); } }, 90000); break; }
+          case "boss-dispute": {
+            const B = state.boss, qi = Number(btn.dataset.qi);
+            if (!B || !B.result || B.disputing != null || !(qi >= 0) || !guard(`bd-${qi}`, 2000)) break;
+            B.disputing = qi;
+            ask("boss_dispute", "boss_result", { id: B.d.id, qi });
+            btn.disabled = true; btn.textContent = "Saving…";
+            clearTimeout(B.dtimer); B.dtimer = setTimeout(() => { if (state.boss === B && B.disputing === qi) { B.disputing = null; failToast("No answer came back. Try again."); bossRedraw(); } }, 60000);
+            break; }
           case "boss-start": if (state.bossWait) break; state.bossWait = ask("boss", "boss"); renderPlay();
             clearTimeout(state.bossTimer); state.bossTimer = setTimeout(() => { if (state.bossWait) { state.bossWait = 0; renderPlay(); failToast("No voicemail came back. Try again."); } }, 120000); break;
           case "boss-play": { const B = state.boss; if (!B) break; B.played = true; speak([{ text: String(B.d.text || ""), lang: B.d.lang === "en" ? "en" : "de" }]); break; }
@@ -16326,7 +17906,7 @@ def _():
             const answers = qs.map((q, i) => { const r = modalBody.querySelector(`input[name="qr-bq-${i}"]:checked`); return r ? Number(r.value) : -1; });
             if (answers.some((x) => x < 0)) { B.err = "Pick an answer for each question (a guess is fine)."; bossSync(); break; }
             const ta = modalBody.querySelector(".qr-boss-reply");
-            B.reply = ta ? ta.value.trim() : ""; B.err = ""; B.checking = true;
+            B.reply = ta ? ta.value.trim() : ""; B.err = ""; B.checking = true; B.answers = answers;
             ask("boss_check", "boss_result", { id: B.d.id, answers, reply: B.reply });
             clearTimeout(B.timer); B.timer = setTimeout(() => { if (state.boss === B && B.checking) { B.checking = false; B.err = "No answer came back. Try again."; bossSync(); } }, 120000);
             bossSync(); break; }
@@ -16472,7 +18052,19 @@ def _():
         }
         else if (a.kind === "boss_result") {
           const B = state.boss;
-          if (!B || !B.checking || (d && d.id && d.id !== B.d.id)) return;
+          if (!B || (d && d.id && d.id !== B.d.id)) return;
+          if (B.disputing != null) {  // "This answer is right": the boss scored again
+            const qi = B.disputing, was = !!(B.result && B.result.passed);
+            B.disputing = null; clearTimeout(B.dtimer);
+            if (failed) failToast(String(d.error));
+            else {
+              B.result = { ...B.result, ...d };
+              toast(d.passed && !was ? "Counted as right. That makes it a pass!" : "Counted as right. Thanks for telling us.");
+            }
+            bossRedraw(qi);
+            return;
+          }
+          if (!B.checking) return;
           clearTimeout(B.timer); B.checking = false;
           if (failed) { B.err = String(d.error); if (state.bossOpen && !modal.hidden) bossSync(); else failToast(B.err); return; }
           B.result = d;
@@ -17253,6 +18845,15 @@ def _(UI_APP_JS, UI_BASE_JS, UI_PURIFY_JS):
     .qr-quest-goal, .qr-gquest-goal { color:var(--muted); overflow-wrap:anywhere; }
     .qr-quest-t2 { display:block; }
     .qr-quest-hints { display:flex; flex-wrap:wrap; gap:5px; margin-top:5px; }
+    .qr-quest-acts { display:flex; justify-content:flex-end; margin-top:4px; }
+    .qr-quest-acts .qr-btn.qr-sm { padding:2px 8px; font-size:12px; }
+    .qr-gquest-top .qr-btn { flex:none; }
+    .qr-gquality { margin:10px 0; font-size:13px; }
+    .qr-gquality > summary { display:flex; align-items:baseline; gap:8px; padding:4px 0; cursor:pointer; flex-wrap:wrap; }
+    .qr-gquality > summary .qr-muted { margin-left:auto; text-align:right; min-width:0; overflow-wrap:anywhere; }
+    .qr-gquality > summary::-webkit-details-marker { display:none; }
+    .qr-gq-list { margin:4px 0 8px; padding-left:18px; }
+    .qr-gq-list li { padding:2px 0; overflow-wrap:anywhere; }
     .qr-phrases { max-width:800px; margin:0 auto 6px; display:flex; gap:6px; align-items:center; overflow-x:auto; overscroll-behavior-x:contain;
       scrollbar-width:thin; padding-bottom:2px; }
     .qr-phr-k { display:inline-flex; align-items:center; gap:4px; flex:none; font-size:12px; color:var(--muted); }
@@ -17360,6 +18961,7 @@ def _(UI_APP_JS, UI_BASE_JS, UI_PURIFY_JS):
     .qr-bres li.ok .qi { color:var(--ok); }
     .qr-bres li > span { display:flex; flex-direction:column; min-width:0; overflow-wrap:anywhere; }
     .qr-bres small { color:var(--muted); font-size:12.5px; }
+    .qr-bres .qr-bdispute { align-self:flex-start; margin-top:4px; }
     .qr-boss-fix { max-width:none; align-self:auto; margin:6px 0; }
     .qr-boss-tr { margin:8px 0; font-size:13.5px; }
     .qr-boss-tr summary { cursor:pointer; }
@@ -18038,7 +19640,8 @@ def _(
                    "reader_adjust": ("game", {"lang": "lang", "direction": "direction"}), "quest_new": ("quest", {}),
                    "quest_skip": ("game", {"qid": "qid"}), "collection": ("collection", {"lang": "lang"}),
                    "daily": ("daily", {}), "daily_done": ("daily_done", {}), "boss": ("boss", {}),
-                   "boss_check": ("boss_result", {"id": "id"})}
+                   "boss_check": ("boss_result", {"id": "id"}), "quest_bad": ("quest", {"qid": "qid"}),
+                   "boss_dispute": ("boss_result", {"id": "id", "qi": "qi"})}
 
         def _answer_failure(self, action, payload, error, req=None):
             """A command the page waits on failed before it could answer (bad or missing fields): answer with the error."""
@@ -18804,6 +20407,29 @@ def _(
                 return self.learner.game_state(cid)
             self._game_answer("game", run, {"qid": qid})
 
+        def c_quest_bad(self, qid):
+            """The reader marks a quest as bad: it goes (remembered, so it does not come back) and a new one is made at
+            once (the reader's lane). The new quest answers as aux quest ({error, qid} when there is none), then the game
+            panel follows fresh."""
+            cid, req, qid = self._cur(), self._req, str(qid)
+            fail = "The quest is gone, but no new one came. Ask for one in a minute."
+
+            def job():
+                try:
+                    res = self.learner.quest_bad(cid, qid)
+                except Exception as e:
+                    text = str(e) if isinstance(e, LearnError) else f"{fail} ({type(e).__name__}: {str(e)[:200]})"
+                    self._toast(text, "warn")
+                    self._aux("quest", {"error": text, "qid": qid}, req, cid)
+                else:
+                    if res.get("quest"):
+                        self._aux("quest", {**res["quest"], "replaced": qid}, req, cid)
+                    else:
+                        self._toast(fail, "warn")
+                        self._aux("quest", {"error": fail, "qid": qid}, req, cid)
+                self._game_push()
+            ChatApp._spawn(job)
+
         def c_collection(self, lang=None):
             cid = self._cur()
             lang = lang or self.learner._game_lang(cid) or "de"
@@ -18826,6 +20452,14 @@ def _(
                 res = self.learner.boss_check(bid, answers, reply, chat_id=cid)
                 return {**res, "id": bid} if res else None
             self._learn_job("boss_result", run, "Couldn't check your answers. Try again.", {"id": bid})
+
+        def c_boss_dispute(self, id, qi):
+            """The reader says an answer marked wrong is right: it counts (once per question), the boss is scored again
+            (aux boss_result with "id" and "disputed"; {error, id, qi} when it cannot), then the game panel fresh."""
+            bid = str(id)
+            self._game_answer("boss_result", lambda cid: {**self.learner.boss_dispute(bid, qi, chat_id=cid), "id": bid},
+                              {"id": bid, "qi": qi})
+            self._game_push()
 
         # pamor
         def c_fame_suggest(self):

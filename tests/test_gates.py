@@ -131,6 +131,10 @@ def test_own_words_count_words_the_lists_put_in_the_language(nb):
     assert own("I want Brot.", "de") == 1
     assert own("Aku bilang okay.", "de") == 0 and own("Aku duduk di sebelahnya dan senyum.", "de") == 0
     assert own("I sit down next to her.", "de") == 0
+    # the story's names are no vocabulary: "Weber" reads as German to the lists, but it is a character
+    assert own("Aku ketemu Weber.", "de") == 1
+    assert own("Aku ketemu Weber.", "de", names={"weber"}) == 0
+    assert own('"Hallo Weber, ich bin Hanz."', "de", names={"weber", "hanz"}) == 3
 
 
 # ---------- C. rarity ----------

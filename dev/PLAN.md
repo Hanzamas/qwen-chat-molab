@@ -897,3 +897,25 @@ diminta, streak tidak hilang, cerita tidak pernah diblokir. Level B1 Hanz tetap 
       sendiri.
 - [ ] Belum terverifikasi: kualitas quest/boss/rarity dari model nyata, suara TTS Jerman di browser, sinkron marimo
       asli, screen reader.
+
+### Gate kualitas game mode + daftar frekuensi kata (selesai; belum dites dengan model asli)
+
+- [x] Daftar frekuensi Jerman, Inggris, Indonesia (Zipf ≥ 4.0, ±7.000 kata per bahasa, 105 KB) dari wordfreq 3.1.1
+      (data CC BY-SA 4.0), tertanam di notebook (`12c_freq_data.py`, dibuat ulang dengan `dev/make_freq.py`). Tanpa
+      download di Molab.
+- [x] Deteksi bahasa: baris pendek tanpa stopword ("Kaffee bitte!") dan stopword seri diputuskan per kata dari
+      daftar. Kata yang jelas Jerman di pesan campuran ("Aku beli Brot") dihitung sebagai kata sendiri; nama tokoh
+      dan Persona tidak.
+- [x] Rarity: "epic" dari model; common/uncommon dari daftar; sisanya dari model, atau "rare" kalau daftar yakin.
+- [x] Boss: 5 soal ditulis, dicek tanpa model (bahasa, panjang kalimat, ≥90% kata dari daftar band, terjemahan, opsi
+      tidak kembar), lalu model menjawab tanpa kunci (kunci salah dibuang) dan tanpa teks (soal tebakan dinomorduakan).
+      3 soal lolos atau ditulis ulang (maks 2x), lalu pesan "coba lagi sebentar". +2 request per boss. "This answer is
+      right" di hasil menghitung soal itu benar dan menilai ulang.
+- [x] Quest: 3 kandidat dalam satu request, dipilih lokal (frasa ≤ band, tidak mirip quest terakhir/yang di-skip,
+      nyambung adegan); A0/A1 selalu dapat chip frasa; cadangan quest template dari phrase kit. Penilai wajib mengutip
+      kalimatmu, dan kutipannya dicek ada di pesanmu. "Bad quest" mengganti quest.
+- [x] Jumlah Jerman di balasan cerita (A0-A2): lewat batas → catatan untuk 3 giliran berikut; lebih dari 2x batas →
+      tulis ulang sekali (penjaga `lang_fail` dan `QCHAT_LANG_REWRITE` yang sama).
+- [x] Kata Inggris "sulit" yang sebenarnya umum (Zipf ≥ 4.5) tidak ditandai.
+- [x] Log kualitas: tiap keputusan gate dihitung (`learn_stats.gates`) dan tampil di "Quality checks" tab Play.
+- [ ] Belum: ambang 90% (boss) dan 85% (cerita) belum diukur terhadap balasan model asli; mungkin perlu disetel.

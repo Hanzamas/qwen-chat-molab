@@ -503,7 +503,7 @@ class Learner(GameMixin):
             self.engine.vocab_add(original[:500], data["corrected"], "; ".join(data["why"]), data["natural"], lang, "mistake")
         try:
             if data["ok"] and self.game_on(chat_id, c) and Lang.code(c["cards"]) == lang \
-                    and self.own_words(typed, lang, (m.get("meta") or {}).get("inserted") or []):
+                    and self.own_words(typed, lang, (m.get("meta") or {}).get("inserted") or [], Reader.names(c["cards"])):
                 self._gain(chat_id, lang, self.OK_XP, "right first time")
         except Exception:
             pass
