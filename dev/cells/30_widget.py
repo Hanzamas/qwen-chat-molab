@@ -255,7 +255,7 @@ class ChatApp:
                 "mtp": st.get("mtp"), "embed": st.get("embed"), "embed_ready": st.get("embed_ready"),
                 "embed_model": SERVERS.state.get("embed_model") or "0.6B",
                 "warnings": st.get("warnings") or [], "error": st.get("error") or "", "gpu": gpu,
-                "installed": SERVERS.installed() or bool(CFG.BASE_URL)}
+                "installed": SERVERS.installed() or bool(CFG.BASE_URL), "stt": STT.status()}
 
     def _after_import(self, ok):
         """A database was loaded or restored: nothing shown may keep ids from the old file."""
@@ -383,6 +383,52 @@ class ChatApp:
         self.w.chat = self.chat_info(STORE.chat(cid))
         if "gm_view" in updates:
             self.w.panels = self.engine.panels(cid)
+
+    # speech to text (local Whisper)
+    def c_stt(self, b64, mime="", lang="", purpose="", ref=""):
+        """Transcribe a recording in a thread; the text comes back as aux "stt" with lang, purpose and ref echoed."""
+        st = STT.status()
+        if st["state"] != "ready":
+            if st["state"] == "installing":
+                return self._toast("Whisper is still being set up. Try again in a moment.", "warn")
+            if st["state"] == "error":
+                return self._toast(f"Local Whisper failed to set up: {st['error'][:400]}", "error")
+            # installed earlier (another kernel run), not loaded yet: load it, but never install from here
+            if STT.installed() and STT.start(install=False):
+                return self._toast("Loading Whisper. Try again in a moment.", "warn")
+            return self._toast("Local Whisper isn't set up. Install it in the settings, or use the browser's speech "
+                               "input.", "warn")
+        b64 = "".join(str(b64 or "").split())
+        if b64.startswith("data:"):
+            b64 = b64.partition(",")[2]
+        limit = f"The recording is too long (over {STT.MAX_BYTES >> 20} MB)."
+        if len(b64) > (STT.MAX_BYTES + 2) // 3 * 4:
+            return self._toast(limit, "warn")
+        try:
+            audio = base64.b64decode(b64, validate=True)
+        except ValueError:
+            return self._toast("The recording couldn't be read (bad base64).", "error")
+        if not audio:
+            return self._toast("The recording is empty.", "warn")
+        if len(audio) > STT.MAX_BYTES:
+            return self._toast(limit, "warn")
+
+        def job():
+            try:
+                text = STT.transcribe(audio, mime, lang)
+            except Exception as e:
+                return self._toast(f"Speech recognition failed: {type(e).__name__}: {e}", "error")
+            self.w.aux = {"n": time.time(), "kind": "stt", "data": {"text": text, "lang": lang, "purpose": purpose, "ref": ref}}
+        threading.Thread(target=job, daemon=True).start()
+
+    def c_stt_install(self):
+        if STT.start():
+            self._toast("Setting up local Whisper in the background. The first time takes a few minutes.")
+        elif STT.status()["state"] == "ready":
+            self._toast("Whisper is ready.")
+        else:
+            self._toast("Whisper is already being set up.")
+        self.w.server = self.server_info()
 
     def c_reroll(self, mid):
         self.engine.reroll(self._cur(), int(mid))

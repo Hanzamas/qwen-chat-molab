@@ -779,3 +779,26 @@ dicatat di bawah sebagai usulan.
       style". Pengaturan: di latar / saat diminta / mati.
 - [x] "Word order": potongan kalimat berwarna menurut fungsi, terjemahan harfiah, dan urutannya dalam bahasa Inggris
       dan Indonesia natural; disimpan per kalimat.
+
+### Speech-to-text lokal dengan Whisper (selesai, belum dites di GPU)
+
+- [x] Sel `04b_stt.py` (`STT`): faster-whisper 1.2.1 + ctranslate2 4.8.5 dipasang hanya saat diminta (perintah
+      `stt_install`), ke Python kernel dengan cara yang sama seperti `PIP_PINS`; venv vLLM tidak disentuh. Pin
+      huggingface_hub aplikasi ikut di perintah pip supaya tidak bergeser. Di mesin GPU yang belum punya
+      `libcublas.so.12`, `nvidia-cublas-cu12` 12.9.1.4 ikut dipasang dan dimuat lewat path lengkap (CTranslate2 membukanya
+      saat jalan; wheel-nya tanpa cuDNN). Notebook tetap jalan tanpa paket ini (import baru terjadi saat dimuat).
+- [x] Model default `small` multibahasa (revisi HF dikunci), diunduh oleh faster-whisper sendiri ke `~/models/whisper`.
+      `QCHAT_STT_MODEL` mengganti model, `QCHAT_STT_DEVICE=cpu|cuda` memaksa perangkat.
+- [x] Aturan VRAM: CUDA float16 hanya kalau `min(VRAM bebas, 6% kartu)` ≥ kebutuhan model (small 1,3 GB) + cadangan
+      2 GB. 6% = bagian yang tidak diambil vLLM (`--gpu-memory-utilization` 0,94), jadi vLLM yang dinyalakan belakangan
+      tetap muat. Selain itu CPU int8. GPU yang gagal saat pemanasan (1 detik hening) jatuh ke CPU; alasannya ada di
+      `note`.
+- [x] Perintah `stt(b64, mime, lang, purpose, ref)`: rekaman webm/opus/ogg/wav/mp4 di-decode dari memori (PyAV bawaan
+      faster-whisper), petunjuk bahasa de/en/id, VAD nyala, beam 2 di GPU / 1 di CPU, suhu 0. Jalan di thread, satu
+      transkripsi sekaligus, batas 25 MB. Jawaban aux `stt` `{text, lang, purpose, ref}`; error jadi toast. Kalau paket
+      sudah terpasang tapi model belum dimuat di kernel ini, perintah pertama memuatnya (tidak pernah memasang sendiri).
+- [x] Info server (`server`) mendapat `stt: {state, device, model, error, note}`; state missing / installing / ready /
+      error. Log pemasangan di `logs/stt.log`.
+- [ ] Dicek di GPU: cuBLAS 12 ada atau perlu dipasang, CTranslate2 4.8.5 jalan di kartu Molab (4.9.1 baru menambah
+      target Blackwell), VRAM nyata Whisper di samping vLLM + embedder, kecepatan CPU int8, dan rekaman webm dari
+      browser ter-decode.

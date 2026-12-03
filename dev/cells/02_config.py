@@ -41,6 +41,13 @@ CFG.VLLM_BIN = CFG.VENV / "bin" / "vllm"
 CFG.VLLM_OK = CFG.VENV / f".install-ok-{CFG.VLLM_VERSION}"
 CFG.LOG_DIR = CFG.WORK / "logs"
 CFG.LOG_DIR.mkdir(exist_ok=True)
+# Local speech-to-text (04b_stt.py): installed only on request, into the kernel's Python like PIP_PINS.
+# CTranslate2 4.8.5 wheels are built for CUDA 12 without cuDNN and open cuBLAS 12 at run time; the pip cuBLAS is
+# added only on a GPU box that has no libcublas.so.12 yet.
+CFG.STT_PINS = {"faster-whisper": "1.2.1", "ctranslate2": "4.8.5"}
+CFG.STT_CUBLAS = {"nvidia-cublas-cu12": "12.9.1.4"}
+CFG.STT_MODEL = os.environ.get("QCHAT_STT_MODEL", "small")
+CFG.STT_REVISION = "536b0662742c02347bc0e980a01041f333bce120" if CFG.STT_MODEL == "small" else None
 
 _QWEN_SAMPLING = {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0,
                   "presence_penalty": 0.0, "frequency_penalty": 0.0, "repetition_penalty": 1.0}
