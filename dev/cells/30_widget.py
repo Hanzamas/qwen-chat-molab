@@ -688,19 +688,34 @@ class ChatApp:
             self.tr.ask(self._cur(), int(mid))
 
     def c_wordorder(self, text):
+        """One breakdown at a time, newest request first: lines pointed at in passing are skipped, not queued at the
+        model server ahead of the next turn. Cached lines come back at once."""
         cid = self._cur()
+        if not cid:
+            return
+        lock = self.__dict__.setdefault("_wo_lock", threading.Lock())
+        with lock:
+            self._wo_next = (cid, text)
+            if getattr(self, "_wo_running", False):
+                return  # the running job takes the newest request when it ends
+            self._wo_running = True
 
         def job():
-            try:
-                data = self.tr.word_order(cid, text)
-            except Exception:
-                data = None
-            if data:
-                self.w.aux = {"n": time.time(), "kind": "wordorder", "data": data}
-            else:
-                self._toast("Couldn't break this sentence down. Try again.", "warn")
-        if cid:
-            threading.Thread(target=job, daemon=True).start()
+            while True:
+                with lock:
+                    nxt, self._wo_next = getattr(self, "_wo_next", None), None
+                    if not nxt:
+                        self._wo_running = False
+                        return
+                try:
+                    data = self.tr.word_order(*nxt)
+                except Exception:
+                    data = None
+                if data:
+                    self.w.aux = {"n": time.time(), "kind": "wordorder", "data": data}
+                elif getattr(self, "_wo_next", None) is None:
+                    self._toast("Couldn't break this sentence down. Try again.", "warn")
+        threading.Thread(target=job, daemon=True).start()
 
     # learning pack (German and English, explained in Indonesian)
     def _learn_job(self, kind, fn, fail):

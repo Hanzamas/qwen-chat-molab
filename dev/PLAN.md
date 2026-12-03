@@ -816,3 +816,7 @@ dicatat di bawah sebagai usulan.
       Jerman/Inggris setelah kirim (diff berwarna, versi natural, alasan singkat, simpan ke dek kesalahan).
 - [x] Learn tab: dek kata / kalimat / kesalahan (SM-2), tantangan menulis dari cerita sendiri, sesi 5 menit, level per
       kemampuan (dengar, bicara, baca, tulis) untuk Jerman dan Inggris, kalimat rumpang, dan semua sakelarnya.
+- [x] Suara dibacakan per potongan pendek (satu sampai beberapa kalimat, maks ~220 huruf): suara online Chrome berhenti
+      sendiri setelah sekitar 15 detik dalam satu ucapan.
+- [x] Word order satu permintaan sekaligus, yang terbaru menang: menunjuk lima kalimat sambil lalu tidak lagi
+      mengantrekan lima panggilan model di depan giliran cerita berikutnya.

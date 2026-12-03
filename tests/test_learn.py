@@ -479,3 +479,26 @@ def test_widget_commands(app, engine, nb, fake):
     t0 = time.time()
     app._run_command({"action": "switch_subject", "text": "Ich lerne jeden Abend Vokabeln."})
     assert _wait(lambda: "switch the subject" in (app.w.toast or {}).get("text", "") and app.w.toast["n"] >= t0)
+
+
+def test_word_order_requests_run_one_at_a_time_newest_first(nb):
+    import threading as _th
+    import time as _t
+    from types import SimpleNamespace
+    calls, gate = [], _th.Event()
+
+    def slow(cid, text):
+        calls.append(text)
+        if len(calls) == 1:
+            gate.wait(2)
+        return {"text": text, "chunks": [{"text": text, "role": "other", "gloss": ""}], "en": [], "id": []}
+    app = SimpleNamespace(_cur=lambda: 1, tr=SimpleNamespace(word_order=slow), w=SimpleNamespace(aux=None),
+                          _toast=lambda *a, **k: None)
+    for t in ("eins", "zwei", "drei", "vier"):
+        nb["ChatApp"].c_wordorder(app, t)
+    gate.set()
+    for _ in range(50):
+        if not getattr(app, "_wo_running", False):
+            break
+        _t.sleep(0.05)
+    assert calls == ["eins", "vier"] and app.w.aux["data"]["text"] == "vier"

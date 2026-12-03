@@ -838,6 +838,26 @@ function render({ model, el }) {
   let ttsRun = 0, ttsEnd = null;
   // Reads the segments ({text, lang, pitch}) one after another at the chat's speech speed. onSeg runs as each one
   // starts; onEnd(true) after the last, onEnd(false) when other speech starts or it is stopped.
+  // Chrome's online voices stop after about 15 seconds of one utterance: read in pieces of a sentence or a few.
+  function speechParts(text) {
+    const sents = String(text || "").match(/[^.!?…]+(?:[.!?…]+["“”„»)\]]*|$)\s*/g) || [String(text || "")];
+    const out = [];
+    let cur = "";
+    for (let s of sents) {
+      s = s.trim();
+      while (s.length > 220) {
+        const at = s.lastIndexOf(" ", 200);
+        const cut = at > 60 ? at : 200;
+        if (cur) { out.push(cur); cur = ""; }
+        out.push(s.slice(0, cut).trim());
+        s = s.slice(cut).trim();
+      }
+      if (!s) continue;
+      if (cur && cur.length + s.length + 1 > 180) { out.push(cur); cur = s; } else cur = cur ? `${cur} ${s}` : s;
+    }
+    if (cur) out.push(cur);
+    return out.length ? out : [String(text || "")];
+  }
   function speak(segs, { onSeg, onEnd } = {}) {
     const ss = synth();
     if (!ss) { toast("This browser cannot read aloud.", "warn"); return false; }
@@ -846,12 +866,14 @@ function render({ model, el }) {
     if (prev) prev(false);
     try { ss.cancel(); } catch (e) { /* nothing was playing */ }
     const rate = Number(sets().tts_rate) || 1;
+    const parts = [];
+    segs.forEach((s, idx) => speechParts(s.text).forEach((t, k) => parts.push({ s, idx, t, first: k === 0 })));
     let i = 0;
     const next = () => {
       if (my !== ttsRun) return;
-      if (i >= segs.length) { const end = ttsEnd; ttsEnd = null; if (end) end(true); return; }
-      const s = segs[i++];
-      const u = new window.SpeechSynthesisUtterance(s.text);
+      if (i >= parts.length) { const end = ttsEnd; ttsEnd = null; if (end) end(true); return; }
+      const p = parts[i++], s = p.s;
+      const u = new window.SpeechSynthesisUtterance(p.t);
       u.lang = (TTS_TAGS[s.lang] || TTS_TAGS.en)[0];
       const v = voiceFor(s.lang);
       if (v) { u.voice = v; u.lang = v.lang || u.lang; }
@@ -859,7 +881,7 @@ function render({ model, el }) {
       u.pitch = s.pitch || 1;
       u.onend = next;
       u.onerror = next;
-      if (onSeg) onSeg(s, i - 1);
+      if (onSeg && p.first) onSeg(s, p.idx);
       ss.speak(u);
     };
     next();
