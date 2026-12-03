@@ -80,6 +80,8 @@ function render({ model, el }) {
       <div class="qr-speaker-bar" hidden></div>
       <div class="qr-pending" hidden></div>
       <div class="qr-statusline" hidden></div>
+      <div class="qr-quest" hidden aria-label="Quest"></div>
+      <div class="qr-phrases" hidden role="group" aria-label="Phrases to try"></div>
       <div class="qr-hw" hidden aria-live="polite"></div>
       <form class="qr-form">
         <button type="button" class="qr-icon" data-act="attach" title="Attach files" aria-label="Attach files">${icon("clip")}</button>
@@ -100,6 +102,7 @@ function render({ model, el }) {
   <div class="qr-modal" hidden><div class="qr-modal-box" role="dialog" aria-modal="true"><div class="qr-modal-head"><span class="qr-modal-title"></span>
     <button class="qr-icon" data-act="close-modal" aria-label="Close">${icon("x")}</button></div><div class="qr-modal-body"></div></div></div>
   <div class="qr-toasts"></div>
+  <div class="qr-cheers" role="status" aria-live="polite"></div>
   <input type="file" class="qr-file-db" accept=".sqlite,.db" hidden>
   <input type="file" class="qr-file-att" multiple hidden>
   <input type="file" class="qr-file-card" accept=".json,.png" hidden>
@@ -117,7 +120,10 @@ function render({ model, el }) {
     setOv: {}, heard: new Set(), cloze: new Map(), wo: new Map(), woAsk: new Map(), woErr: new Map(), lc: null, deckKind: "all", ch: null, sess: null,
     skills: null, hw: null, rec: null, sttWait: new Map(), noVoice: new Set(), playing: null, pitches: new Map(), lsig: "",
     // the latest request id per answer kind, modals waiting for the one holding input to close, dictation generation
-    req: {}, modalQueue: [], dictGen: 0, guards: new Map() };
+    req: {}, modalQueue: [], dictGen: 0, guards: new Map(),
+    // game mode: its panel for the open chat, the word collection and its filter, the daily five, the boss, and per
+    // chat the text inserted into the draft (phrase chips, writing help): it goes with the message as not typed
+    game: null, coll: null, collF: "all", collN: 120, daily: null, boss: null, bossOpen: false, ins: new Map() };
   const rootActive = () => el.getRootNode().activeElement || document.activeElement;
   const els = new Map();
   const fol = follower(scroll, (on) => { $(".qr-jump").hidden = on; });
@@ -351,13 +357,15 @@ function render({ model, el }) {
       : n.tagName === "SELECT" ? [...n.options].some((o) => o.selected !== o.defaultSelected) : n.value !== n.defaultValue));
   const recInModal = () => (!!(state.rec && state.rec.box && modal.contains(state.rec.box))
     || [...state.sttWait.values()].some((w) => w.box && modal.contains(w.box)));
-  const modalHeld = () => !modal.hidden && (modalDirty() || recInModal() || !!state.editSave || !!(state.sess && state.sess.steps[state.sess.i]));
+  const modalHeld = () => !modal.hidden && (modalDirty() || recInModal() || !!state.editSave || !!(state.sess && state.sess.steps[state.sess.i])
+    || !!state.bossOpen);
   // what the modal on screen holds ends with it: its recording, the wait for its text, a save in flight, the session
   function leaveModal(keepSess) {
     if (state.rec && state.rec.box && modal.contains(state.rec.box)) stopRec(true);
     for (const [k, w] of [...state.sttWait]) if (w.box && modal.contains(w.box)) { clearTimeout(w.timer); state.sttWait.delete(k); }
     state.editSave = null;
     if (!keepSess) state.sess = null;
+    if (state.bossOpen) { state.bossOpen = false; stopSpeech(); }
   }
   function focusModal() {
     const n = modalBody.querySelector("textarea, input:not([type=checkbox]):not([type=hidden]), select") || modalBody.querySelector(FOCUSABLE)
@@ -966,7 +974,7 @@ function render({ model, el }) {
     if (state.tab === "story") refreshStory();
     if (state.tab === "cards" || state.tab === "story") send("library");
     if (state.tab === "memory") send("memory", { q: "" });
-    if (state.tab === "learn") { send("vocab"); send("skills"); }
+    if (state.tab === "learn") { send("vocab"); send("skills"); askGame(); state.coll = null; state.collWait = false; }
     renderDrawer();
   }
   function renderDrawer() {
@@ -1384,7 +1392,10 @@ function render({ model, el }) {
         <button type="button" class="qr-btn qr-sm" data-act="lc-switch" aria-label="Switch the subject">${icon("swap")}Subject</button>
         <button type="button" class="qr-btn qr-sm" data-act="lc-save" aria-label="Save the sentence to the deck">${icon("bookmark")}Save</button>
         <button type="button" class="qr-btn qr-sm" data-act="lc-shadow" aria-label="Shadow: say the line after it">${icon("repeat")}Shadow</button>
-        <button type="button" class="qr-btn qr-sm" data-act="lc-explain" aria-label="Explain the grammar">${icon("learn")}Explain</button></div>`;
+        <button type="button" class="qr-btn qr-sm" data-act="lc-explain" aria-label="Explain the grammar">${icon("learn")}Explain</button></div>
+      ${gameOn() ? `<div class="qr-lc-game"><span class="qr-muted">The story's German is</span>
+        <button type="button" class="qr-chip" data-act="g-adjust" data-dir="easier" aria-label="Too hard: simpler German from the next reply">Too hard</button>
+        <button type="button" class="qr-chip" data-act="g-adjust" data-dir="harder" aria-label="Too easy: a bit more German from the next reply">Too easy</button></div>` : ""}`;
     placeCard();
   }
   function placeCard() {
@@ -1824,6 +1835,315 @@ function render({ model, el }) {
     openModal("5-minute session", prog + body, { kind: "session" });
   }
 
+
+  // ---------- game mode (chat setting learn_game): play, never school ----------
+  // The reader's level (a band per language), quests the story offers, phrase chips sized to the band, the words
+  // collected with a rarity, the daily five, a weekly boss (a voicemail) and badges. Celebrations are small and pass by
+  // on their own: they never take focus or block typing. Everything the model or a card wrote is escaped.
+  const BANDS = [["A0", 0, 10], ["A1", 10, 25], ["A2", 25, 45], ["B1", 45, 65], ["B2", 65, 85], ["C1", 85, 100]];
+  const BAND_NAMES = { A0: "Starter", A1: "Beginner", A2: "Explorer", B1: "Talker", B2: "Storyteller", C1: "Native-like" };
+  const RARITY = [["common", "Common"], ["uncommon", "Uncommon"], ["rare", "Rare"], ["epic", "Epic"], ["unknown", "Unsorted"]];
+  const rarityOf = (w) => (["common", "uncommon", "rare", "epic"].includes(w && w.rarity) ? w.rarity : "unknown");
+  const gameOn = () => { const g = state.game, c = get("chat"); return !!(g && g.on && c.id && g.chat_id === c.id && storyChat()); };
+  const gameLang = () => ((state.game && state.game.lang) === "en" ? "en" : "de");
+  const gReader = () => (state.game && state.game.reader) || {};
+  const lowBand = () => ["A0", "A1", "A2"].includes(gReader().band);
+  const chunkBy = (cid) => ((state.game && state.game.chunks) || []).find((c) => c.id === cid);
+  function askGame() { if (get("chat").id && storyChat()) ask("game", "game"); }
+  // the collection is asked for once the Learn tab shows the game (and again after a new word)
+  function wantColl() {
+    if (!gameOn() || drawer.hidden || state.tab !== "learn" || state.coll || state.collWait) return;
+    state.collWait = true;
+    ask("collection", "collection", { lang: gameLang() });
+  }
+  // ---- what the reader inserts (phrase chips, writing help, a drafted reply) is not their own writing ----
+  const insList = () => { const k = String(get("chat").id || ""); if (!state.ins.has(k)) state.ins.set(k, []); return state.ins.get(k); };
+  function addInserted(...texts) {
+    const l = insList();
+    for (const t of texts) {
+      // a phrase with a slot goes as its fixed parts: what the reader puts in the slot is theirs
+      for (const p of String(t || "").split("___").map((x) => x.replace(/\s+/g, " ").trim()).filter((x) => /\p{L}/u.test(x))) if (!l.includes(p)) l.push(p);
+    }
+    if (l.length > 20) l.splice(0, l.length - 20);
+  }
+  // a phrase goes in at the caret; its ___ slot comes selected, so typing fills it
+  function insertAtCaret(text) {
+    const t = String(text || "").trim();
+    if (!t) return;
+    const v = input.value;
+    const s = Number.isInteger(input.selectionStart) ? input.selectionStart : v.length;
+    const e2 = Number.isInteger(input.selectionEnd) ? Math.max(s, input.selectionEnd) : s;
+    let before = v.slice(0, s), after = v.slice(e2);
+    if (before && !/\s$/.test(before)) before += " ";
+    if (after && !/^[\s.,!?;:)]/.test(after)) after = ` ${after}`;
+    input.value = before + t + after;
+    const slot = t.indexOf("___"), at = before.length + (slot >= 0 ? slot : t.length);
+    input.focus({ preventScroll: true });
+    input.setSelectionRange(at, slot >= 0 ? at + 3 : at);
+    grow();
+    const cid = get("chat").id;
+    if (cid) { drafts.set(String(cid), input.value); clearTimeout(draftTimer); draftTimer = setTimeout(() => saveDraft(cid, input.value), 400); }
+    addInserted(t);
+  }
+  function chunkChip(ch) {
+    const tip = [ch.en ? `EN: ${ch.en}` : "", ch.id_ ? `ID: ${ch.id_}` : ""].filter(Boolean).join(" · ");
+    return `<button type="button" class="qr-phrase${ch.mastered ? " done" : ""}" data-act="chunk" data-text="${esc(ch.text)}" title="${esc(tip)}"
+      aria-label="Insert ${esc(ch.text)}${tip ? ` (${esc(tip)})` : ""}"><span lang="${gameLang()}">${esc(ch.text)}</span>${ch.mastered ? icon("check") : ""}</button>`;
+  }
+  // ---- chat view: the quest strip and the phrase bar above the message box ----
+  const questMin = () => prefNow("qr-qmin", "0") === "1";
+  function renderQuest() {
+    const box = $(".qr-quest");
+    const qs = gameOn() ? ((state.game.quests || {}).active || []) : [];
+    box.hidden = !qs.length;
+    if (!qs.length) { box.innerHTML = ""; return; }
+    const min = questMin();
+    box.classList.toggle("min", min);
+    const head = `<div class="qr-quest-head">${icon("flag")}<span class="qr-quest-k">Quest</span><b>${esc(qs[0].title)}</b>${qs.length > 1 ? `<span class="qr-muted">+${qs.length - 1}</span>` : ""}
+      <button type="button" class="qr-icon qr-xs qr-quest-tog" data-act="quest-min" aria-expanded="${!min}" title="${min ? "Show the quest" : "Hide the quest details"}" aria-label="${min ? "Show the quest" : "Hide the quest details"}">${icon("down")}</button></div>`;
+    box.innerHTML = head + (min ? "" : qs.map((q, i) => {
+      const hints = (q.hint_chunks || []).map(chunkBy).filter(Boolean);
+      return `<div class="qr-quest-row">${i ? `<b class="qr-quest-t2">${esc(q.title)}</b>` : ""}<div class="qr-quest-goal">${esc(q.goal)}</div>
+        ${hints.length ? `<div class="qr-quest-hints" role="group" aria-label="Phrases for this quest">${hints.map(chunkChip).join("")}</div>` : ""}</div>`;
+    }).join(""));
+  }
+  function renderPhrases() {
+    const box = $(".qr-phrases");
+    // the quest strip, when open, shows its own phrases
+    const shown = new Set(gameOn() && !questMin() ? ((state.game.quests || {}).active || []).flatMap((q) => q.hint_chunks || []) : []);
+    const chs = gameOn() && lowBand() ? (state.game.chunks || []).filter((c) => !shown.has(c.id)) : [];
+    box.hidden = !chs.length;
+    box.innerHTML = chs.length ? `<span class="qr-phr-k">${icon("sparkles")}Try</span>${chs.map(chunkChip).join("")}` : "";
+  }
+  // ---- celebrations: small, they pass by on their own ----
+  function cheer(cls, title, sub = "", ic = "sparkles", big = false) {
+    const box = $(".qr-cheers"), n = document.createElement("div");
+    n.className = `qr-cheer ${cls}${big ? " big" : ""}`;
+    n.innerHTML = `<span class="qr-cheer-i">${icon(ic)}</span><span class="qr-cheer-t"><b>${esc(title)}</b>${sub ? `<small>${esc(sub)}</small>` : ""}</span>`;
+    n.addEventListener("click", () => n.remove());
+    box.appendChild(n);
+    while (box.children.length > 4) box.firstElementChild.remove();
+    setTimeout(() => n.remove(), big ? 6500 : 4500);
+  }
+  function xpFloat(gain) {
+    const g = Number(gain) || 0;
+    if (g <= 0) return;
+    const n = document.createElement("span");
+    n.className = "qr-xp";
+    n.setAttribute("aria-hidden", "true");
+    n.textContent = `+${g < 0.1 ? g.toFixed(2) : g.toFixed(1)}`;
+    $(".qr-composer").appendChild(n);
+    setTimeout(() => n.remove(), 1800);
+  }
+  function onGameEvent(ev) {
+    const L = LANG_NAMES[ev.lang] || "";
+    const q = ev.quest || {};
+    switch (ev.type) {
+      case "level_up": cheer("qr-cheer-level", `Level up! ${L ? `${L} ` : ""}${ev.band || ""}`.trim(), BAND_NAMES[ev.band] ? `${BAND_NAMES[ev.band]} now. The story's ${L || "language"} grows with you.` : "", "trophy", true); break;
+      case "quest_done": cheer("qr-cheer-quest", `Quest done: ${q.title || ""}`, ev.why || "Nice one.", "flag"); break;
+      case "quest_new": cheer("qr-cheer-new", `New quest: ${q.title || ""}`, q.goal || "", "target"); break;
+      case "new_word": {
+        const r = rarityOf(ev);
+        if (r !== "rare" && r !== "epic") break;
+        cheer(`qr-cheer-word r-${r}`, `${r === "epic" ? "Epic" : "Rare"} word: ${ev.term || ""}`, "Added to your collection.", "star");
+        state.coll = null; wantColl();
+        break; }
+      case "badge": cheer("qr-cheer-badge", `Badge: ${ev.title || ""}`, ev.desc || "", "trophy"); break;
+      case "boss_passed": cheer("qr-cheer-boss", "Boss beaten!", `${Number(ev.score) || 0}/100${ev.band ? ` · ${L ? `${L} ` : ""}${ev.band}` : ""}`, "trophy", true); break;
+      case "xp":
+        xpFloat(ev.gain);
+        if (ev.reader && state.game && (!ev.lang || ev.lang === state.game.lang)) { state.game.reader = ev.reader; renderPlay(); }
+        break;
+      default: break;
+    }
+  }
+  // ---- the Learn tab's Play section ----
+  const pct = (x) => Math.max(0, Math.min(100, Math.round((Number(x) || 0) * 100)));
+  const daysFrom = (t) => {
+    const s = Number(t) - Date.now() / 1000;
+    if (!(s > 0)) return "";
+    const h = Math.ceil(s / 3600);
+    return h < 24 ? `in ${h} ${h === 1 ? "hour" : "hours"}` : `in ${Math.ceil(h / 24)} ${Math.ceil(h / 24) === 1 ? "day" : "days"}`;
+  };
+  function readerHTML(g) {
+    const r = g.reader || {}, L = LANG_NAMES[g.lang] || "German", p = pct(r.progress), band = r.band || "A0";
+    const val = Number(r.value) || 0;
+    return `<div class="qr-gcard qr-reader">
+      <div class="qr-reader-top"><span class="qr-band" aria-hidden="true">${esc(band)}</span>
+        <div class="qr-reader-name"><b>${esc(BAND_NAMES[band] || r.label || band)}</b><span class="qr-muted">Your ${esc(L)} · ${r.next_band ? `${p}% of the way to ${esc(r.next_band)}` : "top level"}</span></div></div>
+      <div class="qr-sbar qr-reader-bar" role="progressbar" aria-label="Your ${esc(L)} level ${esc(band)}: progress to ${esc(r.next_band || "the top")}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${p}"><i style="width:${p}%"></i></div>
+      <div class="qr-row qr-wrap qr-reader-ctl"><label class="qr-inline">My level<select class="qr-reader-sel" aria-label="My ${esc(L)} level">${BANDS.map(([b, lo, hi]) =>
+        `<option value="${(lo + hi) / 2}" ${b === band ? "selected" : ""}>${b} ${BAND_NAMES[b]}</option>`).join("")}</select></label>
+        <button type="button" class="qr-btn qr-sm" data-act="g-adjust" data-dir="easier" aria-label="Too hard: simpler ${esc(L)} from the next reply">Too hard</button>
+        <button type="button" class="qr-btn qr-sm" data-act="g-adjust" data-dir="harder" aria-label="Too easy: a bit more ${esc(L)} from the next reply">Too easy</button></div>
+      <div class="qr-help">The story sizes the ${esc(L)} you read to this level (${Math.round(val)}/100). Your own ${esc(L)} words move it up.</div></div>`;
+  }
+  function questsHTML(g) {
+    const Q = g.quests || {}, act = Q.active || [], done = Q.done || [];
+    const rows = act.map((q) => {
+      const hints = (q.hint_chunks || []).map(chunkBy).filter(Boolean);
+      return `<div class="qr-gquest"><div class="qr-gquest-top">${icon("flag")}<b>${esc(q.title)}</b>
+          <button type="button" class="qr-btn qr-sm" data-act="quest-skip" data-qid="${esc(q.id)}" aria-label="Skip the quest ${esc(q.title)}">Skip</button></div>
+        <div class="qr-gquest-goal">${esc(q.goal)}</div>${hints.length ? `<div class="qr-quest-hints" role="group" aria-label="Phrases for this quest">${hints.map(chunkChip).join("")}</div>` : ""}</div>`;
+    }).join("");
+    const full = act.length >= 2;
+    return `<div class="qr-gsec"><div class="qr-gsec-h"><b>Quests</b>${done.length ? `<span class="qr-muted">${done.length} done lately</span>` : ""}</div>
+      ${rows || '<div class="qr-muted">No quest right now. The story offers one every few turns, or ask for one.</div>'}
+      <div class="qr-row"><button type="button" class="qr-btn qr-sm" data-act="quest-new" ${state.questWait || full ? "disabled" : ""} ${full ? 'title="Two quests are running. Finish or skip one first."' : ""}>${icon("plus")}${state.questWait ? "Thinking of a quest…" : "New quest"}</button></div>
+      ${done.length ? `<details class="qr-gdone" data-key="g-done" ${state.open.has("g-done") ? "open" : ""}><summary>Done lately</summary>${done.map((q) =>
+        `<div class="qr-gdone-row">${icon("check")}<span><b>${esc(q.title)}</b>${q.why ? `<small>${esc(q.why)}</small>` : ""}</span></div>`).join("")}</details>` : ""}</div>`;
+  }
+  function bossCardHTML(g) {
+    const b = g.boss || {}, need = Number(b.points_needed) || 5, have = Math.max(0, Number(b.points) || 0);
+    const when = b.next_at ? daysFrom(b.next_at) : "";
+    const left = Math.max(0, need - have);
+    let body;
+    if (b.ready) body = `<div>A voicemail is waiting for you. Listen, answer three questions and reply.</div>
+      <div class="qr-row"><button type="button" class="qr-btn qr-sm qr-primary" data-act="boss-start" ${state.bossWait ? "disabled" : ""}>${icon("play")}${state.bossWait ? "Recording the voicemail…" : "Start"}</button></div>`;
+    else {
+      const parts = [];
+      if (when) parts.push(`comes ${when}`);
+      if (left > 0) parts.push(`${left.toFixed(1)} more ${left === 1 ? "point" : "points"} from playing`);
+      body = `<div class="qr-muted">The next voicemail ${parts.join(" and ") || "comes soon"}.</div>
+        <div class="qr-sbar qr-boss-bar" role="progressbar" aria-label="Points toward the boss" aria-valuemin="0" aria-valuemax="${need}" aria-valuenow="${Math.min(need, have).toFixed(1)}"><i style="width:${Math.round(100 * Math.min(1, have / need))}%"></i></div>`;
+    }
+    return `<div class="qr-gcard qr-gboss"><div class="qr-gsec-h">${icon("phone")}<b>Weekly boss</b>${b.ready ? '<span class="qr-badge qr-ready">Ready</span>' : ""}</div>${body}</div>`;
+  }
+  function dailyHTML(g) {
+    const info = g.daily || {}, D = state.daily;
+    let body;
+    if (D && D.finished) body = `<div><b>Daily five done!</b> ${D.graded} ${D.graded === 1 ? "card" : "cards"} reviewed${D.bonus ? " · +0.5 to your level" : ""}.</div>
+      <div class="qr-row"><button type="button" class="qr-btn qr-sm" data-act="daily-close">Close</button></div>`;
+    else if (D && D.cards[D.i]) body = `<div class="qr-help">Card ${D.i + 1} of ${D.cards.length}</div><div class="qr-daily-card">${flashHTML(D.cards[D.i], "dl-grade")}</div>
+      <div class="qr-row"><button type="button" class="qr-btn qr-sm" data-act="daily-close">Stop for now</button></div>`;
+    else if (info.done_today) body = `<div class="qr-muted">${icon("check")} Done today. Come back tomorrow for five more.</div>
+      <div class="qr-row"><button type="button" class="qr-btn qr-sm" data-act="daily-start" ${state.dailyWait ? "disabled" : ""}>Practise again</button></div>`;
+    else if (!Number(info.due)) body = '<div class="qr-muted">No cards yet. Words from the story land here as you play.</div>';
+    else body = `<div>${Number(info.due)} ${Number(info.due) === 1 ? "card is" : "cards are"} ready for today.</div>
+      <div class="qr-row"><button type="button" class="qr-btn qr-sm qr-primary" data-act="daily-start" ${state.dailyWait ? "disabled" : ""}>${icon("timer")}${state.dailyWait ? "Getting the cards…" : "Start"}</button></div>`;
+    return `<div class="qr-gcard qr-gdaily"><div class="qr-gsec-h">${icon("repeat")}<b>Daily five</b></div>${body}</div>`;
+  }
+  function collHTML(g) {
+    const co = state.coll, sum = g.collection || {};
+    const head = `<summary>${icon("right", "qr-sum-i")}<b>Collection</b><span class="qr-muted">${fmtN(sum.total)} ${Number(sum.total) === 1 ? "word" : "words"} · ${fmtN(sum.mastered)} mastered</span></summary>`;
+    let body;
+    if (!co) body = '<div class="qr-muted">Loading…</div>';
+    else if (co.error) body = `<div class="qr-muted">${esc(co.error)}</div>`;
+    else {
+      const by = co.by_rarity || {}, F = state.collF, lang = co.lang === "en" ? "en" : "de";
+      const words = (co.words || []).filter((w) => F === "all" || rarityOf(w) === F);
+      const chips = [["all", "All", Number(co.total) || 0], ...RARITY.map(([k, l]) => [k, l, Number(by[k]) || 0]).filter(([k, , n]) => k !== "unknown" || n)];
+      const lim = state.collN;
+      body = `<div class="qr-deck-kinds" role="group" aria-label="Rarity">${chips.map(([k, l, n]) => `<button type="button" class="qr-chip ${k === "all" ? "" : `r-${k}`} ${F === k ? "on" : ""}" data-act="coll-f" data-r="${k}" aria-pressed="${F === k}" aria-label="${l}: ${n}">${k === "all" ? "" : '<i class="qr-rdot" aria-hidden="true"></i>'}${l}<span class="qr-muted">${n}</span></button>`).join("")}</div>
+        <div class="qr-words">${words.slice(0, lim).map((w) => `<div class="qr-word r-${rarityOf(w)}"><b lang="${lang}">${esc(w.term)}</b><small>${esc(w.translation || "")}</small>${Number(w.interval) >= 21 ? `<span class="qr-word-m" title="Mastered">${icon("check")}<span class="qr-sr">mastered</span></span>` : ""}</div>`).join("")
+          || `<div class="qr-muted">${F === "all" ? "Words you meet in the story land here." : "None of these yet."}</div>`}</div>
+        ${words.length > lim ? `<button type="button" class="qr-btn qr-sm" data-act="coll-more">Show all ${words.length}</button>` : ""}`;
+    }
+    return `<details class="qr-gcoll" data-key="g-coll" ${state.open.has("g-coll") ? "open" : ""}>${head}${body}</details>`;
+  }
+  function badgesHTML(g) {
+    const list = g.badges || [], got = list.filter((b) => b.at).length;
+    return `<details class="qr-gbadges" data-key="g-badges" ${state.open.has("g-badges") ? "open" : ""}><summary>${icon("right", "qr-sum-i")}<b>Badges</b><span class="qr-muted">${got} of ${list.length}</span></summary>
+      <div class="qr-badges">${list.map((b) => `<div class="qr-bdg ${b.at ? "got" : "locked"}"><span class="qr-bdg-i">${icon(b.at ? "trophy" : "lock")}</span>
+        <span class="qr-bdg-t"><b>${esc(b.title)}</b><small>${esc(b.desc || "")}</small><span class="qr-sr">${b.at ? "earned" : "not earned yet"}</span></span></div>`).join("")}</div></details>`;
+  }
+  const gameSwitch = (on) => `<button type="button" class="qr-switch" role="switch" aria-checked="${on}" data-act="game-toggle" aria-label="Game mode">${on ? "On" : "Off"}</button>`;
+  function playInner() {
+    const c = get("chat"), g = state.game && state.game.chat_id === c.id ? state.game : null;
+    const h = (on) => `<h4>${icon("gamepad")}Play <span class="qr-play-sw">${gameSwitch(on)}</span></h4>`;
+    if (!g) return `${h(false)}<div class="qr-muted">Loading…</div>`;
+    if (!g.on) return `${h(false)}<div class="qr-muted">Game mode turns the story into play: German sized to your level, quests, phrases to try, a word collection and a weekly boss. No penalties.</div>`;
+    return `${h(true)}${readerHTML(g)}${questsHTML(g)}${bossCardHTML(g)}${dailyHTML(g)}${collHTML(g)}${badgesHTML(g)}`;
+  }
+  function playHTML() {
+    const c = get("chat");
+    return c.id && storyChat() ? `<section class="qr-play" aria-label="Play">${playInner()}</section>` : "";
+  }
+  // The control that has focus in the drawer, as a selector that finds its twin after a redraw ("" for none).
+  function focusKey(n) {
+    if (!n || !dbody.contains(n)) return "";
+    if (n.dataset && n.dataset.act) return ["act", "id", "r", "dir", "grade", "kind", "qid"].filter((k) => n.dataset[k] != null)
+      .map((k) => `[data-${k}="${CSS.escape(n.dataset[k])}"]`).join("");
+    if (n.tagName === "SUMMARY") {
+      const d = n.closest("details[data-key]");
+      if (d) return `details[data-key="${CSS.escape(d.dataset.key)}"] > summary`;
+      if (n.closest(".qr-daily-card")) return ".qr-daily-card summary";
+    }
+    return "";
+  }
+  // a redraw took the focused control away: its twin (or the one asked for) gets focus again
+  function refocus(key, root = dbody) {
+    const now = rootActive();
+    if (!key || (now && now !== document.body && now.isConnected && el.contains(now))) return;
+    const n = root.querySelector(key);
+    if (n) n.focus({ preventScroll: true });
+  }
+  function keepFocus(run) { const k = focusKey(rootActive()); run(); refocus(k); }
+  // the Play section again (only it, unless it should come or go); focus goes back to the control it had
+  function renderPlay(focusSel) {
+    if (drawer.hidden || state.tab !== "learn") return;
+    const box = dbody.querySelector(".qr-play"), want = !!(get("chat").id && storyChat());
+    if (!box || !want) { if (want !== !!box) keepFocus(renderDrawer); return; }
+    const k = focusSel || focusKey(rootActive());
+    redraw(box, playInner);
+    refocus(k, box);
+  }
+  function renderGame() { renderQuest(); renderPhrases(); renderPlay(); wantColl(); }
+  // ---- the daily five (the deck's review cards, five a day) ----
+  function dailyStart(d) {
+    const cards = Array.isArray(d.cards) ? d.cards : [];
+    if (!cards.length) { state.daily = null; toast("No cards to review yet. Words from the story land here as you play."); renderPlay(); return; }
+    state.daily = { cards, i: 0, graded: 0, finished: false, bonus: false };
+    renderPlay('.qr-daily-card summary');
+  }
+  // ---- the weekly boss: a voicemail from a character ----
+  function bossHTML() {
+    const B = state.boss, d = B.d, lang = d.lang === "en" ? "en" : "de";
+    const qs = Array.isArray(d.questions) ? d.questions : [];
+    if (B.result) {
+      const r = B.result, sc = Math.max(0, Math.min(100, Math.round(Number(r.score) || 0))), right = Array.isArray(r.right) ? r.right : [];
+      const fix = r.reply_fix && typeof r.reply_fix === "object" ? r.reply_fix : null;
+      const up = r.band_after && r.band_before && r.band_after !== r.band_before;
+      return `<div class="qr-boss-res">
+        <div class="qr-score ${r.passed ? "ok" : ""}"><b>${sc}</b><span>/100</span></div>
+        <p class="qr-boss-msg" tabindex="-1" data-focus><b>${r.passed ? "You beat the boss!" : "Good try! The next voicemail comes in two days."}</b></p>
+        <p class="qr-boss-band">${up ? `${icon("trophy")}<span>Level <b>${esc(r.band_before)}</b> → <b>${esc(r.band_after)}</b></span>` : `<span class="qr-muted">Your level: ${esc(r.band_after || r.band_before || "")}</span>`}</p>
+        <ol class="qr-bres">${qs.map((q, i) => { const ok = !!right[i], ans = (q.options || [])[q.answer];
+          return `<li class="${ok ? "ok" : "miss"}">${icon(ok ? "check" : "right")}<span><span>${esc(q.q)}</span><small>${ok ? "Right" : "The answer"}: ${esc(ans ?? "")}</small><span class="qr-sr">${ok ? "you got it" : "not this time"}</span></span></li>`; }).join("")}</ol>
+        ${fix ? `<details class="qr-corr ${fix.ok ? "ok" : "fix"} qr-boss-fix" data-key="boss-fix"><summary>${fix.ok ? `${icon("check")}<span>Your reply looks right</span>` : `${icon("edit")}<span>See a better way to say your reply</span>`}</summary>
+          <div class="qr-corr-body"><div class="qr-corr-row"><span class="qr-corr-k">You wrote</span><span lang="${lang}">${esc(fix.original || B.reply || "")}</span></div>${corrBody(fix, "boss", 0)}</div></details>` : ""}
+        <details class="qr-boss-tr"><summary>Show the voicemail with its translation</summary><div class="qr-boss-text" lang="${lang}">${esc(d.text)}</div>${d.en ? `<div class="qr-muted">${esc(d.en)}</div>` : ""}</details>
+        <div class="qr-row"><button type="button" class="qr-btn qr-sm" data-act="boss-play" aria-label="Play the voicemail again">${icon("volume")}Play again</button>
+          <button type="button" class="qr-btn qr-primary" data-act="close-modal">Close</button></div></div>`;
+    }
+    return `<div class="qr-boss">
+      <p class="qr-help">${esc(d.from || "Someone")} left you a voicemail. Listen (as often as you like), then answer.</p>
+      <div class="qr-row qr-wrap"><button type="button" class="qr-btn qr-primary" data-act="boss-play" aria-label="Play the voicemail">${icon("volume")}Play</button>
+        <button type="button" class="qr-btn qr-sm" data-act="boss-text" aria-expanded="false">Show text</button></div>
+      <div class="qr-boss-text" lang="${lang}" hidden>${esc(d.text)}</div>
+      ${qs.map((q, i) => `<fieldset class="qr-bq"><legend>${i + 1}. ${esc(q.q)}</legend>${(q.options || []).map((o, j) =>
+        `<label class="qr-check"><input type="radio" name="qr-bq-${i}" value="${j}"> <span>${esc(o)}</span></label>`).join("")}</fieldset>`).join("")}
+      <label class="qr-boss-rl">${esc(d.reply_prompt || "Answer in a few words.")}<textarea class="qr-boss-reply" rows="2" lang="${lang}" aria-label="Your reply"></textarea></label>
+      <div class="qr-boss-err qr-muted" role="status"></div>
+      <div class="qr-row"><button type="button" class="qr-btn qr-primary" data-act="boss-submit">${icon("send")}Submit</button></div></div>`;
+  }
+  // the voicemail or its result in the modal; it holds input until it closes (late answers wait: modalHeld)
+  function bossShow() {
+    if (!state.boss) return;
+    openModal(`Voicemail from ${state.boss.d.from || "a friend"}`, bossHTML());
+    state.bossOpen = true;
+    // the result's message, or Play (not the first answer: nothing is picked before listening)
+    const f = modalBody.querySelector(state.boss.result ? "[data-focus]" : '[data-act="boss-play"]');
+    if (f) f.focus({ preventScroll: true });
+  }
+  function bossSync() {  // the Submit button and the error line, without redrawing what was typed
+    const B = state.boss, btn = modalBody.querySelector('[data-act="boss-submit"]'), err = modalBody.querySelector(".qr-boss-err");
+    if (!B || !btn) return;
+    btn.disabled = !!B.checking;
+    btn.innerHTML = B.checking ? "Checking…" : `${icon("send")}${B.err ? "Try again" : "Submit"}`;
+    if (err) err.textContent = B.err || "";
+  }
+
   // ---------- pamor (fame) ----------
   const FAME_LEVELS = ["bintang", "terkenal", "dikenal di lingkungannya", "biasa"], TOP_FAME = ["bintang", "terkenal"];
   function topHTML(st) {
@@ -1940,7 +2260,7 @@ function render({ model, el }) {
       : '<section><h4>Practice</h4><p class="qr-muted">Open a story chat for the 5-minute session and the challenges.</p></section>';
     const empty = { mistake: "Mistakes you save from corrections land here.", sentence: "Save sentences from the line card: point at or tap a German line.",
       word: "New German words from the story land here.", all: "New German words from the story land here; save sentences and mistakes as you play." }[K];
-    return `${practice}
+    return `${playHTML()}${practice}
       <section><h4>Flashcards (${due.length} due)</h4>
         <div class="qr-deck-kinds" role="group" aria-label="Deck">${kinds.map(([k, l]) => `<button class="qr-chip ${K === k ? "on" : ""}" data-act="deck-kind" data-kind="${k}" aria-pressed="${K === k}" aria-label="${l}: ${dueN(k)} due">${l}<span class="qr-muted">${dueN(k)}</span></button>`).join("")}</div>
         ${card ? flashHTML(card) : `<div class="qr-muted">Nothing due${K === "all" ? "" : " in this deck"}.</div>`}</section>
@@ -2061,6 +2381,7 @@ function render({ model, el }) {
   input.addEventListener("input", () => {
     const cid = get("chat").id, t = input.value;
     if (!cid) return;
+    if (!t.trim()) state.ins.delete(String(cid));  // an emptied draft has nothing inserted left
     drafts.set(String(cid), t);
     clearTimeout(draftTimer);
     draftTimer = setTimeout(() => saveDraft(cid, t), 400);
@@ -2085,14 +2406,17 @@ function render({ model, el }) {
     if (state.rec && state.rec.purpose === "dictate") stopRec(true);
     dropDictation();
     const cid = get("chat").id;
+    // text put in from phrase chips or the writing help (still in the message) does not count as the reader's own
+    const insAll = state.ins.get(String(cid)) || [], inserted = insAll.filter((x) => text.includes(x));
+    state.ins.delete(String(cid));
     state.sending = true; input.value = ""; state.pending = []; renderPending(); grow();
     clearTimeout(draftTimer); saveDraft(cid, "");
     try {
       const files = await Promise.all(pending.map(async (f) => ({ name: f.name, mime: f.type || "", b64: await readB64(f) })));
-      send("send", { text, files });
+      send("send", inserted.length ? { text, files, inserted } : { text, files });
       fol.jump();
     } catch (err) {
-      input.value = text; state.pending = pending; renderPending(); grow(); saveDraft(cid, text);
+      input.value = text; state.pending = pending; renderPending(); grow(); saveDraft(cid, text); state.ins.set(String(cid), insAll);
       toast(`Could not read the attachment: ${err}`, "error");
     } finally { state.sending = false; }
   });
@@ -2108,6 +2432,7 @@ function render({ model, el }) {
     const d = e.target;
     if (!(d instanceof HTMLDetailsElement) || !d.dataset.key) return;
     d.open ? state.open.add(d.dataset.key) : state.open.delete(d.dataset.key);
+    if (d.dataset.key === "g-coll" && d.open) wantColl();
   }, true);
   $(".qr-file-db").addEventListener("change", (e) => {
     const f = e.target.files?.[0]; e.target.value = "";
@@ -2188,6 +2513,7 @@ function render({ model, el }) {
         if (t.dataset.set === "stt_engine") renderDrawer();
       }
     } else if (t.classList.contains("qr-lc-pref")) { setPref("qr-lc", t.checked ? "1" : "0"); applyLearn(); if (!t.checked) closeCard(); }
+    else if (t.classList.contains("qr-reader-sel")) ask("reader_set", "game", { lang: gameLang(), value: Number(t.value) });
     else if (t.classList.contains("qr-dlang")) { setPref("qr-dlang", t.value); syncMic(); }
     else if (t.dataset.smp) {
       const s = { ...((get("chat").settings || {}).sampling || {}) };
@@ -2330,7 +2656,8 @@ function render({ model, el }) {
       case "sh-play": { const box = btn.closest(".qr-shadow"), lang = box.dataset.lang === "en" ? "en" : "de"; if (lang === "de") markHeard(speechOf(box.dataset.text)); speak([{ text: speechOf(box.dataset.text), lang }]); break; }
       case "sh-go": shadowGo(btn.closest(".qr-shadow")); break;
       case "save-mistake": {
-        const c = btn.dataset.src === "ch" ? state.ch && state.ch.result : (findItem(id) || {}).correction;
+        const c = btn.dataset.src === "ch" ? state.ch && state.ch.result
+          : btn.dataset.src === "boss" ? state.boss && state.boss.result && state.boss.result.reply_fix : (findItem(id) || {}).correction;
         if (c) send("save_card", { kind: "mistake", term: c.original || "", translation: c.corrected || "", note: (c.why || []).join(" "), example: c.natural || "" });
         break; }
       case "help-write": {
@@ -2343,6 +2670,7 @@ function render({ model, el }) {
         const h = state.hw, o = h && (h.options || [])[Number(btn.dataset.i)];
         if (!o) break;
         input.value = [h.action, o.text].map((x) => String(x || "").trim()).filter(Boolean).join(" ");
+        state.ins.set(String(get("chat").id || ""), []); addInserted(h.action, o.text);
         grow(); input.focus(); state.hw = null; renderHw(); break; }
       case "dictate": dictate(); break;
       case "deck-kind": state.deckKind = btn.dataset.kind || "all"; renderDrawer(); break;
@@ -2486,6 +2814,41 @@ function render({ model, el }) {
       case "correct": btn.disabled = true; btn.textContent = "Correcting…"; send("correct", { mid: id });
         setTimeout(() => { if (btn.isConnected) { btn.disabled = false; btn.textContent = "Try again"; } }, 60000); break;
       case "vocab-del": send("vocab_delete", { vid: id }); break;
+      // game mode
+      case "chunk": insertAtCaret(btn.dataset.text); break;
+      case "quest-min": setPref("qr-qmin", questMin() ? "0" : "1"); renderQuest(); renderPhrases(); { const t = $(".qr-quest-tog"); if (t) t.focus({ preventScroll: true }); } break;
+      case "game-toggle": { const g = state.game, on = !(g && g.on); if (!guard("game-toggle", 1200)) break;
+        ask("game_set", "game", { on }); if (g) { g.on = on; renderGame(); } break; }
+      case "g-adjust": { const dir = btn.dataset.dir === "harder" ? "harder" : "easier"; if (!guard(`g-adjust-${dir}`, 1500)) break;
+        ask("reader_adjust", "game", { lang: gameLang(), direction: dir });
+        toast(dir === "easier" ? "Got it: simpler German from the next reply." : "Got it: a bit more German from the next reply."); break; }
+      case "quest-new": if (state.questWait) break; state.questWait = ask("quest_new", "quest"); renderPlay();
+        clearTimeout(state.questTimer); state.questTimer = setTimeout(() => { if (state.questWait) { state.questWait = 0; renderPlay(); } }, 90000); break;
+      case "quest-skip": { const qid = btn.dataset.qid; if (!qid || !guard(`skip-${qid}`, 3000)) break;
+        ask("quest_skip", "game", { qid }); break; }
+      case "boss-start": if (state.bossWait) break; state.bossWait = ask("boss", "boss"); renderPlay();
+        clearTimeout(state.bossTimer); state.bossTimer = setTimeout(() => { if (state.bossWait) { state.bossWait = 0; renderPlay(); failToast("No voicemail came back. Try again."); } }, 120000); break;
+      case "boss-play": { const B = state.boss; if (!B) break; B.played = true; speak([{ text: String(B.d.text || ""), lang: B.d.lang === "en" ? "en" : "de" }]); break; }
+      case "boss-text": { const t = modalBody.querySelector(".qr-boss .qr-boss-text"); if (!t) break; t.hidden = !t.hidden;
+        btn.textContent = t.hidden ? "Show text" : "Hide text"; btn.setAttribute("aria-expanded", String(!t.hidden)); break; }
+      case "boss-submit": {
+        const B = state.boss; if (!B || B.checking || B.result) break;
+        const qs = B.d.questions || [];
+        const answers = qs.map((q, i) => { const r = modalBody.querySelector(`input[name="qr-bq-${i}"]:checked`); return r ? Number(r.value) : -1; });
+        if (answers.some((x) => x < 0)) { B.err = "Pick an answer for each question (a guess is fine)."; bossSync(); break; }
+        const ta = modalBody.querySelector(".qr-boss-reply");
+        B.reply = ta ? ta.value.trim() : ""; B.err = ""; B.checking = true;
+        ask("boss_check", "boss_result", { id: B.d.id, answers, reply: B.reply });
+        clearTimeout(B.timer); B.timer = setTimeout(() => { if (state.boss === B && B.checking) { B.checking = false; B.err = "No answer came back. Try again."; bossSync(); } }, 120000);
+        bossSync(); break; }
+      case "daily-start": if (state.dailyWait) break; state.dailyWait = ask("daily", "daily"); renderPlay(); break;
+      case "daily-close": state.daily = null; renderPlay('[data-act="daily-start"]'); break;
+      case "dl-grade": { const D = state.daily; if (!D || !D.cards[D.i] || !guard("dl-grade", 600)) break;
+        send("vocab_review", { vid: id, grade: Number(btn.dataset.grade) }); D.graded++; D.i++;
+        if (D.i >= D.cards.length) { D.finished = true; ask("daily_done", "daily_done"); }
+        renderPlay(D.finished ? '[data-act="daily-close"]' : ".qr-daily-card summary"); break; }
+      case "coll-f": state.collF = btn.dataset.r || "all"; state.collN = 120; renderPlay(`[data-act="coll-f"][data-r="${state.collF}"]`); break;
+      case "coll-more": state.collN = 2000; renderPlay(".qr-word"); break;
       case "vocab-add": send("vocab_add", { term: btn.dataset.term, translation: btn.dataset.tr, note: btn.dataset.note, example: btn.dataset.ex }); break;
       case "jump-to": send("jump", { chat_id: Number(btn.dataset.chat), mid: id }); closeModal(); break;
       case "wizard-go": {
@@ -2539,7 +2902,7 @@ function render({ model, el }) {
         if (q !== null) { const n = dbody.querySelector(".qr-mem-q"); n.value = q; n.focus(); n.setSelectionRange(pos, pos); }
       }
     }
-    else if (a.kind === "vocab") { state.vocab = d; if (state.tab === "learn") renderDrawer(); }
+    else if (a.kind === "vocab") { state.vocab = d; if (state.tab === "learn") keepFocus(renderDrawer); }
     else if (a.kind === "skills") { state.skills = d; if (state.tab === "learn") renderDrawer(); }
     // the challenge panel takes only the answer it waits for (it was not closed or moved on meanwhile)
     else if (a.kind === "challenge") {
@@ -2575,6 +2938,58 @@ function render({ model, el }) {
       if (failed) failToast(String(d.error)); else showLate("Switch the subject", () => openModal("Switch the subject", switchHTML(d || {})));
     }
     else if (a.kind === "stt") sttDone(d || {});
+    // game mode
+    else if (a.kind === "game") {
+      if (failed) { failToast(String(d.error)); if (state.game && "on" in d && state.game.on === d.on) { state.game.on = !d.on; renderGame(); } return; }
+      if (!d || typeof d !== "object" || (d.chat_id != null && d.chat_id !== get("chat").id)) return;
+      state.game = d;
+      renderGame();
+    }
+    else if (a.kind === "game_event") onGameEvent(d || {});
+    else if (a.kind === "quest") {
+      if (!state.questWait) return;
+      state.questWait = 0; clearTimeout(state.questTimer);
+      if (failed) failToast(String(d.error));
+      renderPlay();
+    }
+    else if (a.kind === "collection") {
+      state.collWait = false;
+      state.coll = failed ? { error: String(d.error) } : d;
+      renderPlay();
+    }
+    else if (a.kind === "daily") {
+      if (!state.dailyWait) return;
+      state.dailyWait = 0;
+      if (failed) { failToast(String(d.error)); renderPlay(); return; }
+      dailyStart(d || {});
+    }
+    else if (a.kind === "daily_done") {
+      const D = state.daily;
+      if (failed) { failToast(String(d.error)); return; }
+      if (D && D.finished) D.bonus = !!(d && d.bonus);
+      if (state.game && state.game.daily) state.game.daily.done_today = true;
+      if (d && d.bonus) cheer("qr-cheer-daily", "Daily five done!", "+0.5 to your level. See you tomorrow.", "check");
+      if (d && d.reader && state.game) state.game.reader = d.reader;
+      renderPlay();
+    }
+    else if (a.kind === "boss") {
+      if (!state.bossWait) return;
+      state.bossWait = 0; clearTimeout(state.bossTimer);
+      renderPlay();
+      if (failed) { failToast(String(d.error)); return; }
+      if (!d || !Array.isArray(d.questions)) return;
+      state.boss = { d, result: null, checking: false, err: "", reply: "" };
+      showLate("Voicemail", bossShow);
+    }
+    else if (a.kind === "boss_result") {
+      const B = state.boss;
+      if (!B || !B.checking || (d && d.id && d.id !== B.d.id)) return;
+      clearTimeout(B.timer); B.checking = false;
+      if (failed) { B.err = String(d.error); if (state.bossOpen && !modal.hidden) bossSync(); else failToast(B.err); return; }
+      B.result = d;
+      if (state.bossOpen && !modal.hidden) { modalBody.innerHTML = bossHTML(); const f = modalBody.querySelector("[data-focus]"); if (f) f.focus({ preventScroll: true }); }
+      else showLate("Boss result", bossShow);
+    }
     else if (a.kind === "load") {  // the database upload: begun (its id), failed, or loaded
       const u = state.up, x = d || {};
       if (!u || (x.id && u.id && x.id !== u.id)) return;
@@ -2747,7 +3162,8 @@ function render({ model, el }) {
     if (state.editSave && (t.kind === "error" || (t.kind === "warn" && /wait for the reply|click stop/i.test(t.text)))) state.editSave.refused = String(t.text);
     toast(t.text, t.kind || "info", !!t.long);
   };
-  const onCompose = () => { const c = model.get("compose") || {}; if (c.text) { input.value = c.text; grow(); input.focus(); } };
+  // a reply the model drafted for the reader (impersonate): not their own words either
+  const onCompose = () => { const c = model.get("compose") || {}; if (c.text) { input.value = c.text; state.ins.set(String(get("chat").id || ""), []); addInserted(c.text); grow(); input.focus(); } };
   const onChat = () => {
     const c = get("chat");
     state.setOv = {};
@@ -2765,10 +3181,13 @@ function render({ model, el }) {
       if (state.hw) clearTimeout(state.hw.timer);
       if (state.ch) clearTimeout(state.ch.timer);
       state.hw = null; state.ch = null; state.sessWait = null; state.swWait = null; state.woModal = null; state.modalQueue = [];
+      // game mode: the panel comes with the chat (the server sends it when the game is on there)
+      state.game = null; state.coll = null; state.collWait = false; state.daily = null; state.dailyWait = 0; state.questWait = 0; state.bossWait = 0;
+      if (prev === undefined) askGame();  // a page (re)loaded: ask, the chat was opened before it was there
       for (const [k, w] of [...state.sttWait]) { clearTimeout(w.timer); state.sttWait.delete(k); w.onState("idle"); }
       renderHw();
     }
-    applyLearn(); syncMic();
+    applyLearn(); syncMic(); renderQuest(); renderPhrases();
     syncAvatars(); renderSpeakerBar();
     renderTop(); renderChats(); renderStudio(); renderDrawer(); renderHistory();
   };

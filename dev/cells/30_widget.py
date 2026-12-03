@@ -114,6 +114,8 @@ class ChatApp:
         self._hist_state = None
         self._hist_chats = set()  # chats with a history event not shown yet
         self._hist_soon = _Throttle(self._history_now, float(os.environ.get("QCHAT_HIST_GAP", "0.25")))
+        # game mode: a burst of game events (a quest done brings points, a level and badges) sends the panel once
+        self._game_soon = _Throttle(self._game_push, float(os.environ.get("QCHAT_HIST_GAP", "0.25")))
         self._sid = None  # the page (its session id) whose command runs now
         self._early = set()  # (sid, seq) of commands acted on at once on arrival (see _act_now)
         self._cmd_q = None
@@ -134,6 +136,7 @@ class ChatApp:
                 STORE.import_hooks.remove(old._after_import)
         reg.app = self
         STORE.import_hooks.append(self._after_import)
+        self.learner.game_listeners.append(self._on_game)
         CARDS.on_change = self._cards_changed
         TOOLS.on_call = lambda chat_id, name: self._cards_changed("tool")
         self._scrub_secrets()
@@ -180,6 +183,7 @@ class ChatApp:
             self._put_history(chat_id, self.engine.display(chat_id, self.limit), full=True)
             self.w.panels = self.engine.panels(chat_id)
         self.w.ctx = {"used": self.engine.last_used.get(chat_id, 0), "max": LLM_CLIENT.max_context() if SERVERS.ready() else 0}
+        self._game_push()  # game mode on there: the page gets its game panel with the chat
 
     def _view(self, cur, history=False, chat=False, story=False, panels=False, full=False):
         """Fresh data of chat `cur` for the screen. It is made outside the lock (a long story takes a while), then
@@ -381,6 +385,9 @@ class ChatApp:
                 self._view(cur, panels=True)
         elif kind == "busy":
             w.busy = bool(payload)
+            if not payload:  # a turn ended: phrases for the new scene, quests offered meanwhile
+                soon = self.__dict__.get("_game_soon")
+                soon() if soon else self._game_push()
         elif kind == "status":
             w.status = payload or ""
         elif kind == "toast":
@@ -585,7 +592,13 @@ class ChatApp:
                "switch_subject": ("switch", {"text": "text"}), "help_write": ("help_write", {"input": "text"}),
                "challenge": ("challenge", {"lang": "lang"}),
                "challenge_check": ("challenge_result", {"ref": "ref", "lang": "lang"}),
-               "session": ("session", {}), "translate": ("translate", {"root": "mid"})}
+               "session": ("session", {}), "translate": ("translate", {"root": "mid"}),
+               # game mode
+               "game": ("game", {}), "game_set": ("game", {"on": "on"}), "reader_set": ("game", {"lang": "lang"}),
+               "reader_adjust": ("game", {"lang": "lang", "direction": "direction"}), "quest_new": ("quest", {}),
+               "quest_skip": ("game", {"qid": "qid"}), "collection": ("collection", {"lang": "lang"}),
+               "daily": ("daily", {}), "daily_done": ("daily_done", {}), "boss": ("boss", {}),
+               "boss_check": ("boss_result", {"id": "id"})}
 
     def _answer_failure(self, action, payload, error, req=None):
         """A command the page waits on failed before it could answer (bad or missing fields): answer with the error."""
@@ -613,8 +626,10 @@ class ChatApp:
         return (self.w.chat or {}).get("id")
 
     # chat
-    def c_send(self, text="", files=None, kind=None):
-        self.engine.send(self._cur(), text, files or [], kind)
+    def c_send(self, text="", files=None, kind=None, inserted=None):
+        """inserted: text the reader put into this message from phrase chips or writing help (not their own words)."""
+        ins = [x for x in inserted if isinstance(x, str)] if isinstance(inserted, list) else None
+        self.engine.send(self._cur(), text, files or [], kind, inserted=ins or None)
 
     def c_stop(self):
         self.engine.stop_now()
@@ -1279,6 +1294,98 @@ class ChatApp:
 
     def c_skill_add(self, lang, skill, points=1):
         self._aux("skills", self.learner.skill_add(lang, skill, points, self._cur()), self._req)
+
+    # game mode: the reader's level, quests, phrases, the word collection, the daily five, the weekly boss
+    def _on_game(self, chat_id, ev):
+        """A game event of the learning pack (Learner.game_listeners): to the page as aux game_event (a small
+        celebration), then the open chat's game panel fresh."""
+        if self.dead:
+            return
+        self._aux("game_event", dict(ev or {}), None, chat_id)
+        soon = self.__dict__.get("_game_soon")
+        soon() if soon else self._game_push()
+
+    def _game_push(self):
+        """The open chat's game panel to the page (aux game, no request id), when game mode is on there."""
+        cid = self._cur()
+        if not cid or self.dead:
+            return
+        try:
+            if not self.learner.game_on(cid):
+                return
+            data = self.learner.game_state(cid)
+        except Exception:
+            return
+        if self._cur() == cid:
+            self._aux("game", data, None, cid)
+
+    def _game_answer(self, kind, fn, echo=None):
+        """A game command that needs no model: fn(open chat)'s result as aux `kind`; an expected failure answers
+        {error, ...echo} (and a toast), so the page stops waiting."""
+        req, cid = self._req, self._cur()
+        try:
+            data = fn(cid)
+        except (LearnError, ValueError) as e:
+            self._toast(str(e), "warn")
+            return self._aux(kind, {"error": str(e), **dict(echo or {})}, req, cid)
+        self._aux(kind, data, req, cid)
+        return data
+
+    def c_game(self):
+        self._game_answer("game", self.learner.game_state)
+
+    def c_game_set(self, on):
+        on = bool(on)
+        self._game_answer("game", lambda cid: self.learner.game_set(cid, on), {"on": on})
+        row = STORE.chat(self._cur()) if self._cur() else None
+        if row:
+            self.w.chat = self.chat_info(row)
+
+    def c_reader_set(self, lang, value):
+        def run(cid):
+            self.learner.reader_set(lang, value)
+            return self.learner.game_state(cid)
+        self._game_answer("game", run, {"lang": lang})
+
+    def c_reader_adjust(self, lang, direction):
+        """Too hard ("easier") or too easy ("harder"): the level moves 3 points and the next turn's note says so."""
+        def run(cid):
+            self.learner.reader_adjust(lang, direction, chat_id=cid)
+            return self.learner.game_state(cid)
+        self._game_answer("game", run, {"lang": lang, "direction": direction})
+
+    def c_quest_new(self):
+        cid = self._cur()
+        self._learn_job("quest", lambda: self.learner.quest_new(cid), "Couldn't think of a quest. Try again.")
+
+    def c_quest_skip(self, qid):
+        def run(cid):
+            self.learner.quest_skip(cid, str(qid))
+            return self.learner.game_state(cid)
+        self._game_answer("game", run, {"qid": qid})
+
+    def c_collection(self, lang=None):
+        cid = self._cur()
+        lang = lang or self.learner._game_lang(cid) or "de"
+        self._game_answer("collection", lambda _cid: self.learner.collection(lang), {"lang": lang})
+
+    def c_daily(self):
+        self._game_answer("daily", self.learner.daily)
+
+    def c_daily_done(self):
+        self._game_answer("daily_done", self.learner.daily_done)
+
+    def c_boss(self):
+        cid = self._cur()
+        self._learn_job("boss", lambda: self.learner.boss(cid), "Couldn't record the voicemail. Try again.")
+
+    def c_boss_check(self, id, answers, reply=""):
+        cid, bid = self._cur(), str(id)
+
+        def run():
+            res = self.learner.boss_check(bid, answers, reply, chat_id=cid)
+            return {**res, "id": bid} if res else None
+        self._learn_job("boss_result", run, "Couldn't check your answers. Try again.", {"id": bid})
 
     # pamor
     def c_fame_suggest(self):
