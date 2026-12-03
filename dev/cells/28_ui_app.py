@@ -73,6 +73,7 @@ function render({ model, el }) {
     </div>
     <div class="qr-world" hidden></div>
     <div class="qr-composer">
+      <div class="qr-conn" hidden role="status"></div>
       <div class="qr-notice" hidden></div>
       <div class="qr-speaker-bar" hidden></div>
       <div class="qr-pending" hidden></div>
@@ -81,7 +82,7 @@ function render({ model, el }) {
       <form class="qr-form">
         <button type="button" class="qr-icon" data-act="attach" title="Attach files" aria-label="Attach files">${icon("clip")}</button>
         <button type="button" class="qr-icon" data-act="impersonate" title="Draft my reply (impersonate)" aria-label="Draft my reply (impersonate)">${icon("wand")}</button>
-        <textarea class="qr-input" rows="1" aria-label="Message" placeholder="Send a message · Enter to send · Shift+Enter for a new line · /ooc /note /chapter /remember /studio"></textarea>
+        <textarea class="qr-input" rows="1" dir="auto" aria-label="Message" placeholder="Send a message · Enter to send · Shift+Enter for a new line · /ooc /note /chapter /remember /studio"></textarea>
         <button type="button" class="qr-note-chip" data-act="open-tab" data-tab="chat" hidden></button>
         <button type="button" class="qr-icon qr-hw-btn" data-act="help-write" title="Help me write: turn your draft into German or English" aria-label="Help me write">${icon("pen")}</button>
         <button type="button" class="qr-icon qr-mic" data-act="dictate" title="Dictate" aria-label="Dictate" aria-pressed="false">${icon("mic")}</button>
@@ -94,7 +95,7 @@ function render({ model, el }) {
     <div class="qr-drawer-head"><div class="qr-tabs"></div><button class="qr-icon" data-act="close-drawer" aria-label="Close">${icon("x")}</button></div>
     <div class="qr-drawer-body"></div>
   </aside>
-  <div class="qr-modal" hidden><div class="qr-modal-box"><div class="qr-modal-head"><span class="qr-modal-title"></span>
+  <div class="qr-modal" hidden><div class="qr-modal-box" role="dialog" aria-modal="true"><div class="qr-modal-head"><span class="qr-modal-title"></span>
     <button class="qr-icon" data-act="close-modal" aria-label="Close">${icon("x")}</button></div><div class="qr-modal-body"></div></div></div>
   <div class="qr-toasts"></div>
   <input type="file" class="qr-file-db" accept=".sqlite,.db" hidden>
@@ -105,12 +106,16 @@ function render({ model, el }) {
   const $ = (q) => el.querySelector(q);
   const scroll = $(".qr-scroll"), list = $(".qr-list"), liveBox = $(".qr-live"), input = $(".qr-input");
   const drawer = $(".qr-drawer"), dbody = $(".qr-drawer-body"), modal = $(".qr-modal");
-  const state = { tab: "chat", pending: [], open: new Set(), trOpen: new Set(), trAsked: new Set(), cardView: null, learn: false, studioCard: null, libFilter: "",
+  // trAsked: the reply version (root → root:content hash) whose translation was asked for; trFail: when it last failed
+  const state = { tab: "chat", pending: [], open: new Set(), trOpen: new Set(), trAsked: new Map(), trFail: new Map(), cardView: null, learn: false, studioCard: null, libFilter: "",
     cards: new Map(),
     // learning: settings changed here before the server echoes them, lines heard (listen first), cloze answers, word
-    // orders by line, the open line card, deck filter, challenge, session, skills, writing help, recorder, voices
-    setOv: {}, heard: new Set(), cloze: new Map(), wo: new Map(), woAsk: new Map(), lc: null, deckKind: "all", ch: null, sess: null,
-    skills: null, hw: null, rec: null, sttWait: new Map(), noVoice: new Set(), playing: null, pitches: new Map(), lsig: "" };
+    // orders by line (asked when, failed why), the open line card, deck filter, challenge, session, skills, writing
+    // help, recorder, voices
+    setOv: {}, heard: new Set(), cloze: new Map(), wo: new Map(), woAsk: new Map(), woErr: new Map(), lc: null, deckKind: "all", ch: null, sess: null,
+    skills: null, hw: null, rec: null, sttWait: new Map(), noVoice: new Set(), playing: null, pitches: new Map(), lsig: "",
+    // the latest request id per answer kind, modals waiting for the one holding input to close, dictation generation
+    req: {}, modalQueue: [], dictGen: 0, guards: new Map() };
   const rootActive = () => el.getRootNode().activeElement || document.activeElement;
   const els = new Map();
   const fol = follower(scroll, (on) => { $(".qr-jump").hidden = on; });
@@ -119,30 +124,74 @@ function render({ model, el }) {
 
   // Commands carry a sequence number and stay in the outbox until Python acknowledges them. The command traitlet is
   // synced as a value and marimo merges updates that queue up while the kernel is busy (only the last arrives), so
-  // every message repeats all unacknowledged commands; Python skips the ones it already ran.
+  // every message repeats all unacknowledged commands before its last one; Python skips the ones it already ran.
+  // A big command (attachments, a database, a recording) ends its message: the commands after it wait for its ack
+  // instead of carrying its payload again each. A message without an answer is sent again after a while.
   const sid = Math.random().toString(36).slice(2) + Date.now().toString(36);
-  let unacked = [], seq = 0, flushTimer = 0;
-  const flush = () => {
+  const BIG = 64 * 1024;
+  const sizeOf = (v) => (typeof v === "string" ? v.length : Array.isArray(v) ? v.reduce((n, x) => n + sizeOf(x), 0)
+    : v && typeof v === "object" ? Object.values(v).reduce((n, x) => n + sizeOf(x), 0) : 8);
+  let outbox = [], seq = 0, flushTimer = 0, retryTimer = 0, retryMs = 0, connTimer = 0;
+  const acked = new Set();  // run on every ack with its sequence number
+  const flush = (retry = false) => {
     flushTimer = 0;
-    if (!unacked.length) return;
-    model.set("command", { n: Date.now() + Math.random(), sid, batch: unacked.slice() });
-    model.save_changes();
+    if (outbox.length) {
+      const b = outbox.findIndex((o) => o.big);
+      const head = b < 0 ? outbox : outbox.slice(0, b + 1);
+      if (retry || head.some((o) => !o.sent)) {
+        head.forEach((o) => { o.sent = true; });
+        model.set("command", { n: Date.now() + Math.random(), sid, batch: head.map((o) => o.cmd) });
+        model.save_changes();
+      }
+    }
+    armRetry();
   };
+  function armRetry() {
+    if (!outbox.length) { clearTimeout(retryTimer); retryTimer = 0; retryMs = 0; return; }
+    if (retryTimer) return;
+    retryMs = retryMs ? Math.min(retryMs * 2, 120000) : outbox.some((o) => o.big && o.sent) ? 30000 : 8000;
+    retryTimer = setTimeout(() => { retryTimer = 0; flush(true); }, retryMs);
+  }
+  // No answer for a while (connection lost, or the kernel busy with a long task): say so above the message box.
+  function syncConn() {
+    const box = $(".qr-conn");
+    const age = outbox.length ? Date.now() - outbox[0].t : 0;
+    if (box) {
+      box.hidden = age < 6000;
+      if (!box.hidden) box.innerHTML = `${icon("warn")}<span>No answer from the notebook for ${Math.round(age / 1000)} s (connection lost, or a long task running). What you did last goes through when it answers.</span>`;
+    }
+    if (outbox.length && !connTimer) connTimer = setInterval(syncConn, 1000);
+    if (!outbox.length && connTimer) { clearInterval(connTimer); connTimer = 0; }
+  }
+  // returns the command's sequence number (its ack says when Python ran it)
   const send = (action, extra = {}) => {
-    unacked.push({ action, ...extra, _seq: ++seq });
+    const cmd = { action, ...extra, _seq: ++seq };
+    outbox.push({ cmd, big: sizeOf(extra) > BIG, sent: false, t: Date.now() });
     if (!flushTimer) flushTimer = setTimeout(flush, 0);
+    syncConn();
+    return cmd._seq;
   };
   model.on("change:ack", () => {
     const a = model.get("ack") || {};
-    if (a.sid === sid) unacked = unacked.filter((c) => c._seq > a.seq);
+    if (a.sid !== sid) return;
+    outbox = outbox.filter((o) => o.cmd._seq > a.seq);
+    clearTimeout(retryTimer); retryTimer = 0; retryMs = 0;
+    if (outbox.length) outbox[0].t = Math.max(outbox[0].t, Date.now() - 1000);  // the notebook answers: count afresh
+    flush();
+    syncConn();
+    for (const fn of [...acked]) fn(a.seq);
   });
+  // A learning request carries a request id (random start: another tab's ids differ); only the answer to the latest
+  // request of its kind is shown. kind: the aux kind the answer comes back as.
+  let reqN = Math.floor(Math.random() * 1e9);
+  const ask = (action, kind, payload = {}) => { const req = ++reqN; state.req[kind] = req; send(action, { ...payload, req }); return req; };
   // Redrawing a drawer section: while a field in it has focus the redraw waits until focus leaves the section
   // (redrawing under the cursor breaks typing and the phone keyboard). With keep, text typed and not saved yet stays.
   const TEXT_FIELDS = "input:not([type]), input[type=text], textarea";
   const fieldKey = (n) => {
     const row = n.closest("[data-kid],[data-tid],[data-pid],[data-sec],[data-entry]");
     const id = row ? ["kid", "tid", "pid", "sec", "entry"].map((k) => row.dataset[k] ?? "").join("/") : "";
-    return `${id}|${n.className}|${n.dataset.field || ""}`;
+    return `${id}|${n.className}|${n.dataset.field || ""}|${n.dataset.set || ""}|${"system" in n.dataset ? "system" : ""}`;
   };
   const waiting = new Set();
   const redraw = (box, html, keep = false) => {
@@ -178,12 +227,82 @@ function render({ model, el }) {
     $(".qr-toasts").appendChild(t);
     setTimeout(() => t.remove(), long ? 12000 : 4500);
   };
-  const openModal = (title, html, wizard = false) => { state.wizard = wizard; $(".qr-modal-title").textContent = title; $(".qr-modal-body").innerHTML = html; modal.hidden = false; };
-  const closeModal = () => {
-    state.wizard = false; state.sess = null;
-    if (state.rec && state.rec.box && modal.contains(state.rec.box)) stopRec(true);  // a shadow recording in the modal ends with it
-    modal.hidden = true; $(".qr-modal-body").innerHTML = "";
+  // A failed request: the server may have said so in a toast already; otherwise say it here.
+  const failToast = (text) => { if (!(state.srvToast && Date.now() - state.srvToast < 1500)) toast(text, "warn"); };
+  // Once per key within ms (a double click sends one command).
+  const guard = (key, ms = 2500) => {
+    const now = Date.now();
+    if ((state.guards.get(key) || 0) > now) return false;
+    state.guards.set(key, now + ms);
+    return true;
   };
+  const BUSY_HINT = "Wait for the reply to finish or click Stop first.";
+
+  // ---------- modal ----------
+  // A modal that holds input (typed text, a recording, a session under way, an edit being saved) is not replaced by a
+  // late answer: the answer opens once that modal closes. Escape, the backdrop and the close button ask before typed
+  // text is lost. Focus moves into the modal, stays inside it while it is open, and goes back where it was.
+  const modalBox = $(".qr-modal-box"), modalBody = $(".qr-modal-body");
+  const FOCUSABLE = 'button:not([disabled]), [href], input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';
+  const modalDirty = () => !modal.hidden && [...modalBody.querySelectorAll("input:not(.qr-cmp), textarea, select")].some((n) =>
+    (n.type === "checkbox" || n.type === "radio" ? n.checked !== n.defaultChecked
+      : n.tagName === "SELECT" ? [...n.options].some((o) => o.selected !== o.defaultSelected) : n.value !== n.defaultValue));
+  const recInModal = () => (!!(state.rec && state.rec.box && modal.contains(state.rec.box))
+    || [...state.sttWait.values()].some((w) => w.box && modal.contains(w.box)));
+  const modalHeld = () => !modal.hidden && (modalDirty() || recInModal() || !!state.editSave || !!(state.sess && state.sess.steps[state.sess.i]));
+  // what the modal on screen holds ends with it: its recording, the wait for its text, a save in flight, the session
+  function leaveModal(keepSess) {
+    if (state.rec && state.rec.box && modal.contains(state.rec.box)) stopRec(true);
+    for (const [k, w] of [...state.sttWait]) if (w.box && modal.contains(w.box)) { clearTimeout(w.timer); state.sttWait.delete(k); }
+    state.editSave = null;
+    if (!keepSess) state.sess = null;
+  }
+  function focusModal() {
+    const n = modalBody.querySelector("textarea, input:not([type=checkbox]):not([type=hidden]), select") || modalBody.querySelector(FOCUSABLE)
+      || modalBox.querySelector('[data-act="close-modal"]');
+    if (n) n.focus({ preventScroll: true });
+  }
+  // opts: wizard (the story wizard), kind "session" (a step of the running session)
+  const openModal = (title, html, opts = {}) => {
+    if (modal.hidden) state.modalReturn = rootActive();
+    else leaveModal(opts.kind === "session");
+    state.wizard = !!opts.wizard;
+    $(".qr-modal-title").textContent = title;
+    modalBox.setAttribute("aria-label", title);
+    modalBody.innerHTML = html;
+    modal.hidden = false;
+    if (!modal.contains(rootActive())) focusModal();
+  };
+  const closeModal = () => {
+    leaveModal(false);
+    state.wizard = false;
+    modal.hidden = true; modalBody.innerHTML = "";
+    const back = state.modalReturn;
+    state.modalReturn = null;
+    const next = state.modalQueue.shift();
+    if (next) { next.open(); if (!modal.hidden) { state.modalReturn = back; return; } }
+    if (back && back.isConnected && typeof back.focus === "function") back.focus({ preventScroll: true });
+  };
+  // the user closes it (Escape, backdrop, close button): typed text is only dropped after a yes
+  const askCloseModal = () => {
+    if (modalDirty() && !confirm("Discard what you typed in this window?")) return;
+    closeModal();
+  };
+  // the edit is acknowledged: close, unless the server refused it (its toast arrives before the ack)
+  acked.add((s) => {
+    const p = state.editSave;
+    if (!p || s < p.seq) return;
+    state.editSave = null;
+    if (!p.refused) { closeModal(); return; }
+    p.btn.disabled = false; p.btn.textContent = "Save";
+    if (p.hint) { p.hint.hidden = false; p.hint.querySelector("span").textContent = `${p.refused} Your text stays here.`; }
+  });
+  // An answer that opens a modal: now, or after the modal that holds input closes (newest of a kind kept).
+  function showLate(title, open) {
+    if (!modalHeld()) { open(); return; }
+    state.modalQueue = state.modalQueue.filter((x) => x.title !== title).concat([{ title, open }]).slice(-3);
+    toast(`${title} is ready. It opens when you close this window.`);
+  }
   // Chat settings as the server has them, with the ones changed here applied until the server answers.
   const sets = () => ({ ...(get("chat").settings || {}), ...state.setOv });
   // Preferences of this browser only (not chat settings): the line card, the dictation language.
@@ -214,12 +333,13 @@ function render({ model, el }) {
       if (q && !c.title.toLowerCase().includes(q) && !(c.story_title || "").toLowerCase().includes(q)) continue;
       (c.kind === "rp" || c.kind === "group" ? groups.Stories : c.kind === "studio" ? groups.Studio : groups.Chat).push(c);
     }
+    // each row opens with its own button, so the list works with Tab and Enter too
     $(".qr-chats").innerHTML = Object.entries(groups).filter(([, v]) => v.length).map(([g, v]) => `
       <div class="qr-group">${g}</div>
-      ${v.map((c) => `<div class="qr-chat ${c.id === cur ? "on" : ""}" data-chat="${c.id}">
-        ${icon(KIND_ICON[c.kind] || "chat")}<span class="qr-chat-t" title="${esc(c.title)}">${esc(c.title)}</span>
-        <button class="qr-icon qr-xs" data-act="rename-chat" data-id="${c.id}" title="Rename">${icon("edit")}</button>
-        <button class="qr-icon qr-xs" data-act="delete-chat" data-id="${c.id}" title="Delete">${icon("trash")}</button></div>`).join("")}`).join("")
+      ${v.map((c) => `<div class="qr-chat ${c.id === cur ? "on" : ""}" data-chat="${Number(c.id)}">
+        <button type="button" class="qr-chat-open" data-act="select-chat" data-id="${Number(c.id)}" ${c.id === cur ? 'aria-current="true"' : ""}>${icon(KIND_ICON[c.kind] || "chat")}<span class="qr-chat-t" title="${esc(c.title)}" dir="auto">${esc(c.title)}</span></button>
+        <button class="qr-icon qr-xs" data-act="rename-chat" data-id="${Number(c.id)}" title="Rename" aria-label="Rename ${esc(c.title)}">${icon("edit")}</button>
+        <button class="qr-icon qr-xs" data-act="delete-chat" data-id="${Number(c.id)}" title="Delete" aria-label="Delete ${esc(c.title)}">${icon("trash")}</button></div>`).join("")}`).join("")
       || `<div class="qr-muted qr-pad">No chats yet.</div>`;
   }
   function renderBackup() {
@@ -325,11 +445,16 @@ function render({ model, el }) {
   function paraHTML(it) {
     const tr = it.tr_id || null;
     return it.content.split(/\n\s*\n/).map((s) => s.trim()).filter(Boolean).map((p, i) =>
-      `<div class="qr-para">${speakers(md(p, state.learn))}${tr && tr[i] ? `<div class="qr-trid" lang="id">${esc(tr[i])}</div>` : ""}</div>`).join("");
+      `<div class="qr-para" dir="auto">${speakers(md(p, state.learn))}${tr && tr[i] ? `<div class="qr-trid" lang="id" dir="auto">${esc(tr[i])}</div>` : ""}</div>`).join("");
   }
+  // Asked once per version of a reply: Continue or an edit changes the text (and the server drops the old version),
+  // so the new text is asked for again. After a failure pointing at it waits a minute; the button asks at once.
   function askTr(root, loud) {
-    if (state.trAsked.has(root)) return;
-    state.trAsked.add(root);
+    const it = ((model.get("history") || {}).items || []).find((x) => x.kind === "bot" && x.root === root);
+    const key = `${root}:${hashStr(it ? it.content : "")}`;
+    if (state.trAsked.get(root) === key) return;
+    if (!loud && Date.now() - (state.trFail.get(root) || 0) < 60000) return;
+    state.trAsked.set(root, key);
     send("translate", { mid: root });
     if (loud) toast("Translating into Indonesian…");
   }
@@ -439,7 +564,7 @@ function render({ model, el }) {
         + (it.notes || []).map((n) => `<span class="qr-att warn">${esc(n)}</span>`).join("");
       return `${chap}<div class="qr-msg qr-user ${it.ooc ? "ooc" : ""} ${it.pinned ? "pinned" : ""}" data-id="${it.id}">
         ${atts ? `<div class="qr-atts">${atts}</div>` : ""}
-        <div class="qr-bubble">${it.ooc ? '<span class="qr-ooc">OOC</span>' : ""}${esc(it.content).replace(/\n/g, "<br>")}</div>
+        <div class="qr-bubble" dir="auto">${it.ooc ? '<span class="qr-ooc">OOC</span>' : ""}${esc(it.content).replace(/\n/g, "<br>")}</div>
         ${corrHTML(it)}${actionsBar(it)}</div>`;
     }
     const k = `m${it.root}`;
@@ -455,7 +580,7 @@ function render({ model, el }) {
     return `${chap}<div class="qr-msg qr-bot ${it.ooc ? "ooc" : ""} ${it.pinned ? "pinned" : ""} ${state.trOpen.has(it.root) ? "tr-open" : ""}" data-id="${it.id}" data-root="${it.root}">
       ${think}${toolChips(it.tools, k)}
       ${dice ? `<div class="qr-dices">${dice}</div>` : ""}
-      <div class="qr-md">${it.ooc ? '<span class="qr-ooc">OOC</span>' : ""}${storyChat() && !it.ooc ? paraHTML(it) : speakers(md(it.content, state.learn))}</div>
+      <div class="qr-md" dir="auto">${it.ooc ? '<span class="qr-ooc">OOC</span>' : ""}${storyChat() && !it.ooc ? paraHTML(it) : speakers(md(it.content, state.learn))}</div>
       ${it.partial ? `<div class="qr-partial">${icon("warn")}Reply cut off. <button class="qr-btn qr-sm" data-act="continue" data-id="${it.id}">Continue</button></div>` : ""}
       ${it.error ? `<div class="qr-error">${esc(it.error)}</div>` : ""}
       ${flags ? `<div class="qr-flags">${flags}<button class="qr-btn qr-sm" data-act="reroll" data-id="${it.id}">${icon("refresh")}Regenerate</button></div>` : ""}
@@ -508,6 +633,7 @@ function render({ model, el }) {
       const n = [...list.querySelectorAll("input.cz")].find((x) => x.dataset.k === czKey);
       if (n && n !== fa) { n.focus(); try { n.setSelectionRange(czPos, czPos); } catch (e) { /* not a text field */ } }
     }
+    syncBusyBtns();
     reanchorCard();
     fol.stick();
   }
@@ -520,7 +646,7 @@ function render({ model, el }) {
     $(".qr-empty").hidden = true;
     if (!liveParts) {
       liveBox.innerHTML = `<div class="qr-msg qr-bot qr-live-row">${thinkBlock(rpChat() ? "live-th-rp" : "live-th", "", "Thinking", true)}
-        <div class="qr-live-tools"></div><div class="qr-md"></div><div class="qr-phase qr-muted"></div>
+        <div class="qr-live-tools"></div><div class="qr-md" dir="auto"></div><div class="qr-phase qr-muted"></div>
         <div class="qr-typing"><span></span><span></span><span></span></div></div>`;
       liveParts = { think: liveBox.querySelector(".qr-think"), sum: liveBox.querySelector(".qr-think summary span"),
         count: liveBox.querySelector(".qr-think summary .qr-muted"),
@@ -555,12 +681,24 @@ function render({ model, el }) {
     line.hidden = !txt;
     line.textContent = txt;
   }
+  // While a reply is written the server refuses what moves the branch or rewrites messages: those buttons look and
+  // say disabled (a click explains why) and an open Edit keeps its text.
+  const BUSY_ACTS = new Set(["edit", "reroll", "swipe", "delete", "branch", "continue"]);
+  const BUSY_SEL = [...BUSY_ACTS].map((a) => `.qr-list [data-act="${a}"]`).join(", ");
+  function syncBusyBtns() {
+    const busy = !!model.get("busy");
+    list.querySelectorAll(BUSY_SEL).forEach((b) => { if (busy) b.setAttribute("aria-disabled", "true"); else b.removeAttribute("aria-disabled"); });
+  }
   function renderBusy() {
     const busy = model.get("busy");
     const b = $(".qr-send");
     b.innerHTML = busy ? icon("stop") : icon("send");
     b.classList.toggle("stop", !!busy);
     b.setAttribute("aria-label", busy ? "Stop" : "Send");
+    el.classList.toggle("busy", !!busy);
+    syncBusyBtns();
+    const hint = modalBody.querySelector(".qr-edit-busy");
+    if (hint && !state.editSave) hint.hidden = !busy;
   }
 
   // ---------- studio pane ----------
@@ -704,7 +842,8 @@ function render({ model, el }) {
     $(".qr-tabs").innerHTML = Object.keys(TAB_NAMES).map((t) => `<button class="qr-tabbtn ${t === state.tab ? "on" : ""}" data-act="tab" data-tab="${t}">${icon(TAB_ICONS[t])}${TAB_NAMES[t]}</button>`).join("");
     const fn = { chat: tabChat, story: tabStory, cards: tabCards, memory: tabMemory, model: tabModel, learn: tabLearn }[state.tab];
     if (state.tab === "cards" && state.cardView && state.formDirty === state.cardView && dbody.querySelector(".qr-card-form")) return;
-    redraw(dbody, fn, state.tab === "story" || state.tab === "learn");
+    // typed and not saved yet stays (the manual system prompt, the author's note, the story book)
+    redraw(dbody, fn, state.tab === "story" || state.tab === "learn" || state.tab === "chat");
   }
   function tabChat() {
     const c = get("chat"), s = c.settings || {}, boot = get("boot"), srv = get("server");
@@ -740,8 +879,8 @@ function render({ model, el }) {
       <button class="qr-btn" data-act="export" data-fmt="md">${icon("download")}Export MD</button>
       <button class="qr-btn" data-act="export" data-fmt="html">${icon("download")}Export HTML</button>
       <button class="qr-btn" data-act="export" data-fmt="epub">${icon("download")}Export EPUB</button></div></section>
-    <details class="qr-adv"><summary>Advanced: manual system prompt</summary>
-      <textarea data-system rows="5" placeholder="Usually empty; the prompt is built from the cards.">${esc(c.system || "")}</textarea>
+    <details class="qr-adv" data-key="chat-adv" ${state.open.has("chat-adv") ? "open" : ""}><summary>Advanced: manual system prompt</summary>
+      <textarea data-system rows="5" dir="auto" placeholder="Usually empty; the prompt is built from the cards.">${esc(c.system || "")}</textarea>
       <button class="qr-btn qr-sm" data-act="save-system">Save</button></details>`;
   }
   function propsHTML() {
@@ -1050,13 +1189,16 @@ function render({ model, el }) {
   const clozeGap = (q) => { const i = q && q.querySelector("input.cz"); return i ? i.dataset.a : ""; };
   const lfBlocked = (q) => !!sets().listen_first && !q.classList.contains("heard");
   const GENDER_ART = { m: "der", f: "die", n: "das" };
+  // A breakdown asked for less than 30 s ago is still on its way; an older one (no answer came) can be asked again.
+  const WO_WAIT = 30000;
+  const woPending = (k) => state.woAsk.has(k) && Date.now() - state.woAsk.get(k) < WO_WAIT;
+  let woTimer = 0;
   function askWo(text, explicit) {
     const k = normLine(text);
-    if (!k || state.wo.has(k)) return;
-    const t = state.woAsk.get(k);
-    if (t && Date.now() - t < 30000) return;
-    if (!explicit && sets().learn_wo === false) return;  // without the background breakdowns only a click asks the model
+    if (!k || state.wo.has(k) || woPending(k)) return;
+    if (!explicit && (sets().learn_wo === false || state.woErr.has(k))) return;  // without the background breakdowns (or after a failure) only a click asks
     state.woAsk.set(k, Date.now());
+    state.woErr.delete(k);
     send("wordorder", { text: k });
   }
   function openCard(q, pinned, focus) {
@@ -1073,7 +1215,7 @@ function render({ model, el }) {
   }
   function focusCard() { const b = lcBox.querySelector('.qr-lc-btns button'); if (b) b.focus({ preventScroll: true }); }
   function closeCard(refocus) {
-    clearTimeout(lcTimer);
+    clearTimeout(lcTimer); clearTimeout(woTimer);
     const c = state.lc;
     state.lc = null;
     lcBox.hidden = true;
@@ -1090,16 +1232,19 @@ function render({ model, el }) {
     const shown = gap ? c.text.replace(termRe([gap]), "____") : c.text;
     const idText = wo ? (wo.id || []).map((x) => x.text).join(" ") : "";
     const nouns = gap ? [] : [...new Map([...c.q.querySelectorAll("[data-g]")].map((n) => [n.textContent, n.dataset.g])).entries()];
+    const asking = !wo && !gap && woPending(c.text), err = state.woErr.get(c.text);
+    clearTimeout(woTimer);
+    if (asking) woTimer = setTimeout(() => { if (state.lc && state.lc.text === c.text) renderCard(); }, WO_WAIT - (Date.now() - state.woAsk.get(c.text)) + 50);
     const woPart = gap ? '<div class="qr-muted">Fill the gap first; the word order shows after that.</div>'
       : wo ? `<div class="wo-row qr-lc-chunks">${(wo.chunks || []).map((ch) => `<span class="wo-chip wo-${esc(ch.role || "other")}${ch.gender ? ` g-${esc(ch.gender)}` : ""}"><span>${esc(ch.text)}</span><small>${esc(ch.gloss || "")}${ch.article ? ` · ${esc(ch.article)}` : ""}</small></span>`).join("")}</div>
         <button type="button" class="qr-linkbtn" data-act="lc-wo-full">Full breakdown with English and Indonesian order</button>`
-      : state.woAsk.has(c.text) ? '<div class="qr-muted">Breaking the line down…</div>'
-      : `<button type="button" class="qr-btn qr-sm" data-act="lc-wo" aria-label="Show the word order">${icon("learn")}Word order</button>`;
+      : asking ? '<div class="qr-muted">Breaking the line down…</div>'
+      : `${err ? `<div class="qr-muted">${esc(err)}</div>` : ""}<button type="button" class="qr-btn qr-sm" data-act="lc-wo" aria-label="${err ? "Try the word order again" : "Show the word order"}">${icon("learn")}${err ? "Try again" : "Word order"}</button>`;
     lcBox.innerHTML = `<div class="qr-lc-head"><span class="qr-lc-de" lang="de">${esc(shown)}</span>
         <button type="button" class="qr-icon qr-xs" data-act="lc-close" title="Close" aria-label="Close">${icon("x")}</button></div>
       ${c.en ? `<div class="qr-lc-mean"><span class="qr-lc-tag">EN</span><span>${esc(c.en)}</span></div>` : ""}
       ${idText ? `<div class="qr-lc-mean"><span class="qr-lc-tag">ID</span><span lang="id">${esc(idText)}</span></div>`
-        : state.woAsk.has(c.text) ? '<div class="qr-lc-mean"><span class="qr-lc-tag">ID</span><span class="qr-muted">…</span></div>' : ""}
+        : asking ? '<div class="qr-lc-mean"><span class="qr-lc-tag">ID</span><span class="qr-muted">…</span></div>' : ""}
       ${nouns.length ? `<div class="qr-lc-nouns">${nouns.map(([w, g]) => `<span class="g-${esc(g)}">${GENDER_ART[g] || ""} ${esc(w)}</span>`).join(" · ")}</div>` : ""}
       <div class="qr-lc-wo">${woPart}</div>
       <div class="qr-lc-btns">
@@ -1167,6 +1312,8 @@ function render({ model, el }) {
   }
   function corrHTML(it) {
     const c = it.correction;
+    if ((!c || typeof c !== "object") && it.correction_error) return `<div class="qr-corr qr-corr-err" title="${esc(it.correction_error)}">${icon("warn")}<span>Correction failed</span><span aria-hidden="true">·</span>
+      <button type="button" class="qr-linkbtn" data-act="correct" data-id="${Number(it.id)}" aria-label="Correction failed: try again">Try again</button></div>`;
     if (!c || typeof c !== "object") return "";
     const k = `corr-${it.id}`;
     const sum = c.ok ? `${icon("check")}<span>Looks right</span>`
@@ -1176,14 +1323,28 @@ function render({ model, el }) {
   }
 
   // ---------- learning: writing help ----------
+  function askHw(t) {
+    if (state.hw) clearTimeout(state.hw.timer);
+    const hw = { loading: true, input: t };
+    hw.req = ask("help_write", "help_write", { text: t });
+    hw.timer = setTimeout(() => { if (state.hw === hw && hw.loading) { state.hw = { error: "No answer came back. Try again.", input: t }; renderHw(); } }, 90000);
+    state.hw = hw;
+    renderHw();
+  }
   function renderHw() {
     const box = $(".qr-hw"), h = state.hw;
     box.hidden = !h;
     if (!h) { box.innerHTML = ""; return; }
     const head = (lang) => `<div class="qr-hw-head"><b>${icon("pen")}Help me write</b>${lang ? `<span class="qr-muted">${LANG_NAMES[lang]}</span>` : ""}
       <button type="button" class="qr-icon qr-xs" data-act="hw-close" title="Close" aria-label="Close the writing help">${icon("x")}</button></div>`;
+    const inp = String(h.input || ""), draft = esc(inp.length > 80 ? `${inp.slice(0, 80)}…` : inp);
     if (h.loading) {
-      box.innerHTML = `${head("")}<div class="qr-muted">Writing options for “${esc(h.input.length > 80 ? `${h.input.slice(0, 80)}…` : h.input)}”…</div>`;
+      box.innerHTML = `${head("")}<div class="qr-muted">Writing options for “${draft}”…</div>`;
+      return;
+    }
+    if (h.error) {
+      box.innerHTML = `${head("")}<div class="qr-muted">${esc(h.error)}</div>
+        <div class="qr-row"><button type="button" class="qr-btn qr-sm" data-act="hw-retry" aria-label="Try the writing help again">${icon("refresh")}Try again</button></div>`;
       return;
     }
     const lang = h.lang === "en" ? "en" : "de";
@@ -1199,7 +1360,8 @@ function render({ model, el }) {
 
   // ---------- learning: speaking (recording, dictation, shadowing) ----------
   function stopRec(cancel) { const r = state.rec; if (r) { state.rec = null; r.stop(!!cancel); } }
-  // One recording at a time. o: {lang, purpose, ref, maxMs, onState(idle|starting|rec|wait), onText(text), onPartial?}
+  // One recording at a time. o: {lang, purpose, ref, maxMs, onState(idle|starting|rec|wait), onText(text), onPartial?,
+  // onError?(message), box? (the shadow box it belongs to)}
   function record(o) {
     stopRec(true);
     return sets().stt_engine === "whisper" ? recWhisper(o) : recBrowser(o);
@@ -1235,7 +1397,7 @@ function render({ model, el }) {
       o.onState("idle");
       if (!cancelled) o.onText(fin);
     };
-    state.rec = { purpose: o.purpose, r, stop: (cancel) => { cancelled = cancel; try { r.stop(); } catch (e) { /* already stopped */ } } };
+    state.rec = { purpose: o.purpose, box: o.box, r, stop: (cancel) => { cancelled = cancel; try { r.stop(); } catch (e) { /* already stopped */ } } };
     try { r.start(); } catch (e) {
       clearTimeout(timer); state.rec = null;
       toast(`Speech recognition did not start: ${e.message || e}`, "warn"); o.onState("idle"); return false;
@@ -1255,7 +1417,7 @@ function render({ model, el }) {
     if (!md || !md.getUserMedia || typeof window.MediaRecorder !== "function") { toast("This browser cannot record audio.", "warn"); o.onState("idle"); return false; }
     const token = { stopped: false, cancel: false };
     let mr = null, stream = null, timer = 0;
-    const me = { purpose: o.purpose, token, stop: (cancel) => { token.stopped = true; token.cancel = cancel; if (mr && mr.state !== "inactive") mr.stop(); } };
+    const me = { purpose: o.purpose, box: o.box, token, stop: (cancel) => { token.stopped = true; token.cancel = cancel; if (mr && mr.state !== "inactive") mr.stop(); } };
     state.rec = me;
     o.onState("starting");
     try { stream = await md.getUserMedia({ audio: true }); } catch (e) {
@@ -1282,7 +1444,11 @@ function render({ model, el }) {
       let b64 = "";
       try { b64 = await readB64(new Blob(parts, { type })); } catch (e) { toast("Could not read the recording.", "warn"); o.onState("idle"); return; }
       const key = `${o.purpose}|${o.ref || ""}`;
-      const w = { ...o, timer: setTimeout(() => { if (state.sttWait.get(key) === w) { state.sttWait.delete(key); o.onState("idle"); } }, 120000) };
+      const w = { ...o, timer: setTimeout(() => {
+        if (state.sttWait.get(key) !== w) return;
+        state.sttWait.delete(key); o.onState("idle");
+        if (o.onError) o.onError("No text came back from Whisper. Try again.");
+      }, 120000) };
       state.sttWait.set(key, w);
       send("stt", { b64, mime: type, lang: o.lang, purpose: o.purpose, ref: o.ref || "" });
     };
@@ -1291,12 +1457,20 @@ function render({ model, el }) {
     timer = setTimeout(() => { if (mr.state !== "inactive") mr.stop(); }, o.maxMs || 15000);
     return true;
   }
+  // Whisper's answer, text or {error}: only for a recording still waiting (not sent, cancelled or timed out meanwhile).
   function sttDone(d) {
     const key = `${d.purpose}|${d.ref || ""}`, w = state.sttWait.get(key);
-    if (w) { state.sttWait.delete(key); clearTimeout(w.timer); w.onState("idle"); w.onText(String(d.text || "").trim()); return; }
-    if (d.purpose === "dictate" && d.text) insertText(String(d.text).trim());
+    if (!w) return;
+    state.sttWait.delete(key); clearTimeout(w.timer); w.onState("idle");
+    if (d.error) { if (w.onError) w.onError(String(d.error)); else failToast(String(d.error)); return; }
+    w.onText(String(d.text || "").trim());
   }
-  function insertText(t) { const cur = input.value; input.value = cur + (cur && !/\s$/.test(cur) ? " " : "") + t; grow(); }
+  // a dictation still waiting for Whisper ends without its text (the message went, or the chat changed)
+  function dropDictation() {
+    state.dictGen++;
+    const w = state.sttWait.get("dictate|");
+    if (w) { clearTimeout(w.timer); state.sttWait.delete("dictate|"); w.onState("idle"); }
+  }
   function setMic(st) {
     const m = $(".qr-mic");
     m.classList.toggle("rec", st === "rec");
@@ -1307,13 +1481,37 @@ function render({ model, el }) {
     m.title = label;
   }
   const syncMic = () => { if (!(state.rec && state.rec.purpose === "dictate")) setMic("idle"); };
+  // Dictation goes in at the caret and afterwards only rewrites the words it put there itself: what is typed meanwhile
+  // stays. Text that arrives after the message was sent is dropped.
   function dictate() {
     if (state.rec && state.rec.purpose === "dictate") { stopRec(false); return; }
-    const base = input.value, sep = base && !/\s$/.test(base) ? " " : "";
-    let live = false;
-    record({ lang: dictLang(), purpose: "dictate", ref: "", maxMs: 60000, onState: setMic,
-      onPartial: (t) => { live = true; input.value = base + sep + t; grow(); },
-      onText: (t) => { if (!t) return; if (live) { input.value = base + sep + t; grow(); } else insertText(t); input.focus(); } });
+    const gen = state.dictGen, d = { at: 0, text: "" };
+    const caret = () => { const s = input.selectionEnd; return typeof s === "number" && s <= input.value.length ? s : input.value.length; };
+    const place = (t) => {
+      if (state.dictGen !== gen) return;
+      t = String(t || "").trim();
+      const v = input.value, old = d.text;
+      let at = old ? d.at : caret();
+      if (old && v.slice(at, at + old.length) !== old) {  // typing before it moved it: the nearest copy
+        const a = v.lastIndexOf(old, at), b = v.indexOf(old, at);
+        at = a < 0 ? b : b < 0 ? a : at - a <= b - at ? a : b;
+      }
+      let len = old.length;
+      if (at < 0) { at = caret(); len = 0; }  // its words were changed by hand: they stay, new words go to the caret
+      const before = v.slice(0, at), after = v.slice(at + len);
+      const ins = t ? `${before && !/\s$/.test(before) ? " " : ""}${t}${/^[\p{L}\p{N}]/u.test(after) ? " " : ""}` : "";
+      const focused = rootActive() === input, s0 = input.selectionStart, s1 = input.selectionEnd;
+      input.value = before + ins + after;
+      d.at = at; d.text = ins;
+      if (focused) {
+        const fix = (p) => (p < at ? p : p > at + len ? p + ins.length - len : at + ins.length);
+        input.setSelectionRange(fix(s0), fix(s1));
+      }
+      grow();
+    };
+    record({ lang: dictLang(), purpose: "dictate", ref: "", maxMs: 60000, onState: setMic, onPartial: place,
+      onText: (t) => { if (t && state.dictGen === gen) { place(t); input.focus(); } },
+      onError: (m) => failToast(`Dictation failed: ${m}`) });
   }
   function shadowHTML(text, lang, en) {
     return `<div class="qr-shadow" data-text="${esc(text)}" data-lang="${lang}">
@@ -1337,9 +1535,10 @@ function render({ model, el }) {
     };
     const go = () => {
       if (!box.isConnected) return;
-      record({ lang, purpose: "shadow", ref, maxMs: Math.min(25000, 4000 + words(ref) * 700),
+      record({ lang, purpose: "shadow", ref, box, maxMs: Math.min(25000, 4000 + words(ref) * 700),
         onState: (s) => show(s, { rec: "Recording: say the line now, then tap Stop.", wait: "Turning your recording into text…", starting: "Starting the microphone…" }[s] || ""),
-        onText: (said) => shadowResult(box, ref, lang, said) });
+        onText: (said) => shadowResult(box, ref, lang, said),
+        onError: (m) => { if (box.isConnected) status.textContent = `Could not turn the recording into text: ${m}`; } });
       if (state.rec) state.rec.box = box;
     };
     show("play", "Listen…");
@@ -1416,9 +1615,12 @@ function render({ model, el }) {
     const ch = state.ch;
     if (!ch) return "";
     if (ch.loading) return '<div class="qr-ch qr-muted">Picking a line from the story…</div>';
+    if (ch.error) return `<div class="qr-ch"><div class="qr-muted">${esc(ch.error)}</div>
+      <div class="qr-row"><button class="qr-btn qr-sm" data-act="ch-start" data-lang="${ch.lang === "en" ? "en" : "de"}">${icon("refresh")}Try again</button></div></div>`;
     const q = ch.q || {}, lang = q.lang === "en" ? "en" : "de", L = LANG_NAMES[lang], r = ch.result;
     if (!r) return `<div class="qr-ch"><div class="qr-help">Write this in ${L}:</div><div class="qr-ch-prompt" lang="id">${esc(q.prompt_id)}</div>
       <textarea class="qr-ch-answer" rows="2" lang="${lang}" placeholder="Your ${L} version" aria-label="Your answer in ${L}">${esc(ch.answer || "")}</textarea>
+      ${ch.checkErr ? `<div class="qr-muted" role="status">${esc(ch.checkErr)}</div>` : ""}
       <div class="qr-row qr-wrap"><button class="qr-btn qr-sm qr-primary" data-act="ch-check" ${ch.checking ? "disabled" : ""}>${ch.checking ? "Checking…" : "Check"}</button>
         <button class="qr-btn qr-sm" data-act="ch-start" data-lang="${lang}">Another line</button></div></div>`;
     const sc = Math.max(0, Math.min(100, Math.round(Number(r.score) || 0)));
@@ -1487,7 +1689,7 @@ function render({ model, el }) {
       ${S.show ? `${mean(st.l)}${shadowHTML(st.l.text, "de", "")}` : ""}`;
     else body = `<div class="qr-help">Last step: shadow this line.</div>${shadowHTML(st.s.text, st.s.lang === "en" ? "en" : "de", "")}
       <div class="qr-row"><button type="button" class="qr-btn qr-sm" data-act="ss-next" aria-label="Finish the session">Finish${icon("right")}</button></div>`;
-    openModal("5-minute session", prog + body);
+    openModal("5-minute session", prog + body, { kind: "session" });
   }
 
   // ---------- pamor (fame) ----------
@@ -1637,7 +1839,7 @@ function render({ model, el }) {
       ${["world", "scenario", "persona", "style", "gm"].map((t) => `<label>${esc(types[t] || t)}<select data-role="${t}"><option value="">${t === "style" || t === "gm" ? "default" : "none"}</option>${opt(t)}</select></label>`).join("")}
       <div class="qr-flabel">Characters</div><div class="qr-wz-chars">${(lib.cards || []).filter((c) => c.type === "character").map((c) => `<label class="qr-check"><input type="checkbox" value="${c.id}"> ${esc(c.name)}</label>`).join("") || '<span class="qr-muted">No character cards yet. Make one in Studio or import one.</span>'}</div>
       <label>Opening message #<input class="wz-greet" type="number" min="1" value="1"></label>
-      <div class="qr-row"><button class="qr-btn qr-primary" data-act="wizard-go">${icon("book")}Start</button><button class="qr-btn" data-act="studio">${icon("sparkles")}Build in Studio first</button></div></div>`, true);
+      <div class="qr-row"><button class="qr-btn qr-primary" data-act="wizard-go">${icon("book")}Start</button><button class="qr-btn" data-act="studio">${icon("sparkles")}Build in Studio first</button></div></div>`, { wizard: true });
     if (prev) {
       body.querySelector(".wz-title").value = prev.title;
       body.querySelector(".wz-greet").value = prev.greet;
@@ -1664,10 +1866,18 @@ function render({ model, el }) {
   const ro2 = new ResizeObserver(() => { input.placeholder = el.clientWidth < 640 ? "Send a message" : LONG_PH; });
   ro2.observe(el);
   listen("keydown", (e) => {
-    if (e.key !== "Escape") return;
-    if (!modal.hidden) closeModal();
+    if (e.key !== "Escape" || e.isComposing || e.keyCode === 229) return;  // Escape that cancels IME input is not ours
+    if (!modal.hidden) askCloseModal();
     else if (state.lc) closeCard(true);
     else if (state.hw) { state.hw = null; renderHw(); input.focus(); }
+  });
+  // Tab and Shift+Tab stay inside an open modal
+  listen("keydown", (e) => {
+    if (e.key !== "Tab" || modal.hidden) return;
+    const f = [...modalBox.querySelectorAll(FOCUSABLE)].filter((n) => !n.closest("[hidden]") && n.getClientRects().length);
+    if (!f.length) return;
+    const i = f.indexOf(rootActive());
+    if (i < 0 || (e.shiftKey && i === 0) || (!e.shiftKey && i === f.length - 1)) { e.preventDefault(); (e.shiftKey ? f[f.length - 1] : f[0]).focus(); }
   });
   // German lines: Enter or Space opens the line card; a cloze gap checks on Enter; a hard word shows its meaning
   listen("keydown", (e) => {
@@ -1715,13 +1925,15 @@ function render({ model, el }) {
   $(".qr-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const text = input.value.trim();
-    if (model.get("busy") && !text && !state.pending.length) { send("stop"); return; }
+    // While a reply is written the round button is Stop, draft or not; Enter queues the draft.
+    if (model.get("busy") && ((e.submitter && e.submitter.classList.contains("qr-send")) || (!text && !state.pending.length))) { send("stop"); return; }
     if (!text && !state.pending.length) return;
     if (state.sending) return;
     // clear first: a second Enter while big files are read must not send the same message twice
     const pending = state.pending;
     if (state.hw && !state.hw.loading) { state.hw = null; renderHw(); }
     if (state.rec && state.rec.purpose === "dictate") stopRec(true);
+    dropDictation();
     state.sending = true; input.value = ""; state.pending = []; renderPending(); grow();
     try {
       const files = await Promise.all(pending.map(async (f) => ({ name: f.name, mime: f.type || "", b64: await readB64(f) })));
@@ -1799,7 +2011,17 @@ function render({ model, el }) {
   dbody.addEventListener("input", (e) => {
     const t = e.target;
     if (t.dataset.smp && t.type === "range") t.nextElementSibling.textContent = t.value;
-    if (t.classList.contains("qr-lib-filter")) { state.libFilter = t.value; clearTimeout(state.lf); state.lf = setTimeout(() => { const pos = t.selectionStart; dbody.innerHTML = tabCards(); const n = dbody.querySelector(".qr-lib-filter"); n.focus(); n.setSelectionRange(pos, pos); }, 200); }
+    if (t.classList.contains("qr-lib-filter")) {
+      state.libFilter = t.value; clearTimeout(state.lf);
+      // only the library list is redrawn, and only while it is still on screen
+      state.lf = setTimeout(() => {
+        if (drawer.hidden || state.tab !== "cards" || !dbody.querySelector(".qr-lib-filter")) return;
+        const f = rootActive(), had = !!(f && f.classList && f.classList.contains("qr-lib-filter")), pos = had ? f.selectionStart : 0;
+        dbody.innerHTML = tabCards();
+        const n = dbody.querySelector(".qr-lib-filter");
+        if (n && had) { n.focus(); n.setSelectionRange(pos, pos); }
+      }, 200);
+    }
   });
   dbody.addEventListener("change", (e) => {
     const t = e.target;
@@ -1823,7 +2045,21 @@ function render({ model, el }) {
     else if (t.classList.contains("qr-version-sel") && t.value) { const form = t.closest(".qr-card-form"); send("card_version", { card_id: Number(form.dataset.card), version: Number(t.value) }); }
     else if (t.classList.contains("qr-mem-q")) send("memory", { q: t.value });
   });
-  modal.addEventListener("click", (e) => { if (e.target === modal) closeModal(); });
+  modal.addEventListener("click", (e) => { if (e.target === modal) askCloseModal(); });
+  // Copy: the Clipboard API needs https or localhost; on plain http (a LAN address) a hidden field and the copy
+  // command do it, and when nothing works the toast says so.
+  async function copyText(text) {
+    try { if (navigator.clipboard && navigator.clipboard.writeText) { await navigator.clipboard.writeText(text); return true; } } catch (e) { /* not allowed here: try the old way */ }
+    const ta = document.createElement("textarea"), back = rootActive();
+    ta.value = text; ta.setAttribute("readonly", ""); ta.setAttribute("aria-hidden", "true");
+    ta.style.cssText = "position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;";
+    document.body.appendChild(ta);
+    let ok = false;
+    try { ta.select(); ok = !!document.execCommand("copy"); } catch (e) { ok = false; }
+    ta.remove();
+    if (back && back.isConnected && typeof back.focus === "function") back.focus({ preventScroll: true });
+    return ok;
+  }
 
   listen("click", (e) => {
     const chatRow = e.target.closest(".qr-chat");
@@ -1842,7 +2078,12 @@ function render({ model, el }) {
     const act = btn.dataset.act, id = btn.dataset.id ? Number(btn.dataset.id) : null;
     const row = btn.closest("[data-id]");
     const mid = id || (row ? Number(row.dataset.id) : null);
+    // the server refuses these while a reply is written: say why here instead of a click that does nothing
+    if (model.get("busy") && ((BUSY_ACTS.has(act) && list.contains(btn)) || ["goto", "jump-to", "studio-go", "continue-new", "load-db"].includes(act))) {
+      toast(BUSY_HINT, "warn"); return;
+    }
     switch (act) {
+      case "select-chat": send("select", { chat_id: id }); el.classList.remove("side-open"); break;
       case "new": send("new", { kind: btn.dataset.kind }); break;
       case "studio": closeModal(); state.wizard = false; send("studio_start"); break;
       case "story-wizard": storyWizard(); break;
@@ -1860,21 +2101,30 @@ function render({ model, el }) {
       case "open-tab": openDrawer(btn.dataset.tab); break;
       case "close-drawer": drawer.hidden = true; break;
       case "tab": if (btn.dataset.tab !== state.tab && state.tab === "cards" && !leaveForm()) break; openDrawer(btn.dataset.tab); break;
-      case "close-modal": closeModal(); state.wizard = false; break;
+      case "close-modal": askCloseModal(); break;
       case "gm-view": { e.preventDefault(); const p = get("panels");
         if (p.gm_view || confirm("GM mode shows every character's plans, attitudes and thoughts (spoilers). Show them?")) send("settings", { gm_view: !p.gm_view }); break; }
       case "toggle-world": state.open.has("world") ? state.open.delete("world") : state.open.add("world"); renderPanels(); break;
       case "time-skip": if (confirm(`Skip ahead ${skipLabel(btn.dataset.label)}?`)) send("time_skip", { label: btn.dataset.label }); break;
-      case "copy": { const it = (model.get("history").items || []).find((x) => x.id === mid || (x.ids || []).includes(mid)); Promise.resolve(navigator.clipboard?.writeText(it ? it.content : "")).then(() => toast("Copied."), () => toast("Could not copy.", "warn")); break; }
+      case "copy": { const it = (model.get("history").items || []).find((x) => x.id === mid || (x.ids || []).includes(mid));
+        copyText(it ? it.content : "").then((ok) => (ok ? toast("Copied.") : toast("Could not copy here. Select the text and press Ctrl+C.", "warn"))); break; }
       case "edit": {
         const it = (model.get("history").items || []).find((x) => x.id === mid || x.answer_id === mid);
         const text = it ? (it.kind === "bot" ? (it.edit_text ?? it.content) : it.content) : "";
-        openModal("Edit message", `<textarea class="qr-edit-text" rows="10">${esc(text)}</textarea>
+        openModal("Edit message", `<textarea class="qr-edit-text" rows="10" dir="auto" aria-label="Message text">${esc(text)}</textarea>
           <div class="qr-help">${it && it.kind === "user" ? "Creates a new branch and regenerates the reply from here." : "Saves a new version of this message."}</div>
-          <button class="qr-btn qr-primary" data-act="edit-save" data-id="${mid}">Save</button>`);
+          <div class="qr-flag qr-edit-busy" role="status" ${model.get("busy") ? "" : "hidden"}>${icon("warn")}<span>A reply is being written. Wait for it to finish or click Stop, then Save. Your text stays here.</span></div>
+          <button class="qr-btn qr-primary" data-act="edit-save" data-id="${Number(mid)}">Save</button>`);
         break;
       }
-      case "edit-save": send("edit", { mid: id, text: el.querySelector(".qr-edit-text").value }); closeModal(); break;
+      // the window closes once Python took the edit; refused (a reply started meanwhile) it stays open with the text
+      case "edit-save": {
+        const ta = modalBody.querySelector(".qr-edit-text"), hint = modalBody.querySelector(".qr-edit-busy");
+        if (!ta || state.editSave) break;
+        if (model.get("busy")) { if (hint) hint.hidden = false; break; }
+        btn.disabled = true; btn.textContent = "Saving…";
+        state.editSave = { seq: send("edit", { mid: id, text: ta.value }), refused: "", btn, hint };
+        break; }
       case "reroll": send("reroll", { mid }); break;
       case "continue": send("continue", { mid }); break;
       case "swipe": send("swipe", { mid: id, dir: Number(btn.dataset.dir) }); break;
@@ -1884,7 +2134,11 @@ function render({ model, el }) {
       case "chapter": { const t = prompt("Chapter title:"); if (t) send("chapter", { mid, title: t }); break; }
       case "fact-check": send("fact_check", { mid }); break;
       case "continuity": send("continuity", { mid }); break;
-      case "choose": send("choose", { text: btn.dataset.text }); fol.jump(); break;
+      case "choose": {  // one choice per reply: a double click sends it once
+        const box = btn.closest(".qr-choices"), root = (btn.closest(".qr-msg") || {}).dataset?.root || "";
+        if (!guard(`choose-${root}`, 4000)) break;
+        if (box) box.querySelectorAll('[data-act="choose"], [data-act="choose-edit"]').forEach((b) => { b.disabled = true; });
+        send("choose", { text: btn.dataset.text }); fol.jump(); break; }
       case "tr-toggle": {
         state.trOpen.has(id) ? state.trOpen.delete(id) : state.trOpen.add(id);
         const msg = btn.closest(".qr-msg");
@@ -1911,7 +2165,7 @@ function render({ model, el }) {
       case "drama": { const it = itemOf(btn); if (it) playDrama(it); break; }
       case "lc-close": closeCard(true); break;
       case "lc-say": if (state.lc) sayLine(state.lc.q); break;
-      case "lc-switch": if (state.lc) { send("switch_subject", { text: state.lc.text }); toast("Switching the subject…"); } break;
+      case "lc-switch": if (state.lc) { state.swWait = ask("switch_subject", "switch", { text: state.lc.text }); toast("Switching the subject…"); } break;
       case "lc-save": if (state.lc) {
         const c = state.lc, wo = state.wo.get(c.text);
         send("save_card", { kind: "sentence", term: c.text, translation: c.en, note: wo ? (wo.id || []).map((x) => x.text).join(" ") : "", example: "" }); }
@@ -1929,8 +2183,9 @@ function render({ model, el }) {
       case "help-write": {
         const t = input.value.trim();
         if (!t) { toast("Write your idea in the message box first, in any language.", "warn"); input.focus(); break; }
-        state.hw = { loading: true, input: t }; renderHw(); send("help_write", { text: t }); break; }
-      case "hw-close": state.hw = null; renderHw(); break;
+        askHw(t); break; }
+      case "hw-retry": if (state.hw && state.hw.input) askHw(state.hw.input); break;
+      case "hw-close": if (state.hw) clearTimeout(state.hw.timer); state.hw = null; renderHw(); break;
       case "hw-insert": {
         const h = state.hw, o = h && (h.options || [])[Number(btn.dataset.i)];
         if (!o) break;
@@ -1938,8 +2193,8 @@ function render({ model, el }) {
         grow(); input.focus(); state.hw = null; renderHw(); break; }
       case "dictate": dictate(); break;
       case "deck-kind": state.deckKind = btn.dataset.kind || "all"; renderDrawer(); break;
-      case "session": send("session"); toast("Preparing the session…"); break;
-      case "ss-grade": { const S = state.sess; if (!S) break; send("vocab_review", { vid: id, grade: Number(btn.dataset.grade) }); S.graded++; S.i++; S.show = false; sessRender(); break; }
+      case "session": state.sessWait = ask("session", "session"); toast("Preparing the session…"); break;
+      case "ss-grade": { const S = state.sess; if (!S || !guard("ss-grade", 700)) break; send("vocab_review", { vid: id, grade: Number(btn.dataset.grade) }); S.graded++; S.i++; S.show = false; sessRender(); break; }
       case "ss-listen": {
         const S = state.sess, st = S && S.steps[S.i];
         if (!st || !st.l) break;
@@ -1948,21 +2203,34 @@ function render({ model, el }) {
         break; }
       case "ss-show": if (state.sess) { state.sess.show = !state.sess.show; sessRender(); } break;
       case "ss-next": if (state.sess) { state.sess.i++; state.sess.show = false; sessRender(); } break;
-      case "ch-start": state.ch = { loading: true }; send("challenge", { lang: btn.dataset.lang === "en" ? "en" : "de" }); renderDrawer(); break;
+      case "ch-start": {
+        const lang = btn.dataset.lang === "en" ? "en" : "de", ch = { loading: true, lang };
+        if (state.ch) clearTimeout(state.ch.timer);
+        ch.req = ask("challenge", "challenge", { lang });
+        ch.timer = setTimeout(() => { if (state.ch === ch && ch.loading) { state.ch = { error: "No line came back. Try again.", lang }; if (state.tab === "learn") renderDrawer(); } }, 90000);
+        state.ch = ch; renderDrawer(); break; }
       case "ch-check": {
         const ch = state.ch, ta = dbody.querySelector(".qr-ch-answer");
         if (!ch || !ch.q || !ta) break;
         const ans = ta.value.trim();
         if (!ans) { toast("Write your answer first.", "warn"); ta.focus(); break; }
-        ch.answer = ans; ch.checking = true;
+        if (ch.checking) break;
+        ch.answer = ans; ch.checking = true; ch.checkErr = "";
         ta.blur();  // the result redraws this section, which waits while the field has focus
         btn.disabled = true; btn.textContent = "Checking…";
-        send("challenge_check", { answer: ans, ref: ch.q.ref, lang: ch.q.lang, prompt_id: ch.q.prompt_id }); break; }
+        ask("challenge_check", "challenge_result", { answer: ans, ref: ch.q.ref, lang: ch.q.lang, prompt_id: ch.q.prompt_id });
+        clearTimeout(ch.timer);
+        ch.timer = setTimeout(() => { if (state.ch === ch && ch.checking) { ch.checking = false; ch.checkErr = "No answer came back. Try again."; if (state.tab === "learn") renderDrawer(); } }, 90000);
+        break; }
       case "stt-install": send("stt_install"); toast("Installing Whisper in the background. This takes a few minutes the first time."); break;
       case "choose-edit": input.value = btn.dataset.text; grow(); input.focus(); break;
       case "think-follow": { const box = btn.parentElement.querySelector(".qr-think-box"); thinkFollow = true; btn.hidden = true; box.scrollTop = box.scrollHeight; break; }
       case "think-full": { const d = btn.closest(".qr-think"); d.classList.toggle("full"); btn.textContent = d.classList.contains("full") ? "Collapse" : "Show full"; break; }
-      case "quick": send("send", { text: btn.dataset.text }); break;
+      case "quick": {  // a double click sends the request once
+        if (!guard("quick")) break;
+        const box = btn.closest(".qr-studio-quick");
+        if (box) { box.querySelectorAll('[data-act="quick"]').forEach((b) => { b.disabled = true; }); setTimeout(() => box.querySelectorAll('[data-act="quick"]').forEach((b) => { b.disabled = false; }), 2500); }
+        send("send", { text: btn.dataset.text }); break; }
       case "studio-card": state.formDirty = null; state.studioCard = id; send("card_open", { card_id: id }); break;
       case "card-reload": state.formDirty = null; renderStudio(); if (state.tab === "cards") renderDrawer(); break;
       case "studio-finish": {
@@ -2048,7 +2316,7 @@ function render({ model, el }) {
       case "prompt-view": send("prompt_view"); break;
       case "recall-test": send("recall_test"); toast("Recall test running…"); break;
       case "export": send("export", { fmt: btn.dataset.fmt }); break;
-      case "save-system": send("settings", { system: dbody.querySelector("[data-system]").value }); break;
+      case "save-system": { const ta = dbody.querySelector("[data-system]"); send("settings", { system: ta.value }); ta.defaultValue = ta.value; break; }
       case "smp-reset": send("settings", { sampling: {} }); break;
       case "mem-del": send("memory_delete", { mid: id }); break;
       case "mem-undo": send("memory_undo", { log_id: id }); break;
@@ -2057,7 +2325,13 @@ function render({ model, el }) {
         if (on && run && em !== run && !confirm(`Switch embedder ${run} → ${em}? Every vector is rebuilt in the background; until then search by meaning uses keywords only.`)) break;
         send("model_switch", { preset: dbody.querySelector(".qr-model-sel").value, ctx: Number(dbody.querySelector(".qr-ctx-sel").value), mtp: dbody.querySelector(".qr-mtp").checked, embed: on, embed_model: em }); break; }
       case "model-stop": if (confirm("Stop the model server?")) send("model_stop"); break;
-      case "review": send("vocab_review", { vid: id, grade: Number(btn.dataset.grade) }); break;
+      case "review": {  // one grade per card: the buttons wait for the next card
+        if (!guard(`review-${id}`, 5000)) break;
+        const f = btn.closest(".qr-flash");
+        if (f) f.querySelectorAll('[data-act="review"]').forEach((b) => { b.disabled = true; });
+        send("vocab_review", { vid: id, grade: Number(btn.dataset.grade) }); break; }
+      case "correct": btn.disabled = true; btn.textContent = "Correcting…"; send("correct", { mid: id });
+        setTimeout(() => { if (btn.isConnected) { btn.disabled = false; btn.textContent = "Try again"; } }, 60000); break;
       case "vocab-del": send("vocab_delete", { vid: id }); break;
       case "vocab-add": send("vocab_add", { term: btn.dataset.term, translation: btn.dataset.tr, note: btn.dataset.note, example: btn.dataset.ex }); break;
       case "jump-to": send("jump", { chat_id: Number(btn.dataset.chat), mid: id }); closeModal(); break;
@@ -2081,8 +2355,12 @@ function render({ model, el }) {
     if (!a.kind) return;
     const d = a.data;
     // answers for another chat (the user switched meanwhile) are dropped
+    if (a.chat_id != null && a.chat_id !== get("chat").id) return;
     if (["proposals", "threads", "knowledge", "fame"].includes(a.kind) && d && d.chat_id && d.chat_id !== get("chat").id) return;
-    if (a.kind === "fame") { fameModal(d.rows || [], true); return; }
+    // an answer to an older request than the latest of its kind is dropped
+    if (a.req != null && Object.prototype.hasOwnProperty.call(state.req, a.kind) && a.req !== state.req[a.kind]) return;
+    const failed = !!(d && typeof d === "object" && !Array.isArray(d) && d.error);
+    if (a.kind === "fame") { showLate("Fame suggestions", () => fameModal(d.rows || [], true)); return; }
     if (a.kind === "proposals") {
       state.props = d;
       const box = dbody.querySelector(".qr-props");
@@ -2110,58 +2388,94 @@ function render({ model, el }) {
     }
     else if (a.kind === "vocab") { state.vocab = d; if (state.tab === "learn") renderDrawer(); }
     else if (a.kind === "skills") { state.skills = d; if (state.tab === "learn") renderDrawer(); }
+    // the challenge panel takes only the answer it waits for (it was not closed or moved on meanwhile)
     else if (a.kind === "challenge") {
-      state.ch = { q: d || {}, result: null };
+      const ch = state.ch;
+      if (!ch || !ch.loading) return;
+      clearTimeout(ch.timer);
+      state.ch = failed ? { error: String(d.error), lang: d.lang || ch.lang } : { q: d || {}, result: null };
       if (state.tab === "learn") { renderDrawer(); const ta = dbody.querySelector(".qr-ch-answer"); if (ta && !drawer.hidden) ta.focus({ preventScroll: true }); }
     }
     else if (a.kind === "challenge_result") {
-      if (state.ch && state.ch.q) { state.ch.result = d; state.ch.checking = false; }
-      else state.ch = { q: { lang: d.lang, prompt_id: "", ref: d.ref }, result: d };
+      const ch = state.ch;
+      if (!ch || !ch.q || !ch.checking) return;
+      clearTimeout(ch.timer);
+      ch.checking = false;
+      if (failed) ch.checkErr = String(d.error); else ch.result = d;
       if (state.tab === "learn") renderDrawer();
     }
-    else if (a.kind === "session") sessStart(d || {});
-    else if (a.kind === "help_write") { state.hw = d || {}; renderHw(); }
-    else if (a.kind === "switch") openModal("Switch the subject", switchHTML(d || {}));
+    else if (a.kind === "session") {
+      if (!state.sessWait) return;
+      state.sessWait = null;
+      if (failed) failToast(String(d.error)); else showLate("5-minute session", () => sessStart(d || {}));
+    }
+    else if (a.kind === "help_write") {
+      const h = state.hw;
+      if (!h || !h.loading) return;  // closed meanwhile: it stays closed
+      clearTimeout(h.timer);
+      state.hw = failed ? { error: String(d.error), input: h.input } : (d || {});
+      renderHw();
+    }
+    else if (a.kind === "switch") {
+      if (!state.swWait) return;
+      state.swWait = null;
+      if (failed) failToast(String(d.error)); else showLate("Switch the subject", () => openModal("Switch the subject", switchHTML(d || {})));
+    }
     else if (a.kind === "stt") sttDone(d || {});
-    else if (a.kind === "branches") openModal("Branch tree", (d.map((b) => `<div class="qr-branch ${b.active ? "on" : ""}"><input type="checkbox" class="qr-cmp" value="${b.id}" title="Select to compare">
+    else if (a.kind === "translate") {  // a translation asked for that failed: it can be asked again
+      const root = Number((d || {}).root);
+      if (!root) return;
+      state.trAsked.delete(root);
+      state.trFail.set(root, Date.now());
+      if (state.trOpen.has(root)) failToast(failed ? String(d.error) : "Couldn't translate this reply. Try again.");
+    }
+    else if (a.kind === "branches") showLate("Branch tree", () => openModal("Branch tree", (d.map((b) => `<div class="qr-branch ${b.active ? "on" : ""}"><input type="checkbox" class="qr-cmp" value="${b.id}" title="Select to compare">
         <span class="qr-badge">${b.depth} ${b.depth === 1 ? "message" : "messages"}</span><span>${esc(b.preview)}</span>${b.head ? '<span class="qr-muted">active</span>' : `<button class="qr-btn qr-sm" data-act="goto" data-id="${b.id}">Open</button>`}</div>`).join("") || "No branches yet.")
-        + (d.length > 1 ? `<button class="qr-btn qr-primary" data-act="compare">${icon("branch")}Compare 2 branches</button>` : ""));
+        + (d.length > 1 ? `<button class="qr-btn qr-primary" data-act="compare">${icon("branch")}Compare 2 branches</button>` : "")));
     else if (a.kind === "compare") {
       const col = (msgs, id) => `<div><div class="qr-row"><b>Branch</b><button class="qr-btn qr-sm" data-act="goto" data-id="${id}">Open</button></div>${msgs.map((m) =>
-        `<div class="qr-cmp-msg ${m.role}"><span class="qr-muted">${m.role === "user" ? "You" : "Narrator"}</span><div class="qr-md">${md(m.content)}</div></div>`).join("")}</div>`;
-      openModal(`Compare branches (split at message ${d.split_at + 1})`, `<div class="qr-cmp-grid">${col(d.a, d.a_id)}${col(d.b, d.b_id)}</div>`);
+        `<div class="qr-cmp-msg ${m.role}"><span class="qr-muted">${m.role === "user" ? "You" : "Narrator"}</span><div class="qr-md" dir="auto">${md(m.content)}</div></div>`).join("")}</div>`;
+      showLate("Compare branches", () => openModal(`Compare branches (split at message ${d.split_at + 1})`, `<div class="qr-cmp-grid">${col(d.a, d.a_id)}${col(d.b, d.b_id)}</div>`));
     }
-    else if (a.kind === "note") openModal("System note for this turn", d.note ? `<pre class="qr-pre">${esc(d.note)}</pre>` : "No note for this turn.");
-    else if (a.kind === "side_logs") openModal("Side task log", (d || []).map((r) => `<details class="qr-lore"><summary><span class="qr-badge">${esc(r.kind)}</span>
-        <span class="qr-muted">${new Date(r.created * 1000).toLocaleString("en-GB")}</span></summary><pre class="qr-pre">${esc(JSON.stringify(r.data, null, 1))}</pre></details>`).join("") || "None yet.");
-    else if (a.kind === "variations") {
+    else if (a.kind === "note") showLate("System note for this turn", () => openModal("System note for this turn", d.note ? `<pre class="qr-pre">${esc(d.note)}</pre>` : "No note for this turn."));
+    else if (a.kind === "side_logs") showLate("Side task log", () => openModal("Side task log", (d || []).map((r) => `<details class="qr-lore"><summary><span class="qr-badge">${esc(r.kind)}</span>
+        <span class="qr-muted">${new Date(r.created * 1000).toLocaleString("en-GB")}</span></summary><pre class="qr-pre">${esc(JSON.stringify(r.data, null, 1))}</pre></details>`).join("") || "None yet."));
+    else if (a.kind === "variations") showLate(`Variations: ${d.label}`, () => {
       state.variations = d;
       openModal(`Variations: ${d.label}`, (d.options || []).map((o, i) => `<div class="qr-variation"><pre class="qr-pre">${esc(typeof o === "string" ? o : JSON.stringify(o, null, 1))}</pre>
         <button class="qr-btn qr-sm qr-primary" data-act="use-variation" data-i="${i}">Use this</button></div>`).join("") || "The model gave no alternatives. Try again.");
-    }
-    else if (a.kind === "prompt") openModal("Prompt sent", `<div class="qr-muted">${fmtN(d.tokens)} tokens (system ${fmtN(d.system_tokens)}) of ${fmtN(d.max)} · epoch ${d.epoch} · ${d.history_messages} history messages</div>
+    });
+    else if (a.kind === "prompt") showLate("Prompt sent", () => openModal("Prompt sent", `<div class="qr-muted">${fmtN(d.tokens)} tokens (system ${fmtN(d.system_tokens)}) of ${fmtN(d.max)} · epoch ${esc(d.epoch)} · ${esc(d.history_messages)} history messages</div>
         <div class="qr-muted">kwargs ${esc(JSON.stringify(d.kwargs))} · sampler ${esc(JSON.stringify(d.sampling))}</div>
-        <h4>System (frozen)</h4><pre class="qr-pre">${esc(d.system)}</pre><h4>Last message + temporary block</h4><pre class="qr-pre">${esc(d.last_user_text)}</pre>`);
-    else if (a.kind === "search") openModal(`Results for "${d.q}"`, (d.results || []).map((r) => `<button class="qr-libitem" data-act="jump-to" data-chat="${r.chat_id}" data-id="${r.id}"><b>${esc(r.title)}</b><span>${esc(r.snippet)}</span></button>`).join("") || "Nothing found.");
+        <h4>System (frozen)</h4><pre class="qr-pre">${esc(d.system)}</pre><h4>Last message + temporary block</h4><pre class="qr-pre">${esc(d.last_user_text)}</pre>`));
+    else if (a.kind === "search") showLate("Search results", () => openModal(`Results for "${d.q}"`, (d.results || []).map((r) => `<button class="qr-libitem" data-act="jump-to" data-chat="${Number(r.chat_id)}" data-id="${Number(r.id)}"><b>${esc(r.title)}</b><span>${esc(r.snippet)}</span></button>`).join("") || "Nothing found."));
     else if (a.kind === "wordorder") {
-      // asked by the line card: it goes into the card (and the cache); asked with the Word order button: the modal
-      const k = normLine(d.text);
-      if (k) state.wo.set(k, d);
+      // asked by the line card: it goes into the card (and the cache); asked with the Word order button: the modal.
+      // Failed or skipped (a newer line was asked for): nothing waits for it any more and it can be asked again.
+      const w = d || {}, k = normLine(w.text);
+      if (failed || w.skipped) {
+        state.woAsk.delete(k);
+        if (failed) state.woErr.set(k, String(w.error));
+        if (state.woModal === k) { state.woModal = null; if (failed) failToast(String(w.error)); }
+        if (state.lc && state.lc.text === k) renderCard();
+        return;
+      }
+      if (k) { state.wo.set(k, w); state.woErr.delete(k); }
       const asked = state.woAsk.has(k);
       state.woAsk.delete(k);
-      if (state.woModal === k || !asked) { state.woModal = null; openModal("Word order", woHTML(d)); }
+      if (state.woModal === k || !asked) { state.woModal = null; showLate("Word order", () => openModal("Word order", woHTML(w))); }
       if (state.lc && state.lc.text === k) renderCard();
     }
-    else if (a.kind === "learn") openModal("Explanation", `<blockquote>${esc(d.text)}</blockquote><p><b>${esc(d.translation || "")}</b></p>
+    else if (a.kind === "learn") showLate("Explanation", () => openModal("Explanation", `<blockquote>${esc(d.text)}</blockquote><p><b>${esc(d.translation || "")}</b></p>
         <button class="qr-btn qr-sm" data-act="wordorder" data-text="${esc(d.text)}">${icon("learn")}Word order</button>
         ${Array.isArray(d.grammar) && d.grammar.length ? `<ul>${d.grammar.map((g) => `<li>${esc(typeof g === "string" ? g : JSON.stringify(g))}</li>`).join("")}</ul>` : ""}
         ${(Array.isArray(d.vocab) ? d.vocab : []).filter((v) => v && typeof v === "object").map((v) => `<div class="qr-memrow"><b>${esc(v.term)}</b><span>${esc(v.translation)} <span class="qr-muted">${esc(v.note || "")}</span></span>
-          <button class="qr-btn qr-sm" data-act="vocab-add" data-term="${esc(v.term)}" data-tr="${esc(v.translation)}" data-note="${esc(v.note || "")}" data-ex="${esc(d.text)}">${icon("plus")}</button></div>`).join("")}`);
-    else if (a.kind === "recall") openModal("Recall test", d.error ? esc(d.error) : `<p><b>${d.score}/${d.total}</b> correct</p>${d.items.map((x) => `<div class="qr-recall ${x.ok ? "ok" : "bad"}">${icon(x.ok ? "check" : "x")}<div><b>${esc(x.q)}</b><br>
-        <span class="qr-muted">expected:</span> ${esc(x.expected)}<br><span class="qr-muted">answer:</span> ${esc(x.got)}</div></div>`).join("")}`);
-    else if (a.kind === "schema") openModal(`Schema: ${d.label || d.type}`, `<div class="qr-help">To add a field, add an object to "fields" (key, label, section, type, core, visibility, help, options, columns). No code changes needed.</div>
-        <textarea class="qr-schema-text" rows="22">${esc(JSON.stringify(d, null, 2))}</textarea><button class="qr-btn qr-primary" data-act="schema-save">Save schema</button>`);
-    else if (a.kind === "scroll_to") setTimeout(() => { const n = list.querySelector(`[data-id="${d}"]`); if (n) { fol.release(); n.scrollIntoView({ block: "center" }); n.classList.add("flash"); } }, 100);
+          <button class="qr-btn qr-sm" data-act="vocab-add" data-term="${esc(v.term)}" data-tr="${esc(v.translation)}" data-note="${esc(v.note || "")}" data-ex="${esc(d.text)}">${icon("plus")}</button></div>`).join("")}`));
+    else if (a.kind === "recall") showLate("Recall test", () => openModal("Recall test", d.error ? esc(d.error) : `<p><b>${esc(d.score)}/${esc(d.total)}</b> correct</p>${d.items.map((x) => `<div class="qr-recall ${x.ok ? "ok" : "bad"}">${icon(x.ok ? "check" : "x")}<div><b>${esc(x.q)}</b><br>
+        <span class="qr-muted">expected:</span> ${esc(x.expected)}<br><span class="qr-muted">answer:</span> ${esc(x.got)}</div></div>`).join("")}`));
+    else if (a.kind === "schema") showLate("Schema", () => openModal(`Schema: ${d.label || d.type}`, `<div class="qr-help">To add a field, add an object to "fields" (key, label, section, type, core, visibility, help, options, columns). No code changes needed.</div>
+        <textarea class="qr-schema-text" rows="22">${esc(JSON.stringify(d, null, 2))}</textarea><button class="qr-btn qr-primary" data-act="schema-save">Save schema</button>`));
+    else if (a.kind === "scroll_to") setTimeout(() => { const n = list.querySelector(`[data-id="${Number(d)}"]`); if (n) { fol.release(); n.scrollIntoView({ block: "center" }); n.classList.add("flash"); } }, 100);
   };
   const onExport = () => {
     const ex = model.get("export") || {};
@@ -2177,7 +2491,14 @@ function render({ model, el }) {
     box.hidden = !n.text;
     box.innerHTML = n.text ? `${icon("globe")}<span>${esc(n.text)}</span><button class="qr-icon qr-xs" data-act="notice-close" aria-label="Close">${icon("x")}</button>` : "";
   };
-  const onToast = () => { const t = model.get("toast") || {}; if (t.text) toast(t.text, t.kind || "info", !!t.long); };
+  const onToast = () => {
+    const t = model.get("toast") || {};
+    if (!t.text) return;
+    state.srvToast = Date.now();
+    // an edit waiting for its ack: a refusal (busy) or an error keeps the Edit window open
+    if (state.editSave && (t.kind === "error" || (t.kind === "warn" && /wait for the reply|click stop/i.test(t.text)))) state.editSave.refused = String(t.text);
+    toast(t.text, t.kind || "info", !!t.long);
+  };
   const onCompose = () => { const c = model.get("compose") || {}; if (c.text) { input.value = c.text; grow(); input.focus(); } };
   const onChat = () => {
     const c = get("chat");
@@ -2187,7 +2508,13 @@ function render({ model, el }) {
     el.classList.toggle("trhover", (c.settings || {}).tr_hover !== false);
     if (state.lastChat !== c.id) {
       state.lastChat = c.id; state.studioCard = null; state.imageIntent = false; state.know = null; state.threads = null; state.props = null; els.clear(); list.innerHTML = ""; fol.jump();
-      closeCard(); stopRec(true); stopSpeech(); state.playing = null; state.hw = null; renderHw(); state.ch = null;
+      closeCard(); stopRec(true); stopSpeech(); state.playing = null; dropDictation();
+      // what was asked in the old chat no longer has a place to go
+      if (state.hw) clearTimeout(state.hw.timer);
+      if (state.ch) clearTimeout(state.ch.timer);
+      state.hw = null; state.ch = null; state.sessWait = null; state.swWait = null; state.woModal = null; state.modalQueue = [];
+      for (const [k, w] of [...state.sttWait]) { clearTimeout(w.timer); state.sttWait.delete(k); w.onState("idle"); }
+      renderHw();
     }
     applyLearn(); syncMic();
     syncAvatars(); renderSpeakerBar();
@@ -2251,6 +2578,7 @@ function render({ model, el }) {
   const cleanup = () => {
     for (const [ev, fn] of Object.entries(handlers)) model.off(ev, fn);
     clearInterval(timer); themeObs.disconnect(); ac.abort(); ro1.disconnect(); ro2.disconnect();
+    clearTimeout(retryTimer); clearInterval(connTimer); clearTimeout(woTimer); acked.clear();
     stopRec(true); stopSpeech(); clearTimeout(lcTimer);
     if (ssv && ssv.removeEventListener) ssv.removeEventListener("voiceschanged", onVoices);
     if (el.__qrCleanup === cleanup) el.__qrCleanup = null;

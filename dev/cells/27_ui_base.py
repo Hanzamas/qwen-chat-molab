@@ -158,27 +158,33 @@ function md(src, learn) {
   return DOMPurify.sanitize(out.join(""), { ADD_ATTR: ["target"], FORBID_ATTR: ["style"] });
 }
 
-// Scroll that only follows new content while the user has not scrolled away.
+// Scroll that only follows new content while the user has not scrolled away. Any scroll this code did not make
+// (wheel, touch, keys, the scrollbar, Tab focus, find in page, a selection drag) that leaves the bottom stops the
+// following; coming back to the bottom starts it again.
 function follower(box, onState) {
-  let follow = true, programmatic = false;
+  let follow = true, mine = -1;  // mine: where our own last scroll put the box (its scroll event is not the user's)
   const atBottom = (gap = 8) => box.scrollHeight - box.scrollTop - box.clientHeight <= gap;
   const leave = () => { if (follow) { follow = false; onState && onState(false); } };
+  const to = (top) => { box.scrollTop = top; mine = box.scrollTop; };
   box.addEventListener("wheel", (e) => { if (e.deltaY < 0) leave(); }, { passive: true });
   box.addEventListener("touchmove", leave, { passive: true });
   box.addEventListener("keydown", (e) => { if (["PageUp", "ArrowUp", "Home"].includes(e.key)) leave(); });
   box.addEventListener("pointerdown", (e) => { if (e.offsetX > box.clientWidth) leave(); });
   box.addEventListener("scroll", () => {
-    if (programmatic) { programmatic = false; return; }
+    const ours = mine >= 0 && Math.abs(box.scrollTop - mine) <= 2;
+    mine = -1;
+    if (ours) return;
     if (atBottom()) { if (!follow) { follow = true; onState && onState(true); } }
+    else leave();
   }, { passive: true });
   return {
     get following() { return follow; },
     stick() {
       if (!follow) return;
       const target = box.scrollHeight - box.clientHeight;
-      if (Math.abs(target - box.scrollTop) > 1) { programmatic = true; box.scrollTop = target; }
+      if (Math.abs(target - box.scrollTop) > 1) to(target);
     },
-    jump() { follow = true; onState && onState(true); programmatic = true; box.scrollTop = box.scrollHeight; },
+    jump() { follow = true; onState && onState(true); to(box.scrollHeight); },
     release() { leave(); },
   };
 }
