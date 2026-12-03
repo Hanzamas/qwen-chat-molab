@@ -70,23 +70,54 @@ class ServerManager:
     """Install, start and stop the model server (vLLM or llama.cpp) and the embedder.
     Used by the control cells and by the chat's model switcher."""
 
-    def __init__(self):
+    WATCH_EVERY = 3  # seconds between two looks at the model server
+    # A server process that runs but never answers its health check is given up after this (loading a large model
+    # from a slow disk and compiling kernels takes a while, so it is generous).
+    START_TIMEOUT = float(os.environ.get("QCHAT_START_TIMEOUT", "2700"))
+
+    def __init__(self, adopt=None):
+        """adopt: the manager of the previous run of this cell (already retired). Its model server processes keep
+        running and are watched from here on."""
         self.lock = threading.RLock()
         self.pid = {k: CFG.WORK / f"{k}.pid" for k in ("vllm", "llama", "embed")}
         self.logf = {k: CFG.LOG_DIR / f"{k}.log" for k in ("vllm", "llama", "embed")}
         self.state_file = CFG.WORK / "server.json"
         self.proxy = None
-        self.procs = {}
+        self.procs = dict(adopt.procs) if adopt is not None else {}
+        self.gen = getattr(adopt, "gen", 0) + 1 if adopt is not None else 0
+        self.dead = False
         self.state = {"phase": "idle", "preset": None, "ctx": None, "mtp": False, "embed": False,
                       "warnings": [], "error": "", "started": None}
         try:
             saved = json.loads(self.state_file.read_text())
-            if saved.get("preset") and any(Sys.pid_alive(self.pid[k]) for k in ("vllm", "llama")):
+            if saved.get("preset") and any(self._alive(k) for k in ("vllm", "llama")):
                 self.state.update(saved)
-                if saved.get("backend") == "llama" and Sys.pid_alive(self.pid["llama"]):
+                if saved.get("backend") == "llama" and self._alive("llama"):
                     self._start_proxy(saved["ctx"])
+                # nobody watches an adopted server otherwise: it would stay "loading", or stay green after a crash
+                p = PRESETS.get(saved["preset"])
+                if p and self.state.get("phase") in ("loading", "ready"):
+                    threading.Thread(target=self._watch, args=(p, {}, saved.get("ctx"), self.gen), daemon=True).start()
         except (FileNotFoundError, ValueError):
             pass
+
+    def retire(self):
+        """A newer manager takes over (the cell ran again): free the proxy's port and end this one's watchers and any
+        launch still downloading. The model server processes keep running for the new manager to adopt."""
+        with self.lock:
+            self.dead = True
+            self.gen = getattr(self, "gen", 0) + 1
+            if self.proxy:
+                self.proxy.shutdown()
+                self.proxy.server_close()
+                self.proxy = None
+
+    def _alive(self, backend):
+        """The backend's process runs: our own child, or one started by an earlier run of the cell (by its pid file)."""
+        proc = self.procs.get(backend)
+        if proc is not None:
+            return proc.poll() is None
+        return bool(Sys.pid_alive(self.pid[backend]))
 
     # ---------- info ----------
 
@@ -107,11 +138,29 @@ class ServerManager:
         return self.state.get("phase") == "ready" and Sys.http("GET", cur["health_url"], timeout=2)[0] == 200
 
     def status(self):
+        self.check()
         backend = (self.preset() or {}).get("backend")
         log = self.logf.get(backend) if backend else None
         return {**self.state, "backend": backend,
                 "log": Sys.tail(log, 40) if log else "", "errors": Sys.log_errors(log) if log else "",
                 "embed_ready": self.embed_ready()}
+
+    def check(self):
+        """A server that was loading or ready and whose process has ended is failed now, with the log's error lines
+        (the widget asks every few seconds; the watcher may be a few seconds away). Never waits for the lock."""
+        p = self.preset()
+        if not p or self.dead or self.state.get("phase") not in ("loading", "ready"):
+            return
+        backend = p["backend"]
+        if backend not in self.procs:
+            return  # not started by this kernel: the watcher follows it by its pid file
+        if not self.lock.acquire(blocking=False):
+            return  # a start or stop is running: it sets the phase itself
+        try:
+            if self.preset() is p and self.state.get("phase") in ("loading", "ready") and not self._alive(backend):
+                self._fail(p, backend, self.state.get("phase"))
+        finally:
+            self.lock.release()
 
     def _save(self):
         self.state["backend"] = (self.preset() or {}).get("backend")
@@ -215,6 +264,8 @@ class ServerManager:
             raise ValueError(f"{name} allows at most {p['yarn_max']:,} tokens. Pick a smaller context.")
         if not self.installed() and not CFG.BASE_URL:
             raise RuntimeError("Not installed yet. Click Install first.")
+        if self.dead:
+            raise RuntimeError("This server manager was replaced (its cell ran again). Use the new one.")
         with self.lock:
             self.stop(keep_embed=embed)
             # Each start gets a number; stop() and a newer start change it, so a launch whose download
@@ -311,7 +362,8 @@ class ServerManager:
         else:
             cmd = self._llama_cmd(p, files, ctx, mtp)
             env = self._llama_env()
-        (CFG.LOG_DIR / f"{backend}.cmd").write_text(" ".join(cmd))
+        # kept for the server log (UI, side_log, backups): without the API key
+        (CFG.LOG_DIR / f"{backend}.cmd").write_text(Sys.redact(" ".join(cmd)))
         proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=open(self.logf[backend], "w"),
                                 stderr=subprocess.STDOUT, start_new_session=True, env=env)
         self.pid[backend].write_text(str(proc.pid))
@@ -356,26 +408,62 @@ class ServerManager:
             return "\n\nTip: not enough VRAM. Use a smaller context or turn off the embedder."
         return ""
 
-    def _watch(self, p, files, ctx, gen=None):
-        backend = p["backend"]
+    def _healthy(self, backend):
         health = (f"http://127.0.0.1:{CFG.PORT}/health" if backend == "vllm"
                   else f"http://127.0.0.1:{CFG.LLAMA_PORT}/health")
-        while self.state.get("preset") and PRESETS.get(self.state["preset"]) is p and (gen is None or self.gen == gen):
-            proc = self.procs.get(backend)
-            if proc is not None and proc.poll() is not None:
-                log_tail = Sys.tail(self.logf[backend], 400)
-                # MTP is required: no silent restart without it. Show the real cause instead.
-                error = Sys.log_errors(self.logf[backend]) or "server stopped"
-                if self.state.get("mtp") and self.SPEC_ERROR.search(log_tail):
-                    error = "Failed in the MTP/drafter part (MTP is required; the server is not restarted without MTP).\n" + error
-                self.state.update(phase="failed", error=error + self.jit_logs(log_tail) + self.hint(log_tail, p))
-                self._save()
-                return
-            if Sys.http("GET", health, timeout=2)[0] == 200:
-                self.state.update(phase="ready")
-                self._save()
-                return
-            time.sleep(3)
+        return Sys.http("GET", health, timeout=2)[0] == 200
+
+    def _fail(self, p, backend, was="loading"):
+        """phase failed with the cause from the log. was: the phase before ("ready": it crashed while in use)."""
+        log_tail = Sys.tail(self.logf[backend], 400)
+        # MTP is required: no silent restart without it. Show the real cause instead.
+        error = Sys.log_errors(self.logf[backend]) or "server stopped"
+        if self.state.get("mtp") and self.SPEC_ERROR.search(log_tail):
+            error = "Failed in the MTP/drafter part (MTP is required; the server is not restarted without MTP).\n" + error
+        if was == "ready":
+            error = ("The model server stopped after it was ready (at a long context this is often the GPU running out "
+                     "of memory). Start it again, with a smaller context if it happens again.\n" + error)
+        self.state.update(phase="failed", error=error + self.jit_logs(log_tail) + self.hint(log_tail, p))
+        self._save()
+
+    def _watch(self, p, files, ctx, gen=None):
+        """Marks the server ready once it answers, then keeps watching: a crash while in use (vLLM out of memory at a
+        long context) turns the phase to failed instead of leaving it green while every request fails. A process that
+        runs but never becomes healthy is stopped after START_TIMEOUT."""
+        backend = p["backend"]
+        started = time.time()
+
+        def mine():
+            return (not self.dead and self.state.get("preset") and PRESETS.get(self.state["preset"]) is p
+                    and (gen is None or self.gen == gen))
+        while mine():
+            with self.lock:  # a stop() or a new start in between must win over what is seen here
+                if not mine():
+                    return
+                phase = self.state.get("phase")
+                if not self._alive(backend):
+                    self._fail(p, backend, phase)
+                    return
+            if phase != "ready":
+                if self._healthy(backend):
+                    with self.lock:
+                        if not mine():
+                            return
+                        self.state.update(phase="ready")
+                        self._save()
+                elif time.time() - started > self.START_TIMEOUT:
+                    with self.lock:
+                        if not mine():
+                            return
+                        last = Sys.log_errors(self.logf[backend]) or Sys.tail(self.logf[backend], 15)
+                        self.state.update(phase="failed", error=(
+                            f"The model server ran for {int(self.START_TIMEOUT // 60)} minutes without answering its "
+                            f"health check, so it was stopped. The end of its log:\n{last}"))
+                        self._save()
+                    Sys.kill_group(self.pid[backend], wait=10)
+                    self.procs.pop(backend, None)
+                    return
+            time.sleep(self.WATCH_EVERY)
 
     def stop(self, keep_embed=False):
         with self.lock:
@@ -428,4 +516,11 @@ class ServerManager:
         return Sys.http("GET", self.embed_url() + "/health", timeout=1)[0] == 200
 
 
-SERVERS = ServerManager()
+# Re-running this cell makes a new manager. The old one must let go of the proxy's port (or the new proxy fails with
+# "address in use") and stop watching; the model processes it started keep running and are adopted.
+_reg = sys.modules.setdefault("_qchat_runtime", SimpleNamespace(engines=[]))
+_old = getattr(_reg, "servers", None)
+if _old is not None:
+    _old.retire()
+SERVERS = ServerManager(adopt=_old)
+_reg.servers = SERVERS

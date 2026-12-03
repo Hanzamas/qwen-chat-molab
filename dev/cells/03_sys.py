@@ -55,13 +55,29 @@ class Sys:
             raise RuntimeError(f"GET {url} -> {status}: {text[:300]}")
         return json.loads(text)
 
+    # The server's API key on a command line or in a server's own argument dump (vLLM logs "'api_key': ['...']"),
+    # and bearer tokens: logs and command lines are shown in the UI, kept in side_log and backed up.
+    SECRET = re.compile(r"""(--api[-_]key(?:[ \t]+|=)['"\\]*|\bapi[-_]key['"\\]*[ \t]*[:=][ \t]*\[?[ \t]*['"\\]*|"""
+                        r"""\bBearer[ \t]+)(?!redacted)([^\s'"\\,\[\])]{8,})""", re.I)
+
+    @staticmethod
+    def redact(text):
+        """Text with the API key and the Hugging Face token taken out (they live only in this kernel's memory).
+        Also keys of earlier runs, by where they stand (after --api-key, api_key=, Bearer). Safe to run twice."""
+        text = str(text or "")
+        for secret in (CFG.API_KEY, os.environ.get("HF_TOKEN", "")):
+            if secret and len(secret) >= 8:
+                text = text.replace(secret, "[redacted]")
+        text = re.sub(r"\bhf_[A-Za-z0-9]{20,}", "hf_[redacted]", text)
+        return Sys.SECRET.sub(lambda m: m.group(1) + "[redacted]", text)
+
     @staticmethod
     def tail(path, n=30, max_bytes=65536):
         try:
             with open(path, "rb") as f:
                 f.seek(0, os.SEEK_END)
                 f.seek(max(0, f.tell() - max_bytes))
-                return "\n".join(f.read().decode("utf-8", "replace").splitlines()[-n:])
+                return Sys.redact("\n".join(f.read().decode("utf-8", "replace").splitlines()[-n:]))
         except FileNotFoundError:
             return "(no log yet)"
 

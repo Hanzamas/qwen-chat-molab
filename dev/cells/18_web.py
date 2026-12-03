@@ -1,9 +1,15 @@
 import asyncio as _asyncio
+import ipaddress as _ipaddress
 import queue as _queue
+import socket as _wsocket
 
 
 class _FreshThread(Exception):
     """The browser thread can no longer start Playwright; run the job again on a new thread."""
+
+
+class _Blocked(Exception):
+    """A page asked for an address on this machine or its private network."""
 
 
 class WebTools:
@@ -56,6 +62,83 @@ class WebTools:
         self.last_used = 0.0
         self.camoufox_failed = (0.0, "")  # (when, error): Chromium is used for a while after Camoufox fails
         self.dead = False
+        self._hosts = {}  # host -> (checked at, refusal reason or ""): a page loads many files from one host
+
+    # ---------- where the browser may go ----------
+
+    # The model chooses the URLs (a page it read may tell it to): it must not reach this machine (the model server,
+    # the notebook), the private network, or the cloud's metadata service, directly or through a redirect.
+    HOST_TTL = 300
+
+    @staticmethod
+    def _resolve(host):
+        """Every address a host name stands for (empty when it does not resolve)."""
+        try:
+            return list(dict.fromkeys(a[4][0] for a in _wsocket.getaddrinfo(host, None, proto=_wsocket.IPPROTO_TCP)))
+        except (OSError, UnicodeError):
+            return []
+
+    @staticmethod
+    def _ip_refused(ip):
+        """Why an address is off limits, or "" for a public address."""
+        try:
+            ip = _ipaddress.ip_address(str(ip).split("%")[0])
+        except ValueError:
+            return f"not an address: {ip}"
+        inner = [ip]
+        if ip.version == 6:  # an IPv4 address inside an IPv6 one counts as that address
+            inner += [x for x in (ip.ipv4_mapped, ip.sixtofour, (ip.teredo or (None, None))[1]) if x is not None]
+        for x in inner:
+            if x.is_loopback:
+                return f"{x} is this machine"
+            if x.is_link_local:
+                return f"{x} is link-local (cloud metadata lives there)"
+            if x.is_private or x.is_reserved or x.is_unspecified or x.is_multicast or not x.is_global:
+                return f"{x} is a private or reserved address"
+        return ""
+
+    def host_refused(self, host):
+        """Why the browser may not open this host, or "". Literal addresses in any form a browser accepts
+        (127.1, 0x7f000001, 2130706433, [::ffff:127.0.0.1]) and every address the name resolves to are checked."""
+        host = str(host or "").strip().strip("[]").rstrip(".").lower()
+        if not host:
+            return "no host"
+        now = time.time()
+        hit = self._hosts.get(host)
+        if hit and now - hit[0] < self.HOST_TTL:
+            return hit[1]
+        if host == "localhost" or host.endswith((".localhost", ".local", ".internal")):
+            why = f"{host} is a local name"
+        else:
+            try:
+                addrs = [str(_ipaddress.ip_address(host))]
+            except ValueError:
+                try:
+                    addrs = [_wsocket.inet_ntoa(_wsocket.inet_aton(host))]  # short, hex, octal and decimal IPv4 forms
+                except (OSError, UnicodeError):
+                    addrs = self._resolve(host)
+            why = next((w for w in map(self._ip_refused, addrs) if w), "") if addrs else f"{host} does not resolve"
+        if len(self._hosts) > 2000:
+            self._hosts.clear()
+        self._hosts[host] = (now, why)
+        return why
+
+    def url_refused(self, url):
+        """Why the browser may not open this URL, or "". Only http(s) to public hosts; data:/blob:/about: are fine for
+        the files a page loads (they never leave the browser)."""
+        try:
+            u = urllib.parse.urlsplit(str(url or ""))
+        except ValueError:
+            return "not a URL"
+        scheme = u.scheme.lower()
+        if scheme in ("data", "blob", "about"):
+            return ""
+        if scheme not in ("http", "https"):
+            return f"{scheme or 'no'} scheme is not allowed"
+        try:
+            return self.host_refused(u.hostname)
+        except ValueError:
+            return "not a URL"
 
     def shutdown(self):
         """A newer WebTools took over (the cell ran again): close the browser and end the worker."""
@@ -224,19 +307,56 @@ class WebTools:
     def visit(self, url, max_chars=15000, screenshot=False):
         if not re.match(r"^https?://", url or ""):
             return json.dumps({"error": "URL harus diawali http:// atau https://"}), None
+        why = self.url_refused(url)
+        if why:
+            return json.dumps({"error": f"refused: {why}. Only public web pages can be opened."}), None
+        blocked = []
+
+        def guard(route, request):
+            # every request of the page (the page itself, its frames and files, scripts' fetches): none may reach a
+            # local or private address. A redirect is checked below, from the response's chain.
+            why = self.url_refused(request.url)
+            if why:
+                blocked.append(why)
+                route.abort("blockedbyclient")
+            else:
+                route.continue_()
 
         def job():
             page = self._open()
-            resp = page.goto(url, wait_until="domcontentloaded", timeout=45000)
-            page.wait_for_timeout(1500)
-            text = page.evaluate("() => document.body ? document.body.innerText : ''")
-            shot = page.screenshot(type="jpeg", quality=70) if screenshot else None
-            return page.url, page.title(), resp.status if resp else None, text, shot
+            page.route("**/*", guard)
+            try:
+                resp = page.goto(url, wait_until="domcontentloaded", timeout=45000)
+                hops, req = [], resp.request if resp else None
+                while req is not None and len(hops) < 30:
+                    hops.append(req.url)
+                    req = req.redirected_from
+                why = next((w for w in map(self.url_refused, hops + [page.url]) if w), "")
+                if why:
+                    page.goto("about:blank")
+                    return _Blocked(f"the page redirected to a refused address: {why}")
+                page.wait_for_timeout(1500)
+                why = self.url_refused(page.url)
+                if why:  # a script moved the page on
+                    page.goto("about:blank")
+                    return _Blocked(f"the page moved to a refused address: {why}")
+                text = page.evaluate("() => document.body ? document.body.innerText : ''")
+                shot = page.screenshot(type="jpeg", quality=70) if screenshot else None
+                return page.url, page.title(), resp.status if resp else None, text, shot
+            finally:
+                try:
+                    page.unroute("**/*", guard)
+                except Exception:
+                    pass
 
         try:
-            final_url, title, status, text, shot = self._run(job, timeout=90)
+            got = self._run(job, timeout=90)
+            if isinstance(got, _Blocked):  # returned, not raised: the browser stays open
+                return json.dumps({"error": f"refused: {got}. Only public web pages can be opened."}), None
+            final_url, title, status, text, shot = got
         except Exception as e:
-            return json.dumps({"error": f"{type(e).__name__}: {str(e)[:200]}"}), None
+            note = f" (refused: {blocked[0]})" if blocked else ""
+            return json.dumps({"error": f"{type(e).__name__}: {str(e)[:200]}{note}"}), None
         text = re.sub(r"\n\s*\n\s*\n+", "\n\n", text or "").strip()
         limit = max(1000, min(int(max_chars), 60000))
         out = {"url": final_url, "status": status, "title": title, "text": text[:limit], "truncated": len(text) > limit}
@@ -244,8 +364,13 @@ class WebTools:
             out["screenshot"] = "attached as an image"
         return json.dumps(out, ensure_ascii=False), shot
 
-    @staticmethod
-    def _wiki(lang, params):
+    WIKI_LANG = re.compile(r"[a-z-]{2,12}")
+
+    @classmethod
+    def _wiki(cls, lang, params):
+        # the language goes into the host name: only a language code may get there ("x.evil.com#" may not)
+        if not isinstance(lang, str) or not cls.WIKI_LANG.fullmatch(lang):
+            raise ValueError(f"not a Wikipedia language code: {str(lang)[:40]!r}")
         url = f"https://{lang}.wikipedia.org/w/api.php?" + urllib.parse.urlencode({**params, "format": "json", "formatversion": 2})
         return Sys.get_json(url, timeout=20)
 

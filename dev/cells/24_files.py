@@ -18,6 +18,19 @@ class Files:
 
     IMAGE_OK = ("image/png", "image/jpeg", "image/jpg", "image/webp", "image/gif")
 
+    @classmethod
+    def _upto(cls, parts):
+        """Text of the pieces a reader yields, read only until it is past MAX_TEXT: a huge sheet or PDF is not read
+        into memory in full just to be cut afterwards (the block is cut at MAX_TEXT and marked as cut)."""
+        out, n = [], 0
+        for p in parts:
+            p = "" if p is None else str(p)
+            out.append(p)
+            n += len(p) + 1
+            if n > cls.MAX_TEXT:
+                break
+        return "\n".join(out)
+
     @staticmethod
     def _text(data):
         if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
@@ -67,8 +80,8 @@ class Files:
                 elif ext == "pdf" or mime == "application/pdf":
                     pypdf = cls._mod("pypdf", "pypdf")
                     reader = pypdf.PdfReader(io.BytesIO(data))
-                    texts.append((name, "\n\n".join(f"--- halaman {i + 1} ---\n{p.extract_text() or ''}"
-                                                    for i, p in enumerate(reader.pages))))
+                    texts.append((name, cls._upto(f"--- halaman {i + 1} ---\n{p.extract_text() or ''}\n"
+                                                  for i, p in enumerate(reader.pages))))
                     fitz = cls._mod("fitz", "pymupdf")
                     doc = fitz.open(stream=data, filetype="pdf")
                     for i, page in enumerate(doc):
@@ -80,36 +93,45 @@ class Files:
                 elif ext == "docx":
                     docx = cls._mod("docx", "python-docx")
                     d = docx.Document(io.BytesIO(data))
-                    parts = [p.text for p in d.paragraphs]
-                    for t in d.tables:
-                        parts += [" | ".join(c.text for c in row.cells) for row in t.rows]
-                    texts.append((name, "\n".join(parts)))
+
+                    def docx_parts():
+                        yield from (p.text for p in d.paragraphs)
+                        for t in d.tables:
+                            yield from (" | ".join(c.text for c in row.cells) for row in t.rows)
+                    texts.append((name, cls._upto(docx_parts())))
                 elif ext in ("xlsx", "xlsm"):
                     openpyxl = cls._mod("openpyxl", "openpyxl")
                     wb = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
-                    out = []
-                    for ws in wb.worksheets:
-                        out.append(f"--- sheet {ws.title} ---")
-                        out += [",".join("" if v is None else str(v) for v in row) for row in ws.iter_rows(values_only=True)]
-                    texts.append((name, "\n".join(out)))
+
+                    def sheet_rows():  # read_only streams the rows: only those before the cap are read
+                        for ws in wb.worksheets:
+                            yield f"--- sheet {ws.title} ---"
+                            yield from (",".join("" if v is None else str(v) for v in row)
+                                        for row in ws.iter_rows(values_only=True))
+                    try:
+                        texts.append((name, cls._upto(sheet_rows())))
+                    finally:
+                        if hasattr(wb, "close"):
+                            wb.close()
                 elif ext == "pptx":
                     pptx = cls._mod("pptx", "python-pptx")
                     prs = pptx.Presentation(io.BytesIO(data))
-                    out = []
-                    for i, slide in enumerate(prs.slides, 1):
-                        out.append(f"--- slide {i} ---")
-                        out += [sh.text_frame.text for sh in slide.shapes if sh.has_text_frame]
-                    texts.append((name, "\n".join(out)))
+
+                    def slide_parts():
+                        for i, slide in enumerate(prs.slides, 1):
+                            yield f"--- slide {i} ---"
+                            yield from (sh.text_frame.text for sh in slide.shapes if sh.has_text_frame)
+                    texts.append((name, cls._upto(slide_parts())))
                 elif ext == "zip":
-                    out = []
-                    with zipfile.ZipFile(io.BytesIO(data)) as z:
+                    def zip_parts(z):
                         for info in z.infolist()[:200]:
-                            out.append(f"- {info.filename} ({info.file_size} byte)")
+                            yield f"- {info.filename} ({info.file_size} byte)"
                             if not info.is_dir() and info.file_size < 200_000:
                                 t = cls._text(z.read(info))
                                 if t:
-                                    out.append(f"```\n{t[:20000]}\n```")
-                    texts.append((name, "\n".join(out)))
+                                    yield f"```\n{t[:20000]}\n```"
+                    with zipfile.ZipFile(io.BytesIO(data)) as z:
+                        texts.append((name, cls._upto(zip_parts(z))))
                 else:
                     t = cls._text(data)
                     if t is None:

@@ -157,3 +157,15 @@ def thinking_kwargs(preset, level):
     if level == "off":
         return {"enable_thinking": False, "preserve_thinking": True}
     return {"enable_thinking": True, "reasoning_effort": level, "preserve_thinking": True}
+
+
+THINKING_BUDGET = 4000  # tokens of reasoning a model that cannot turn thinking off spends before a short JSON answer
+
+
+def thinking_budget(preset, level="off"):
+    """Tokens to add to max_tokens of a request that asks for `level`. A preset without "off" (Build2) still thinks
+    when asked for off, and its reasoning counts against max_tokens: a tight budget (500 for a few meanings) would end
+    inside the reasoning and leave the answer empty."""
+    if level == "off" and "off" not in preset["thinking"]:
+        return THINKING_BUDGET
+    return 0
