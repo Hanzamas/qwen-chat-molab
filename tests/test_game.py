@@ -83,7 +83,7 @@ QUEST = {"title": "Order a coffee", "goal": "Order a coffee at the counter in Ge
 
 def test_reader_levels_bands_set_and_adjust(engine, nb, learner):
     assert learner.reader("de") == {"lang": "de", "value": 5.0, "band": "A0", "next_band": "A1", "progress": 0.5,
-                                    "label": "A0 Starter"}
+                                    "label": "A0 Starter", "stars": 2, "full": False, "unlocked": "A0", "cap": 10.0}
     assert learner.reader("en")["band"] == "B1" and learner.reader("en")["value"] == 55.0
     R = nb["Reader"]
     assert [R.band(v)[0] for v in (0, 10, 10.1, 25, 45, 65, 85, 86, 100)] == \
@@ -108,7 +108,7 @@ def test_reader_levels_bands_set_and_adjust(engine, nb, learner):
 def test_gains_level_up_and_the_skills_view(engine, nb, fake, learner):
     chat = _german_story(nb, engine, game=True)
     learner.reader_set("de", 9.9)
-    assert learner._gain(chat, "de", 0.5, "test") == pytest.approx(0.5)
+    assert learner._gain(chat, "de", 0.5, "test", earned=False) == pytest.approx(0.5)  # play alone stops at the bar's top
     assert ("level_up" in _types(learner)) and (chat, {"type": "level_up", "lang": "de", "band": "A1"}) in learner.events
     assert any(ev["type"] == "badge" and ev["id"] == "band_A1" for _, ev in learner.events)
     xp = next(ev for _, ev in learner.events if ev["type"] == "xp")
@@ -473,11 +473,11 @@ def test_boss_ready_score_pass_and_fail(engine, nb, fake, learner):
     S = nb["STORE"]
     learner.reader_set("de", 12)
     st = learner.boss_status("de")
-    assert st == {"ready": False, "next_at": None, "points": 0.0, "points_needed": 5.0}
+    assert st == {"ready": False, "next_at": None, "full": False, "stars": 0, "band": "A1", "next_band": "A2"}
     with pytest.raises(nb["LearnError"]):
         learner.boss(chat)
-    learner._gain(chat, "de", 5, "test")  # 17: still A1, five points earned
-    assert learner.boss_status("de")["ready"]
+    learner._gain(chat, "de", 20, "test")  # the bar fills up to 25 (the top of A1), no further
+    assert _value(learner) == 25.0 and learner.boss_status("de")["ready"]
     _reply(nb, chat, "Frau Weber waves goodbye and leaves the classroom.")
     n = len(fake["log"])
     _answer(fake, {**BOSS, "questions": BOSS["questions"][:2]})  # too few questions: asked again
@@ -496,19 +496,16 @@ def test_boss_ready_score_pass_and_fail(engine, nb, fake, learner):
     res = learner.boss_check(b["id"], [q["answer"] for q in b["questions"]], "Ja, bis morgen!")
     assert res["score"] == 100 and res["passed"] and res["right"] == [True, True, True] and res["reply_fix"]["ok"]
     assert res["band_before"] == "A1" and res["band_after"] == "A2"
-    assert _value(learner) == pytest.approx(25.1)  # +5, and at least the start of the next band
+    assert _value(learner) == pytest.approx(30.1)  # the start of the next band, then +5 inside it
     assert {"boss_passed", "level_up"} <= set(_types(learner))
     assert any(ev.get("id") == "first_boss" for _, ev in learner.events)
     with pytest.raises(nb["LearnError"]):
         learner.boss_check(b["id"], [0, 0, 0], "")  # once only
     st = learner.boss_status("de")
-    assert not st["ready"] and st["next_at"] == pytest.approx(time.time() + 7 * 86400, abs=60) and st["points"] == 0
-    # a week later and five more points: ready again; a failed try costs nothing and comes back in two days
-    data = S.meta_get("learn_boss")
-    data["de"]["last"] -= 8 * 86400
-    S.meta_set("learn_boss", data)
-    learner._gain(chat, "de", 5, "test")
-    assert learner.boss_status("de")["ready"]
+    assert not st["ready"] and st["next_at"] is None and not st["full"] and st["band"] == "A2"
+    # the A2 bar full: ready again; a failed try costs nothing and comes back a day later
+    learner._gain(chat, "de", 30, "test")
+    assert _value(learner) == 45.0 and learner.boss_status("de")["ready"]
     _answer(fake, BOSS)
     b = learner.boss(chat)
     value = _value(learner)
@@ -518,7 +515,7 @@ def test_boss_ready_score_pass_and_fail(engine, nb, fake, learner):
                    "band_after": "A2"}
     assert _value(learner) == value
     st = learner.boss_status("de")
-    assert not st["ready"] and st["next_at"] == pytest.approx(time.time() + 2 * 86400, abs=60)
+    assert not st["ready"] and st["full"] and st["next_at"] == pytest.approx(time.time() + 86400, abs=60)
 
 
 # ---------- 8. badges, 9. the whole picture ----------

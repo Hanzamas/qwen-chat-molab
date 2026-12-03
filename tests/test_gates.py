@@ -259,11 +259,11 @@ def test_boss_dispute_rescores_once_per_question_and_passes(engine, nb, fake, le
     r = learner.boss_dispute(b["id"], 2)
     assert r["score"] == 70 and r["passed"] and r["band_before"] == "A1" and r["band_after"] == "A2"
     assert r["disputed"] == [0, 1, 2] and "boss_passed" in [ev["type"] for _, ev in learner.events]
-    assert _value(learner) == pytest.approx(25.1)
+    assert _value(learner) == pytest.approx(30.1)  # the start of A2, then +5
     hist = S.meta_get("learn_boss")["de"]["history"][-1]
     assert hist["id"] == b["id"] and hist["score"] == 70 and hist["passed"] and hist["disputed"]
     st = learner.boss_status("de")
-    assert not st["ready"] and st["next_at"] == pytest.approx(time.time() + 7 * 86400, abs=60)
+    assert not st["ready"] and st["next_at"] is None and st["band"] == "A2" and not st["full"]
     bad = S.meta_get("learn_bad")
     assert [x["kind"] for x in bad] == ["boss_answer"] * 3 and bad[0]["text"].startswith(b["questions"][0]["q"])
     assert _gates(nb)["boss_dispute"] == 3

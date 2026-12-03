@@ -554,8 +554,11 @@ class Lang:
 class Reader:
     """The READER's level per language: the person at the screen, not their story character (Lang is the character's
     level and still decides what the character understands). Global, not per story: meta learn_reader =
-    {lang: {"value": 0-100, "set_at": ts, "earned": points from play, "history": [[ts, value, reason], ...]}}.
-    In game mode (chat setting learn_game) the reader's band sizes the target-language lines the story writes."""
+    {lang: {"value": 0-100, "set_at": ts, "earned": points from play, "unlocked": band index reached (by a boss, by
+    hand or by "Too easy"), "ready_for": band index whose boss_ready was celebrated, "history": [[ts, value, reason],
+    ...]}}. Points earned in play fill the bar only up to the top of the unlocked band: the next band is earned by
+    beating the boss. In game mode (chat setting learn_game) the reader's band sizes the target-language lines the
+    story writes."""
 
     KEY = "learn_reader"
     # (up to this value, band, friendly name)
@@ -576,6 +579,18 @@ class Reader:
         if s.get("learn_game") is not None:
             return bool(s.get("learn_game"))
         return (c or {}).get("kind") in ("rp", "group") and bool(Lang.code((c or {}).get("cards")))
+
+    @classmethod
+    def en_on(cls, c):
+        """The English track of game mode (chat setting learn_game_en): English gets its own level, quests and boss
+        beside the story's language. By default on in game mode when the story's language is not English."""
+        if not cls.game_on(c):
+            return False
+        code = Lang.code((c or {}).get("cards"))
+        if not code or code == "en":
+            return False
+        s = (c or {}).get("settings") or {}
+        return True if s.get("learn_game_en") is None else bool(s.get("learn_game_en"))
 
     @classmethod
     def default(cls, lang):
@@ -614,17 +629,39 @@ class Reader:
             return cls.default(lang)
 
     @classmethod
-    def info(cls, lang, value):
+    def unlocked_of(cls, row, value):
+        """The highest band index reached (row "unlocked"); a row from before bands were earned gets its value's band,
+        so no one is moved down."""
+        u = (row or {}).get("unlocked") if isinstance(row, dict) else None
+        if isinstance(u, (int, float)) and not isinstance(u, bool) and 0 <= int(u) < len(cls.BANDS):
+            return int(u)
+        return cls.band(value)[1]
+
+    @classmethod
+    def cap(cls, value, unlocked):
+        """How high points earned in play can take the value: the top of the higher of its band and the unlocked one."""
+        return float(cls.BANDS[max(cls.band(value)[1], int(unlocked))][0])
+
+    @classmethod
+    def info(cls, lang, value, unlocked=None):
+        """{"lang", "value", "band", "next_band", "progress" (0..1 within the band), "label", "stars" (0-5: 5 is a full
+        bar), "full" (the value is at the cap: the boss is next), "unlocked" (band name), "cap"}."""
         name, i, lo, hi = cls.band(value)
         nxt = cls.BANDS[i + 1][1] if i + 1 < len(cls.BANDS) else None
-        progress = 1.0 if not nxt else max(0.0, min(1.0, (value - lo) / max(1e-9, hi - lo)))
+        progress = max(0.0, min(1.0, (value - lo) / max(1e-9, hi - lo)))
+        unl = i if unlocked is None else max(0, min(len(cls.BANDS) - 1, int(unlocked)))
+        cap = cls.cap(value, unl)
+        full = value >= cap - 1e-6
+        stars = 5 if full else min(4, int(progress * 5 + 1e-6))
         return {"lang": lang, "value": round(value, 2), "band": name, "next_band": nxt, "progress": round(progress, 3),
-                "label": f"{name} {cls.BANDS[i][2]}"}
+                "label": f"{name} {cls.BANDS[i][2]}", "stars": stars, "full": full, "unlocked": cls.BANDS[unl][1],
+                "cap": cap}
 
     @classmethod
     def get(cls, store, lang):
-        """{"lang", "value", "band", "next_band", "progress" (0..1 within the band), "label"}."""
-        return cls.info(lang, cls.value(store, lang))
+        """Reader.info of the stored value and unlocked band."""
+        v = cls.value(store, lang)
+        return cls.info(lang, v, cls.unlocked_of(cls.raw(store).get(lang), v))
 
     @classmethod
     def rule(cls, band, label, narr, code):

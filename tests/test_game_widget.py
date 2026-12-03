@@ -141,10 +141,10 @@ def test_quest_and_boss_answer_from_the_reader_lane(app, engine, nb, fake, learn
     assert a["data"]["template"] and a["data"]["title"] == "Use a phrase" and a["chat_id"] == chat
     a = _run(app, auxes, "quest_skip", 13, "game", qid=q["id"])
     assert [x["title"] for x in a["data"]["quests"]["active"]] == ["Use a phrase"]
-    # the boss: not ready yet, then ready after five points
+    # the boss: not ready yet, then ready when the bar is full
     a = _run(app, auxes, "boss", 14)
     assert "isn't ready" in a["data"]["error"]
-    learner._gain(chat, "de", 5, "test")
+    learner._gain(chat, "de", 13, "test")
     _answer(fake, BOSS)
     boss_rules(fake)
     a = _run(app, auxes, "boss", 15)
@@ -195,7 +195,7 @@ def test_game_events_go_to_the_page_with_a_fresh_panel(app, engine, nb, learner,
     chat = _german_story(nb, engine, game=True)
     app.w.chat = {"id": chat}
     learner.reader_set("de", 9)
-    learner._gain(chat, "de", 2, "own words")  # 11: A1
+    learner._gain(chat, "de", 2, "boss", earned=False)  # 11: A1 (points from play alone stop at the top of A0)
     evs = [a for a in auxes if a["kind"] == "game_event"]
     assert [a["data"]["type"] for a in evs] == ["xp", "level_up", "badge"]
     assert all(a["chat_id"] == chat and a["req"] is None for a in evs)
@@ -220,6 +220,24 @@ def test_game_events_go_to_the_page_with_a_fresh_panel(app, engine, nb, learner,
     auxes.clear()
     learner._badge(chat, "first_boss")
     assert [a["kind"] for a in auxes] == ["game_event"]
+
+
+def test_star_and_boss_ready_go_to_the_page(app, engine, nb, learner, auxes):
+    chat = _german_story(nb, engine, game=True)
+    app.w.chat = {"id": chat}
+    learner.reader_set("de", 20)
+    auxes.clear()
+    learner._gain(chat, "de", 10, "quest")  # the A1 bar fills: a fifth star and the boss
+    evs = [a["data"] for a in auxes if a["kind"] == "game_event"]
+    assert [e["type"] for e in evs] == ["xp", "star", "boss_ready"]
+    assert evs[1] == {"type": "star", "lang": "de", "band": "A1", "stars": 5}
+    assert evs[2] == {"type": "boss_ready", "lang": "de", "band": "A1", "next_band": "A2"}
+    panel = [a for a in auxes if a["kind"] == "game"][-1]["data"]
+    assert panel["reader"]["full"] and panel["reader"]["stars"] == 5 and panel["boss"]["ready"]
+    assert panel["boss"]["band"] == "A1" and panel["boss"]["next_band"] == "A2"
+    auxes.clear()
+    learner._gain(chat, "de", 1, "own words")  # full: nothing to tell
+    assert not [a for a in auxes if a["kind"] == "game_event"]
 
 
 def test_select_sends_the_game_panel_when_game_mode_is_on(app, engine, nb, auxes):

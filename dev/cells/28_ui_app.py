@@ -1838,7 +1838,7 @@ function render({ model, el }) {
 
   // ---------- game mode (chat setting learn_game): play, never school ----------
   // The reader's level (a band per language), quests the story offers, phrase chips sized to the band, the words
-  // collected with a rarity, the daily five, a weekly boss (a voicemail) and badges. Celebrations are small and pass by
+  // collected with a rarity, the daily five, a boss (a voicemail) that opens the next band when the bar is full, and badges. Celebrations are small and pass by
   // on their own: they never take focus or block typing. Everything the model or a card wrote is escaped.
   const BANDS = [["A0", 0, 10], ["A1", 10, 25], ["A2", 25, 45], ["B1", 45, 65], ["B2", 65, 85], ["C1", 85, 100]];
   const BAND_NAMES = { A0: "Starter", A1: "Beginner", A2: "Explorer", B1: "Talker", B2: "Storyteller", C1: "Native-like" };
@@ -1951,9 +1951,17 @@ function render({ model, el }) {
         break; }
       case "badge": cheer("qr-cheer-badge", `Badge: ${ev.title || ""}`, ev.desc || "", "trophy"); break;
       case "boss_passed": cheer("qr-cheer-boss", "Boss beaten!", `${Number(ev.score) || 0}/100${ev.band ? ` · ${L ? `${L} ` : ""}${ev.band}` : ""}`, "trophy", true); break;
+      case "star": { const n = Math.max(0, Math.min(5, Number(ev.stars) || 0));
+        cheer("qr-cheer-star", n >= 5 ? "Five stars!" : `Star ${n} of 5`, `${L ? `${L} ` : ""}${ev.band || ""}${n >= 5 ? ": the bar is full." : ". Keep going!"}`, "star"); break; }
+      case "boss_ready": cheer("qr-cheer-boss", "Boss unlocked!", `Your ${L || "level"} bar is full. Beat the boss in Play to reach ${ev.next_band || "the next level"}.`, "phone", true); break;
       case "xp":
         xpFloat(ev.gain);
-        if (ev.reader && state.game && (!ev.lang || ev.lang === state.game.lang)) { state.game.reader = ev.reader; renderPlay(); }
+        if (ev.reader && state.game) {
+          const lang = ev.lang || state.game.lang;
+          if (lang === state.game.lang) state.game.reader = ev.reader;
+          if (state.game.readers && typeof state.game.readers === "object") state.game.readers[lang] = ev.reader;
+          renderPlay();
+        }
         break;
       default: break;
     }
@@ -1966,19 +1974,47 @@ function render({ model, el }) {
     const h = Math.ceil(s / 3600);
     return h < 24 ? `in ${h} ${h === 1 ? "hour" : "hours"}` : `in ${Math.ceil(h / 24)} ${Math.ceil(h / 24) === 1 ? "day" : "days"}`;
   };
-  function readerHTML(g) {
-    const r = g.reader || {}, L = LANG_NAMES[g.lang] || "German", p = pct(r.progress), band = r.band || "A0";
-    const val = Number(r.value) || 0;
-    return `<div class="qr-gcard qr-reader">
-      <div class="qr-reader-top"><span class="qr-band" aria-hidden="true">${esc(band)}</span>
-        <div class="qr-reader-name"><b>${esc(BAND_NAMES[band] || r.label || band)}</b><span class="qr-muted">Your ${esc(L)} · ${r.next_band ? `${p}% of the way to ${esc(r.next_band)}` : "top level"}</span></div></div>
-      <div class="qr-sbar qr-reader-bar" role="progressbar" aria-label="Your ${esc(L)} level ${esc(band)}: progress to ${esc(r.next_band || "the top")}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${p}"><i style="width:${p}%"></i></div>
-      <div class="qr-row qr-wrap qr-reader-ctl"><label class="qr-inline">My level<select class="qr-reader-sel" aria-label="My ${esc(L)} level">${BANDS.map(([b, lo, hi]) =>
-        `<option value="${(lo + hi) / 2}" ${b === band ? "selected" : ""}>${b} ${BAND_NAMES[b]}</option>`).join("")}</select></label>
-        <button type="button" class="qr-btn qr-sm" data-act="g-adjust" data-dir="easier" aria-label="Too hard: simpler ${esc(L)} from the next reply">Too hard</button>
-        <button type="button" class="qr-btn qr-sm" data-act="g-adjust" data-dir="harder" aria-label="Too easy: a bit more ${esc(L)} from the next reply">Too easy</button></div>
-      <div class="qr-help">The story sizes the ${esc(L)} you read to this level (${Math.round(val)}/100). Your own ${esc(L)} words move it up.</div></div>`;
+  // one card per language the game levels: band, five stars, the bar, the boss when the bar is full, the level by hand
+  const CARD_NAMES = { de: "Deutsch", en: "English" };
+  const starsHTML = (n) => { const k = Math.max(0, Math.min(5, Math.round(Number(n) || 0)));
+    return `<span class="qr-stars" role="img" aria-label="${k} of 5 stars">${[0, 1, 2, 3, 4].map((i) => `<span class="qr-star${i < k ? " on" : ""}">${icon("star")}</span>`).join("")}</span>`; };
+  function gameLangs(g) {
+    const ls = [g.lang === "en" ? "en" : "de"];
+    if (g.en_on && ls[0] !== "en") ls.push("en");
+    return ls;
   }
+  const readerOf = (g, lang) => ((g.readers || {})[lang]) || (lang === g.lang ? g.reader : null) || {};
+  const bossOf = (g, lang) => ((g.bosses || {})[lang]) || (lang === g.lang ? g.boss : null) || {};
+  function bossLineHTML(b, r, lang) {
+    const L = LANG_NAMES[lang] || "German", when = b.next_at ? daysFrom(b.next_at) : "";
+    const wait = state.bossWait && state.bossLang === lang;
+    const start = `<div class="qr-row"><button type="button" class="qr-btn qr-sm qr-primary" data-act="boss-start" data-lang="${lang}" ${state.bossWait ? "disabled" : ""}
+      aria-label="Start the ${esc(L)} boss">${icon("play")}${wait ? "Recording the voicemail…" : "Start"}</button></div>`;
+    let body;
+    if (b.ready && b.next_band) body = `<span>Bar full: beat the boss to reach ${esc(b.next_band)}</span>`;
+    else if (b.ready) body = "<span>A practice voicemail is waiting.</span>";
+    else if (b.full && b.next_band) body = `<span class="qr-muted">Bar full. The boss is back ${esc(when || "soon")}.</span>`;
+    else if (!b.next_band && !r.next_band) body = `<span class="qr-muted">Top level. The next practice voicemail comes ${esc(when || "soon")}.</span>`;
+    else body = `<span class="qr-muted">Fill the bar to meet the boss for ${esc(b.next_band || r.next_band || "")}.</span>`;
+    return `<div class="qr-gboss" data-lang="${lang}"><div class="qr-gboss-l">${icon("phone")}${body}${b.ready ? '<span class="qr-badge qr-ready">Ready</span>' : ""}</div>${b.ready ? start : ""}</div>`;
+  }
+  function readerCardHTML(g, lang) {
+    const r = readerOf(g, lang), b = bossOf(g, lang), L = LANG_NAMES[lang] || "German", p = pct(r.progress), band = r.band || "A0";
+    const val = Number(r.value) || 0;
+    return `<div class="qr-gcard qr-reader${r.full ? " full" : ""}" data-lang="${lang}">
+      <div class="qr-reader-top"><span class="qr-band" aria-hidden="true">${esc(band)}</span>
+        <div class="qr-reader-name"><b>${esc(CARD_NAMES[lang] || L)} <span class="qr-muted">${esc(BAND_NAMES[band] || r.label || band)}</span></b>
+          <span class="qr-muted">${r.next_band ? (r.full ? `Bar full · next: ${esc(r.next_band)}` : `${p}% of the way to ${esc(r.next_band)}`) : "top level"}</span></div></div>
+      ${starsHTML(r.stars)}
+      <div class="qr-sbar qr-reader-bar" role="progressbar" aria-label="Your ${esc(L)} level ${esc(band)}: progress to ${esc(r.next_band || "the top")}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${p}"><i style="width:${p}%"></i></div>
+      ${bossLineHTML(b, r, lang)}
+      <div class="qr-row qr-wrap qr-reader-ctl"><label class="qr-inline">My level<select class="qr-reader-sel" data-lang="${lang}" aria-label="My ${esc(L)} level">${BANDS.map(([bb, lo, hi]) =>
+        `<option value="${(lo + hi) / 2}" ${bb === band ? "selected" : ""}>${bb} ${BAND_NAMES[bb]}</option>`).join("")}</select></label>
+        <button type="button" class="qr-btn qr-sm" data-act="g-adjust" data-dir="easier" data-lang="${lang}" aria-label="Too hard: simpler ${esc(L)} from the next reply">Too hard</button>
+        <button type="button" class="qr-btn qr-sm" data-act="g-adjust" data-dir="harder" data-lang="${lang}" aria-label="Too easy: a bit more ${esc(L)} from the next reply">Too easy</button></div>
+      <div class="qr-help">${Math.round(val)}/100. Your own ${esc(L)} fills the bar; a full bar brings the boss, and beating it opens the next level.</div></div>`;
+  }
+  const readersHTML = (g) => `<div class="qr-readers">${gameLangs(g).map((l) => readerCardHTML(g, l)).join("")}</div>`;
   // "Bad quest": the quest makes no sense or does not fit; it goes and a new one comes at once
   const questBadBtn = (q) => `<button type="button" class="qr-btn qr-sm qr-quest-bad" data-act="quest-bad" data-qid="${esc(q.id)}" ${state.questWait ? "disabled" : ""}
     title="This quest makes no sense or does not fit: get another one" aria-label="Bad quest: ${esc(q.title)}. Get another one">Bad quest</button>`;
@@ -2030,22 +2066,6 @@ function render({ model, el }) {
       ${done.length ? `<details class="qr-gdone" data-key="g-done" ${state.open.has("g-done") ? "open" : ""}><summary>Done lately</summary>${done.map((q) =>
         `<div class="qr-gdone-row">${icon("check")}<span><b>${esc(q.title)}</b>${q.why ? `<small>${esc(q.why)}</small>` : ""}</span></div>`).join("")}</details>` : ""}</div>`;
   }
-  function bossCardHTML(g) {
-    const b = g.boss || {}, need = Number(b.points_needed) || 5, have = Math.max(0, Number(b.points) || 0);
-    const when = b.next_at ? daysFrom(b.next_at) : "";
-    const left = Math.max(0, need - have);
-    let body;
-    if (b.ready) body = `<div>A voicemail is waiting for you. Listen, answer three questions and reply.</div>
-      <div class="qr-row"><button type="button" class="qr-btn qr-sm qr-primary" data-act="boss-start" ${state.bossWait ? "disabled" : ""}>${icon("play")}${state.bossWait ? "Recording the voicemail…" : "Start"}</button></div>`;
-    else {
-      const parts = [];
-      if (when) parts.push(`comes ${when}`);
-      if (left > 0) parts.push(`${left.toFixed(1)} more ${left === 1 ? "point" : "points"} from playing`);
-      body = `<div class="qr-muted">The next voicemail ${parts.join(" and ") || "comes soon"}.</div>
-        <div class="qr-sbar qr-boss-bar" role="progressbar" aria-label="Points toward the boss" aria-valuemin="0" aria-valuemax="${need}" aria-valuenow="${Math.min(need, have).toFixed(1)}"><i style="width:${Math.round(100 * Math.min(1, have / need))}%"></i></div>`;
-    }
-    return `<div class="qr-gcard qr-gboss"><div class="qr-gsec-h">${icon("phone")}<b>Weekly boss</b>${b.ready ? '<span class="qr-badge qr-ready">Ready</span>' : ""}</div>${body}</div>`;
-  }
   function dailyHTML(g) {
     const info = g.daily || {}, D = state.daily;
     let body;
@@ -2089,8 +2109,8 @@ function render({ model, el }) {
     const c = get("chat"), g = state.game && state.game.chat_id === c.id ? state.game : null;
     const h = (on) => `<h4>${icon("gamepad")}Play <span class="qr-play-sw">${gameSwitch(on)}</span></h4>`;
     if (!g) return `${h(false)}<div class="qr-muted">Loading…</div>`;
-    if (!g.on) return `${h(false)}<div class="qr-muted">Game mode turns the story into play: German sized to your level, quests, phrases to try, a word collection and a weekly boss. No penalties.</div>`;
-    return `${h(true)}${readerHTML(g)}${questsHTML(g)}${bossCardHTML(g)}${dailyHTML(g)}${collHTML(g)}${badgesHTML(g)}${qualityHTML(g)}`;
+    if (!g.on) return `${h(false)}<div class="qr-muted">Game mode turns the story into play: German sized to your level, quests, phrases to try, a word collection and a boss that opens each new level. No penalties.</div>`;
+    return `${h(true)}${readersHTML(g)}${questsHTML(g)}${dailyHTML(g)}${collHTML(g)}${badgesHTML(g)}${qualityHTML(g)}`;
   }
   function playHTML() {
     const c = get("chat");
@@ -2099,7 +2119,7 @@ function render({ model, el }) {
   // The control that has focus in the drawer, as a selector that finds its twin after a redraw ("" for none).
   function focusKey(n) {
     if (!n || !dbody.contains(n)) return "";
-    if (n.dataset && n.dataset.act) return ["act", "id", "r", "dir", "grade", "kind", "qid"].filter((k) => n.dataset[k] != null)
+    if (n.dataset && n.dataset.act) return ["act", "id", "r", "dir", "grade", "kind", "qid", "lang", "i"].filter((k) => n.dataset[k] != null)
       .map((k) => `[data-${k}="${CSS.escape(n.dataset[k])}"]`).join("");
     if (n.tagName === "SUMMARY") {
       const d = n.closest("details[data-key]");
@@ -2133,7 +2153,7 @@ function render({ model, el }) {
     state.daily = { cards, i: 0, graded: 0, finished: false, bonus: false };
     renderPlay('.qr-daily-card summary');
   }
-  // ---- the weekly boss: a voicemail from a character ----
+  // ---- the boss: a voicemail from a character ----
   function bossHTML() {
     const B = state.boss, d = B.d, lang = d.lang === "en" ? "en" : "de";
     const qs = Array.isArray(d.questions) ? d.questions : [];
@@ -2144,7 +2164,7 @@ function render({ model, el }) {
       const disputed = Array.isArray(r.disputed) ? r.disputed.map(Number) : [];
       return `<div class="qr-boss-res">
         <div class="qr-score ${r.passed ? "ok" : ""}"><b>${sc}</b><span>/100</span></div>
-        <p class="qr-boss-msg" tabindex="-1" data-focus><b>${r.passed ? "You beat the boss!" : "Good try! The next voicemail comes in two days."}</b></p>
+        <p class="qr-boss-msg" tabindex="-1" data-focus><b>${r.passed ? "You beat the boss!" : "Good try! The boss is back tomorrow, and your bar stays full."}</b></p>
         <p class="qr-boss-band">${up ? `${icon("trophy")}<span>Level <b>${esc(r.band_before)}</b> → <b>${esc(r.band_after)}</b></span>` : `<span class="qr-muted">Your level: ${esc(r.band_after || r.band_before || "")}</span>`}</p>
         <ol class="qr-bres">${qs.map((q, i) => { const ok = !!right[i], ans = (q.options || [])[q.answer], fixed = disputed.includes(i);
           const mine = Array.isArray(B.answers) ? (q.options || [])[B.answers[i]] : undefined;
@@ -2159,7 +2179,7 @@ function render({ model, el }) {
           <button type="button" class="qr-btn qr-primary" data-act="close-modal">Close</button></div></div>`;
     }
     return `<div class="qr-boss">
-      <p class="qr-help">${esc(d.from || "Someone")} left you a voicemail. Listen (as often as you like), then answer.</p>
+      <p class="qr-help"><span class="qr-badge qr-lang-b">${esc(CARD_NAMES[lang] || LANG_NAMES[lang] || lang)}</span> ${esc(d.from || "Someone")} left you a voicemail in ${esc(LANG_NAMES[lang] || "German")}. Listen (as often as you like), then answer.</p>
       <div class="qr-row qr-wrap"><button type="button" class="qr-btn qr-primary" data-act="boss-play" aria-label="Play the voicemail">${icon("volume")}Play</button>
         <button type="button" class="qr-btn qr-sm" data-act="boss-text" aria-expanded="false">Show text</button></div>
       <div class="qr-boss-text" lang="${lang}" hidden>${esc(d.text)}</div>
@@ -2563,7 +2583,7 @@ function render({ model, el }) {
         if (t.dataset.set === "stt_engine") renderDrawer();
       }
     } else if (t.classList.contains("qr-lc-pref")) { setPref("qr-lc", t.checked ? "1" : "0"); applyLearn(); if (!t.checked) closeCard(); }
-    else if (t.classList.contains("qr-reader-sel")) ask("reader_set", "game", { lang: gameLang(), value: Number(t.value) });
+    else if (t.classList.contains("qr-reader-sel")) ask("reader_set", "game", { lang: t.dataset.lang === "en" ? "en" : t.dataset.lang === "de" ? "de" : gameLang(), value: Number(t.value) });
     else if (t.classList.contains("qr-dlang")) { setPref("qr-dlang", t.value); syncMic(); }
     else if (t.dataset.smp) {
       const s = { ...((get("chat").settings || {}).sampling || {}) };
@@ -2869,9 +2889,11 @@ function render({ model, el }) {
       case "quest-min": setPref("qr-qmin", questMin() ? "0" : "1"); renderQuest(); renderPhrases(); { const t = $(".qr-quest-tog"); if (t) t.focus({ preventScroll: true }); } break;
       case "game-toggle": { const g = state.game, on = !(g && g.on); if (!guard("game-toggle", 1200)) break;
         ask("game_set", "game", { on }); if (g) { g.on = on; renderGame(); } break; }
-      case "g-adjust": { const dir = btn.dataset.dir === "harder" ? "harder" : "easier"; if (!guard(`g-adjust-${dir}`, 1500)) break;
-        ask("reader_adjust", "game", { lang: gameLang(), direction: dir });
-        toast(dir === "easier" ? "Got it: simpler German from the next reply." : "Got it: a bit more German from the next reply."); break; }
+      case "g-adjust": { const dir = btn.dataset.dir === "harder" ? "harder" : "easier", lang = ["de", "en"].includes(btn.dataset.lang) ? btn.dataset.lang : gameLang();
+        if (!guard(`g-adjust-${lang}-${dir}`, 1500)) break;
+        const L = LANG_NAMES[lang] || "German";
+        ask("reader_adjust", "game", { lang, direction: dir });
+        toast(dir === "easier" ? `Got it: simpler ${L} from the next reply.` : `Got it: a bit more ${L} from the next reply.`); break; }
       case "quest-new": if (state.questWait) break; state.questWait = ask("quest_new", "quest"); renderPlay();
         clearTimeout(state.questTimer); state.questTimer = setTimeout(() => { if (state.questWait) { state.questWait = 0; renderPlay(); } }, 90000); break;
       case "quest-skip": { const qid = btn.dataset.qid; if (!qid || !guard(`skip-${qid}`, 3000)) break;
@@ -2894,7 +2916,8 @@ function render({ model, el }) {
         btn.disabled = true; btn.textContent = "Saving…";
         clearTimeout(B.dtimer); B.dtimer = setTimeout(() => { if (state.boss === B && B.disputing === qi) { B.disputing = null; failToast("No answer came back. Try again."); bossRedraw(); } }, 60000);
         break; }
-      case "boss-start": if (state.bossWait) break; state.bossWait = ask("boss", "boss"); renderPlay();
+      case "boss-start": { if (state.bossWait) break; const lang = ["de", "en"].includes(btn.dataset.lang) ? btn.dataset.lang : gameLang();
+        state.bossLang = lang; state.bossWait = ask("boss", "boss", { lang }); renderPlay(); }
         clearTimeout(state.bossTimer); state.bossTimer = setTimeout(() => { if (state.bossWait) { state.bossWait = 0; renderPlay(); failToast("No voicemail came back. Try again."); } }, 120000); break;
       case "boss-play": { const B = state.boss; if (!B) break; B.played = true; speak([{ text: String(B.d.text || ""), lang: B.d.lang === "en" ? "en" : "de" }]); break; }
       case "boss-text": { const t = modalBody.querySelector(".qr-boss .qr-boss-text"); if (!t) break; t.hidden = !t.hidden;
@@ -3037,7 +3060,7 @@ function render({ model, el }) {
       if (D && D.finished) D.bonus = !!(d && d.bonus);
       if (state.game && state.game.daily) state.game.daily.done_today = true;
       if (d && d.bonus) cheer("qr-cheer-daily", "Daily five done!", "+0.5 to your level. See you tomorrow.", "check");
-      if (d && d.reader && state.game) state.game.reader = d.reader;
+      if (d && d.reader && state.game) { state.game.reader = d.reader; if (state.game.readers) state.game.readers[d.reader.lang || state.game.lang] = d.reader; }
       renderPlay();
     }
     else if (a.kind === "boss") {

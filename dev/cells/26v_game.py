@@ -87,8 +87,9 @@ GAME_BADGES = [
 
 class GameMixin:
     """Game mode of the learning pack (chat setting learn_game): the reader's own level (Reader), a phrase kit, quests
-    the story offers, words collected with a rarity, a daily five, a weekly boss and badges. Never a penalty and never
-    a lost streak. Celebrations go to game_listeners as fn(chat_id, event) (the widget subscribes); game_state() is the
+    the story offers, words collected with a rarity, a daily five, a boss that opens the next band and badges. Points
+    from play fill the bar of the band (five stars); a full bar brings the boss. Never a penalty and never a lost
+    streak. Celebrations go to game_listeners as fn(chat_id, event) (the widget subscribes); game_state() is the
     whole picture for the page. Mixed into Learner, which provides the model calls, corrections and the store."""
 
     WORD_XP, WORD_XP_MAX, OK_XP = 0.05, 0.5, 0.2   # own words in a player message, and a correction that says ok
@@ -96,7 +97,10 @@ class GameMixin:
     QUEST_TURNS = 4      # player turns since the last offer before the story offers a new quest
     MAX_QUESTS = 2
     MASTERED = 5         # uses of a phrase that make it mastered
-    BOSS_DAYS, BOSS_RETRY_DAYS, BOSS_POINTS, BOSS_PASS = 7, 2, 5.0, 70
+    # the boss: a band boss is ready when the bar is full (a failed try: again a day later); at the top band (C1) it is
+    # weekly practice. The reply scores right 30, an attempt in the language 25, anything else 5 (questions: 70).
+    BOSS_DAYS, BOSS_RETRY_DAYS, BOSS_PASS = 7, 1, 70
+    BOSS_REPLY = (30.0, 25.0, 5.0)
     RARITIES = ("common", "uncommon", "rare", "epic")
     QUEST_SIZE = {"A0": "one short phrase of 1-4 words", "A1": "one short sentence of 3-6 words",
                   "A2": "one or two short sentences", "B1": "a few sentences", "B2": "a few sentences",
@@ -202,26 +206,28 @@ class GameMixin:
     # ---------- the reader's level ----------
 
     def reader(self, lang):
-        """{"lang", "value", "band", "next_band", "progress" (0..1 within the band), "label"}."""
+        """{"lang", "value", "band", "next_band", "progress" (0..1 within the band), "label", "stars" (0-5), "full" (the
+        bar is full: the boss is next), "unlocked" (band name), "cap" (how high play can take the value)}."""
         return Reader.get(self.store, self._lang_code(lang))
 
     def reader_set(self, lang, value):
-        """The reader sets their own level (0-100). No celebration: it is a setting, not a gain."""
+        """The reader sets their own level (0-100); the band it falls in becomes the unlocked one (up or down). No
+        celebration: it is a setting, not a gain."""
         lang = self._lang_code(lang)
         v = max(0.0, min(100.0, float(value)))
         with self.store.lock:
             raw = Reader.raw(self.store)
             row = dict(raw.get(lang)) if isinstance(raw.get(lang), dict) else {}
             now = round(time.time(), 1)
-            row.update(value=round(v, 3), set_at=now)
+            row.update(value=round(v, 3), set_at=now, unlocked=Reader.band(v)[1])
             row["history"] = ((row.get("history") or []) + [[now, row["value"], "set"]])[-50:]
             raw[lang] = row
             self.store.meta_set(Reader.KEY, raw)
         return self.reader(lang)
 
     def reader_adjust(self, lang, direction, chat_id=None):
-        """The reader says the story's {lang} is too easy ("harder": +3) or too hard ("easier": -3). The next turn's
-        note tells the story at once."""
+        """The reader says the story's {lang} is too easy ("harder": +3 past the cap, and the band it reaches is
+        unlocked) or too hard ("easier": -3, the unlocked band stays). The next turn's note tells the story at once."""
         lang = self._lang_code(lang)
         if direction not in ("harder", "easier"):
             raise ValueError(f"Unknown direction: {direction}")
@@ -237,33 +243,56 @@ class GameMixin:
                            f"lines with the most common words only.")
         return self.reader(lang)
 
-    def _gain(self, chat_id, lang, points, reason, floor=None, earned=True, quiet=False):
-        """Change the reader's value (0-100). Points earned in play also count toward the boss. A band reached is
-        celebrated (level_up and its badge) unless quiet. Returns the change."""
+    def _gain(self, chat_id, lang, points, reason, floor=None, earned=True, quiet=False, start=None):
+        """Change the reader's value (0-100). Points earned in play (earned) fill the bar only up to the cap, the top
+        of the unlocked band (what goes over is dropped, and still counts in "earned" for the stats); other changes
+        (the boss, "Too easy") go past it and unlock the band they reach. start: the value moves up to it first (the
+        boss: the start of the next band). Unless quiet: an xp event (none for a change of 0), level_up and its badge
+        for a band reached, a star gained in play, and boss_ready once when the bar fills (again only in another band).
+        Returns the change."""
         with self.store.lock:
             raw = Reader.raw(self.store)
             row = dict(raw.get(lang)) if isinstance(raw.get(lang), dict) else {}
             before = Reader.value(self.store, lang)
-            val = max(0.0, min(100.0, before + float(points)))
+            unl = Reader.unlocked_of(row, before)
+            base = max(before, float(start)) if start is not None else before
+            val = max(0.0, min(100.0, base + float(points)))
             if floor is not None:
                 val = max(val, float(floor))
-            row["value"] = round(val, 3)
-            if earned and val > before:
-                row["earned"] = round(float(row.get("earned") or 0) + val - before, 3)
-            row["history"] = ((row.get("history") or []) + [[round(time.time(), 1), row["value"], reason]])[-50:]
+            if earned and points > 0:
+                val = min(val, max(before, Reader.cap(before, unl)))
+                row["earned"] = round(float(row.get("earned") or 0) + float(points), 3)
+            elif not earned:
+                unl = max(unl, Reader.band(val)[1])
+            val = round(val, 3)
+            info0, info1 = Reader.info(lang, before, unl), Reader.info(lang, val, unl)
+            ready = not quiet and val != round(before, 3) and info1["full"] and bool(info1["next_band"]) \
+                and row.get("ready_for") != Reader.band(val)[1]
+            if ready:
+                row["ready_for"] = Reader.band(val)[1]
+            row.update(value=val, unlocked=unl)
+            if val != round(before, 3):
+                row["history"] = ((row.get("history") or []) + [[round(time.time(), 1), val, reason]])[-50:]
             raw[lang] = row
             self.store.meta_set(Reader.KEY, raw)
+        gain = round(val - before, 3)
+        if quiet or not gain:
+            return val - before
         b0, b1 = Reader.band(before), Reader.band(val)
-        if not quiet:
-            self._event(chat_id, {"type": "xp", "lang": lang, "gain": round(val - before, 3), "reason": reason,
-                                  "reader": Reader.info(lang, val)})
-            if b1[1] > b0[1]:
-                self._event(chat_id, {"type": "level_up", "lang": lang, "band": b1[0]})
-                for i in range(b0[1] + 1, b1[1] + 1):
-                    self._badge(chat_id, "band_" + Reader.BANDS[i][1])
+        self._event(chat_id, {"type": "xp", "lang": lang, "gain": gain, "reason": reason, "reader": info1})
+        if b1[1] > b0[1]:
+            self._event(chat_id, {"type": "level_up", "lang": lang, "band": b1[0]})
+            for i in range(b0[1] + 1, b1[1] + 1):
+                self._badge(chat_id, "band_" + Reader.BANDS[i][1])
+        elif earned and info1["stars"] > info0["stars"]:
+            self._event(chat_id, {"type": "star", "lang": lang, "band": b1[0], "stars": info1["stars"]})
+        if ready:
+            self._event(chat_id, {"type": "boss_ready", "lang": lang, "band": info1["band"],
+                                  "next_band": info1["next_band"]})
         return val - before
 
     def _earned(self, lang):
+        """Every point earned in play, also what went over a full bar (stats)."""
         row = Reader.raw(self.store).get(lang)
         try:
             return float(row.get("earned") or 0) if isinstance(row, dict) else 0.0
@@ -941,18 +970,24 @@ class GameMixin:
         self._gain(chat_id, lang, self.DAILY_XP, "daily five")
         return {"bonus": True, "done_today": True, "reader": self.reader(lang)}
 
-    # ---------- the weekly boss ----------
+    # ---------- the boss: a full bar earns the fight for the next band ----------
 
     def boss_status(self, lang, now=None):
-        """{"ready", "next_at" (when time allows it; None: no boss yet), "points" earned since the last boss,
-        "points_needed"}. Ready: 7 days after the last passed boss (2 after a failed try) and 5 points earned since."""
+        """{"ready", "next_at" (when a failed try may be retried; None: no wait), "full", "stars", "band", "next_band"}.
+        A band boss is ready when the bar is full and a day passed since a failed try; at the top band (no next band) it
+        is practice, ready once a week."""
         lang = self._lang_code(lang)
         now = time.time() if now is None else now
+        rd = self.reader(lang)
         b = (self.store.meta_get("learn_boss") or {}).get(lang) or {}
-        at = max(float(b["last"]) + self.BOSS_DAYS * 86400 if b.get("last") else 0.0, float(b.get("retry_at") or 0))
-        points = self._earned(lang) - float(b.get("points_at_last") or 0)
-        return {"ready": now >= at and points >= self.BOSS_POINTS, "next_at": at or None, "points": round(points, 2),
-                "points_needed": self.BOSS_POINTS}
+        at = float(b.get("retry_at") or 0)
+        if rd["next_band"]:
+            ready = rd["full"] and now >= at
+        else:
+            at = max(at, float(b["last"]) + self.BOSS_DAYS * 86400 if b.get("last") else 0.0)
+            ready = now >= at
+        return {"ready": bool(ready), "next_at": round(at, 1) if at > now else None, "full": rd["full"],
+                "stars": rd["stars"], "band": rd["band"], "next_band": rd["next_band"]}
 
     def _boss_from(self, chat_id, c):
         chars = c["cards"].get("character") or []
@@ -1042,8 +1077,14 @@ class GameMixin:
             raise self.Error("The boss needs a story to come from.")
         c = self.prompt.ctx(sid)
         lang = Lang.code(c["cards"]) or "de"
-        if not force and not self.boss_status(lang)["ready"]:
-            raise self.Error("The boss isn't ready yet. Keep playing!")
+        st = self.boss_status(lang)
+        if not force and not st["ready"]:
+            if st["next_at"]:
+                h = max(1, math.ceil((st["next_at"] - time.time()) / 3600))
+                when = f"in {h} hour{'s' if h != 1 else ''}" if h < 24 else f"in {math.ceil(h / 24)} day" + \
+                    ("s" if math.ceil(h / 24) != 1 else "")
+                raise self.Error(f"The boss isn't ready yet: it is back {when}.")
+            raise self.Error("The boss isn't ready yet. Keep playing: it comes when your bar is full.")
         label = Lang.LABEL.get(lang, lang)
         rd = self.reader(lang)
         step = rd["next_band"] or rd["band"]
@@ -1121,19 +1162,16 @@ class GameMixin:
                 or "Answer in a few words (a short phrase is fine)."}
 
     def _boss_pass(self, cid, lang, score, nxt):
-        """What passing a boss does: the next one in a week, +5 and at least the start of the next band (`nxt`, the band
-        above the one the reader had at the boss), the boss_passed event and its badge."""
+        """What passing a boss does: the next band (`nxt`, the band above the one the reader had at the boss) is
+        unlocked and the value goes to its start, then +5 inside it (level_up); at the top band (practice) just +5. The
+        boss_passed event and its badge."""
         with self.store.lock:
             data = self.store.meta_get("learn_boss") or {}
             row = dict(data.get(lang) or {})
             row.update(last=round(time.time(), 1), retry_at=None)
             data[lang] = row
             self.store.meta_set("learn_boss", data)
-        self._gain(cid, lang, self.BOSS_XP, "boss", floor=Reader.start_of(nxt) if nxt else None)
-        with self.store.lock:  # the boss's own points do not count toward the next one
-            data = self.store.meta_get("learn_boss") or {}
-            data.setdefault(lang, {})["points_at_last"] = self._earned(lang)
-            self.store.meta_set("learn_boss", data)
+        self._gain(cid, lang, self.BOSS_XP, "boss", earned=False, start=Reader.start_of(nxt) if nxt else None)
         self._event(cid, {"type": "boss_passed", "lang": lang, "score": score, "band": self.reader(lang)["band"]})
         self._badge(cid, "first_boss")
 
@@ -1147,9 +1185,10 @@ class GameMixin:
 
     def boss_check(self, boss_id, answers, reply="", chat_id=None, stop=None):
         """Score a boss: the questions here (70 points), the reply through the correction (30: right 30, an attempt
-        in the language 20, anything else 5). {"score", "passed" (70 or more), "right": [bool], "reply_fix": the
-        correction shape or None, "band_before", "band_after"}. Passed: +5 and at least the next band; failed: no
-        penalty, ready again in 2 days. The result is kept for boss_dispute. None when cancelled."""
+        in the language 25, anything else 5), so three right answers pass, and two with an attempt at a reply.
+        {"score", "passed" (70 or more), "right": [bool], "reply_fix": the correction shape or None, "band_before",
+        "band_after"}. Passed: the next band (_boss_pass); failed: no penalty, the value stays, ready again a day later.
+        The result is kept for boss_dispute. None when cancelled."""
         stop = stop or self.halt
         b = (self.store.meta_get("learn_boss_open") or {}).get(str(boss_id))
         if not b:
@@ -1173,7 +1212,8 @@ class GameMixin:
             if self.dead or stop.is_set():
                 return None
             in_lang = self.own_words(reply, lang) > 0
-            pts = 30.0 if in_lang and fix and fix["ok"] else 20.0 if in_lang else 5.0
+            pts = self.BOSS_REPLY[0] if in_lang and fix and fix["ok"] else self.BOSS_REPLY[1] if in_lang \
+                else self.BOSS_REPLY[2]
         score = int(round(70.0 * sum(right) / max(1, len(qs)) + pts))
         passed = score >= self.BOSS_PASS
         before = self.reader(lang)

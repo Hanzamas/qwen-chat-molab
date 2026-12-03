@@ -526,7 +526,9 @@ UI_CSS = r"""
 .qr-cheer.big { padding:10px 16px; font-size:15px; border-left-color:var(--gold); animation:qr-cheer-big .6s cubic-bezier(.2,1.4,.4,1); }
 .qr-cheer.big .qr-cheer-i { width:36px; height:36px; color:var(--gold); background:color-mix(in srgb, var(--gold) 16%, transparent); }
 .qr-cheer.big .qr-cheer-i .qi { width:22px; height:22px; }
-.qr-cheer-badge, .qr-cheer-boss { border-left-color:var(--gold); }
+.qr-cheer-badge, .qr-cheer-boss, .qr-cheer-star { border-left-color:var(--gold); }
+.qr-cheer-star .qr-cheer-i { color:var(--gold); background:color-mix(in srgb, var(--gold) 16%, transparent); }
+.qr-cheer-star .qr-cheer-i .qi { fill:var(--gold); }
 .qr-cheer-badge .qr-cheer-i, .qr-cheer-boss .qr-cheer-i { color:var(--gold); background:color-mix(in srgb, var(--gold) 16%, transparent); }
 .qr-cheer-word.r-rare { border-left-color:var(--r-rare); } .qr-cheer-word.r-rare .qr-cheer-i { color:var(--r-rare); }
 .qr-cheer-word.r-epic { border-left-color:var(--r-epic); } .qr-cheer-word.r-epic .qr-cheer-i { color:var(--r-epic); }
@@ -551,6 +553,22 @@ UI_CSS = r"""
   background:color-mix(in srgb, var(--accent) 16%, var(--raise)); color:var(--text); border:1px solid color-mix(in srgb, var(--accent) 45%, var(--line)); }
 .qr-reader-name { display:flex; flex-direction:column; min-width:0; }
 .qr-reader-bar, .qr-boss-bar { width:auto; height:7px; margin-top:8px; }
+.qr-readers { display:grid; grid-template-columns:repeat(auto-fit, minmax(190px, 1fr)); gap:8px; margin:8px 0; }
+.qr-readers .qr-gcard { margin:0; min-width:0; display:flex; flex-direction:column; }
+.qr-reader-name b { overflow-wrap:anywhere; }
+.qr-reader-name b .qr-muted { font-weight:500; }
+.qr-reader.full { border-color:color-mix(in srgb, var(--gold) 55%, var(--line)); }
+.qr-reader.full .qr-reader-bar i { background:var(--gold); }
+.qr-stars { display:flex; gap:2px; margin-top:8px; }
+.qr-star .qi { width:16px; height:16px; color:color-mix(in srgb, var(--muted) 55%, transparent); }
+.qr-star.on .qi { color:var(--gold); fill:var(--gold); }
+.qr-reader .qr-gboss { margin-top:8px; padding-top:8px; border-top:1px solid color-mix(in srgb, var(--line) 70%, transparent); }
+.qr-gboss-l { display:flex; align-items:flex-start; gap:6px; flex-wrap:wrap; font-size:13.5px; }
+.qr-gboss-l > .qi { width:15px; height:15px; color:var(--accent); margin-top:3px; flex:none; }
+.qr-gboss-l > span:not(.qr-badge) { flex:1; min-width:0; overflow-wrap:anywhere; }
+.qr-reader .qr-reader-ctl { margin-top:8px; }
+.qr-reader .qr-help { margin-top:6px; }
+.qr-lang-b { margin-right:4px; vertical-align:1px; }
 .qr-reader-ctl label.qr-inline { flex-direction:row; align-items:center; gap:6px; margin:0; color:var(--text); }
 .qr-reader-ctl select { width:auto; padding:4px 8px; }
 .qr-gquest { border:1px solid var(--line); border-radius:10px; padding:8px 10px; margin:6px 0; }
