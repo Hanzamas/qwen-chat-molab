@@ -1580,7 +1580,7 @@ def _(CFG, Path, json, os, re, sqlite3, threading, time):
         id INTEGER PRIMARY KEY, term TEXT NOT NULL, lang TEXT NOT NULL DEFAULT '', translation TEXT NOT NULL DEFAULT '',
         note TEXT NOT NULL DEFAULT '', example TEXT NOT NULL DEFAULT '', due REAL NOT NULL, interval REAL NOT NULL DEFAULT 0,
         ease REAL NOT NULL DEFAULT 2.5, reps INTEGER NOT NULL DEFAULT 0, created REAL NOT NULL,
-        kind TEXT NOT NULL DEFAULT 'word'
+        kind TEXT NOT NULL DEFAULT 'word', rarity TEXT NOT NULL DEFAULT ''
     );
     """
 
@@ -1595,6 +1595,7 @@ def _(CFG, Path, json, os, re, sqlite3, threading, time):
         ("lore_entries", "known_to", "TEXT NOT NULL DEFAULT ''"),  # empty: common knowledge; else who knows this lore
         ("pending_changes", "message_id", "INTEGER"),  # a change made by a turn waits only on that turn's branch
         ("vocab", "kind", "TEXT NOT NULL DEFAULT 'word'"),  # word | sentence | mistake (older cards are words)
+        ("vocab", "rarity", "TEXT NOT NULL DEFAULT ''"),  # word cards: common | uncommon | rare | epic ('' = not known yet)
     ]
     # Columns added to tables of _SCHEMA_V2 (added after that schema ran).
     _COLUMNS_V3 = [
@@ -4578,9 +4579,101 @@ def _(
             world.add_event(chat_id, mid, "player", cls.XP_FIELD, round(cur + points, 2), "set", reason)
 
 
+    class Reader:
+        """The READER's level per language: the person at the screen, not their story character (Lang is the character's
+        level and still decides what the character understands). Global, not per story: meta learn_reader =
+        {lang: {"value": 0-100, "set_at": ts, "earned": points from play, "history": [[ts, value, reason], ...]}}.
+        In game mode (chat setting learn_game) the reader's band sizes the target-language lines the story writes."""
+
+        KEY = "learn_reader"
+        # (up to this value, band, friendly name)
+        BANDS = [(10, "A0", "Starter"), (25, "A1", "Beginner"), (45, "A2", "Explorer"), (65, "B1", "Talker"),
+                 (85, "B2", "Storyteller"), (100, "C1", "Native-like")]
+        DEFAULT = {"en": 55.0}  # the reader already follows English narration
+        BASE = 5.0              # any other language starts at A0
+        # words per target-language line the reader is shown, by band (B1 and up: the character's level, as without game mode)
+        SIZES = {"A0": (1, 4), "A1": (3, 6), "A2": (5, 10)}
+        EXAMPLES = {"de": '"Hallo!", "Danke!", "Ja, klar.", "Komm!", "Alles gut?", "Keine Ahnung."',
+                    "en": '"Hi!", "Thanks!", "Yeah, sure.", "Come on!", "You okay?", "No idea."'}
+
+        @staticmethod
+        def game_on(c):
+            """Game mode for a chat context (Prompt.ctx): the chat setting learn_game, by default on for stories whose
+            Style has a target language."""
+            s = (c or {}).get("settings") or {}
+            if s.get("learn_game") is not None:
+                return bool(s.get("learn_game"))
+            return (c or {}).get("kind") in ("rp", "group") and bool(Lang.code((c or {}).get("cards")))
+
+        @classmethod
+        def default(cls, lang):
+            return cls.DEFAULT.get(lang, cls.BASE)
+
+        @classmethod
+        def band(cls, value):
+            """(band, index, value where the band starts, value where it ends)."""
+            lo = 0.0
+            for i, (hi, name, _) in enumerate(cls.BANDS):
+                if value <= hi or i == len(cls.BANDS) - 1:
+                    return name, i, lo, float(hi)
+                lo = float(hi)
+
+        @classmethod
+        def order(cls, band):
+            return next((i for i, b in enumerate(cls.BANDS) if b[1] == band), -1)
+
+        @classmethod
+        def start_of(cls, band):
+            """The lowest value inside a band."""
+            i = cls.order(band)
+            return 0.0 if i <= 0 else round(cls.BANDS[i - 1][0] + 0.1, 1)
+
+        @classmethod
+        def raw(cls, store):
+            data = store.meta_get(cls.KEY) or {}
+            return data if isinstance(data, dict) else {}
+
+        @classmethod
+        def value(cls, store, lang):
+            row = cls.raw(store).get(lang)
+            try:
+                return max(0.0, min(100.0, float(row["value"]))) if isinstance(row, dict) else cls.default(lang)
+            except (KeyError, TypeError, ValueError):
+                return cls.default(lang)
+
+        @classmethod
+        def info(cls, lang, value):
+            name, i, lo, hi = cls.band(value)
+            nxt = cls.BANDS[i + 1][1] if i + 1 < len(cls.BANDS) else None
+            progress = 1.0 if not nxt else max(0.0, min(1.0, (value - lo) / max(1e-9, hi - lo)))
+            return {"lang": lang, "value": round(value, 2), "band": name, "next_band": nxt, "progress": round(progress, 3),
+                    "label": f"{name} {cls.BANDS[i][2]}"}
+
+        @classmethod
+        def get(cls, store, lang):
+            """{"lang", "value", "band", "next_band", "progress" (0..1 within the band), "label"}."""
+            return cls.info(lang, cls.value(store, lang))
+
+        @classmethod
+        def rule(cls, band, label, narr, code):
+            """How the story sizes the target-language lines for a reader at this band ("" from B1 up)."""
+            ex = cls.EXAMPLES.get(code, "")
+            if band == "A0":
+                return (f"at most 2-3 short {label} phrases in this reply, 1-4 words each, only the most common words and "
+                        f"fixed expressions (greetings, thanks, yes/no{', ' + ex if ex else ''}). Everything else the "
+                        f"characters say is written in {narr}.")
+            if band == "A1":
+                return (f"3-5 {label} lines in this reply, 3-6 words each, present tense, everyday words. Everything else the "
+                        f"characters say is written in {narr}.")
+            if band == "A2":
+                return (f"most short lines in {label}, 5-10 words each, everyday words; longer speeches are written in "
+                        f"{narr}.")
+            return ""
+
+
     RELATIONS = Relations(STORE)
     WORLD = World(STORE, CARDS, STORIES)
-    return Lang, RELATIONS, Relations, THREADS, Threads, WORLD, World
+    return Lang, RELATIONS, Reader, Relations, THREADS, Threads, WORLD, World
 
 
 @app.cell(hide_code=True)
@@ -5973,6 +6066,7 @@ def _(
     MEM,
     PRESETS,
     RELATIONS,
+    Reader,
     Relations,
     STORE,
     STORIES,
@@ -6016,6 +6110,14 @@ def _(
                     "it. The translation is spoken {narr}, natural and in the same tone, never word for word.{extra}\n")
     FOREIGN_EXTRA = {"de": " German the way it is spoken: particles like doch, mal, halt, ja, ne?, short forms like hab's and "
                            "gibt's, and regional color where a character has it."}
+    # Game mode (chat setting learn_game): the reader at the screen is learning the target language, and the note of each
+    # turn sizes that language for them (Reader). The marker tells a frozen prompt made with game mode from one made without.
+    GAME_MARK = "follows the reader's level"
+    GAME_FOREIGN = (" The note for each turn sets how many {label} lines there are and how long and simple they are (it "
+                    + GAME_MARK + "); whatever a character says beyond that is written in {narr}.")
+    GAME_MIXED = "The player may write in {langs} or a mix; characters understand and answer normally."
+    GAME_RECAST = ("When the player's {label} has a mistake, the character who answers repeats the correct form naturally once "
+                   "in their reply (a recast), without explaining grammar.")
 
     # Card text that fights the language block: shown as a warning, never changed (it is the user's own writing).
     CONFLICTS = (
@@ -6089,6 +6191,8 @@ def _(
 
         def __init__(self, store, cards, stories, world, memory, llm):
             self.store, self.cards, self.stories, self.world, self.mem, self.llm = store, cards, stories, world, memory, llm
+            # game mode: fn(chat_id, ctx, path) -> lines for the note of a turn (the learning pack's phrases, quests, rewards)
+            self.game_hooks = []
 
         # ---------- context ----------
 
@@ -6142,11 +6246,24 @@ def _(
         def system_text(self, chat_id):
             chat = self.store.chat(chat_id)
             snap = self.store.one("SELECT text, head_id FROM snapshots WHERE chat_id = ? AND epoch = ?", (chat_id, chat["epoch"]))
-            if snap is not None and (not snap["head_id"] or snap["head_id"] in self.store.visible_ids(chat_id)):
+            if snap is not None and (not snap["head_id"] or snap["head_id"] in self.store.visible_ids(chat_id)) \
+                    and self._game_fits(chat, snap["text"]):
                 return snap["text"]
             # None yet, or built on a branch that is no longer active (a swipe or regenerate after compaction): its story
             # book, chronicle and pinned moments belong to that branch. Built again from the active path, same epoch.
             return self._freeze(chat_id, chat)
+
+        def _game_fits(self, chat, text):
+            """The frozen prompt says what game mode needs exactly when game mode is on (switched, or on by default for a
+            story made before it): otherwise it is built again, same epoch."""
+            if (chat or {}).get("kind") not in ("rp", "group"):
+                return True
+            c = self.ctx(chat["id"])
+            code = Lang.code(c["cards"])
+            if not code or code == "en":
+                return True  # no foreign-language line in the block
+            line = GAME_FOREIGN.format(label=Lang.LABEL.get(code, code), narr=self.narration_lang(c) or "English")
+            return Reader.game_on(c) == (line in text)
 
         def _freeze(self, chat_id, chat):
             head = chat.get("head_id")
@@ -6471,8 +6588,9 @@ def _(
         def voice_block(self, c):
             narr = self.narration_lang(c) or "English"
             code = Lang.code(c["cards"])
-            foreign = FOREIGN_LINE.format(label=Lang.LABEL.get(code, code), narr=narr, extra=FOREIGN_EXTRA.get(code, "")) \
-                if code and code != "en" else ""
+            label = Lang.LABEL.get(code, code)
+            extra = FOREIGN_EXTRA.get(code, "") + (GAME_FOREIGN.format(label=label, narr=narr) if Reader.game_on(c) else "")
+            foreign = FOREIGN_LINE.format(label=label, narr=narr, extra=extra) if code and code != "en" else ""
             return VOICE_BLOCK.format(narr=narr, foreign=foreign)
 
         def conflicts(self, c):
@@ -6523,10 +6641,27 @@ def _(
             lv = Lang.of(c["cards"], st, self.world.start_time(c["cards"]))
             if lv:
                 tr = narr or "the narration language"
-                lines.append(f"Every {lv['label']} sentence is written whole inside quotes and then ALWAYS translated into {tr} once, "
-                             f"in parentheses right after it, whatever the level. The player character's {lv['label']} level: "
-                             f"{lv['band']} ({lv['value']}/100). Other characters' {lv['label']} lines to them: sentences of "
-                             f"{lv['lo']}-{lv['hi']} words, {lv['desc']}; do not simplify below this level.")
+                game = Reader.game_on(c)
+                rd = Reader.get(self.store, lv["code"]) if game else None
+                rule = Reader.rule(rd["band"], lv["label"], tr, lv["code"]) if rd else ""
+                if rule:
+                    # the reader is a beginner: the lines they see are sized for them, the character's level stays in the story
+                    lines.append(f"Every {lv['label']} sentence is written whole inside quotes and then ALWAYS translated into "
+                                 f"{tr} once, in parentheses right after it. The player character's {lv['label']} level is "
+                                 f"{lv['band']} ({lv['value']}/100): it decides what they understand in the story. The reader at "
+                                 f"the screen is learning {lv['label']} and is at {rd['band']}, so the {lv['label']} other "
+                                 f"characters say is sized for the reader: {rule}")
+                    lo, hi = Reader.SIZES[rd["band"]]
+                    lv = {**lv, "lo": lo, "hi": hi, "reader_band": rd["band"]}
+                else:
+                    lines.append(f"Every {lv['label']} sentence is written whole inside quotes and then ALWAYS translated into {tr} "
+                                 f"once, in parentheses right after it, whatever the level. The player character's {lv['label']} "
+                                 f"level: {lv['band']} ({lv['value']}/100). Other characters' {lv['label']} lines to them: "
+                                 f"sentences of {lv['lo']}-{lv['hi']} words, {lv['desc']}; do not simplify below this level.")
+                if game:
+                    langs = ["Indonesian", "English"] + ([lv["label"]] if lv["label"] not in ("Indonesian", "English") else [])
+                    lines.append(GAME_MIXED.format(langs=", ".join(langs)))
+                    lines.append(GAME_RECAST.format(label=lv["label"]))
             return lines, lv
 
         def status_json(self, fields, seen, now):
@@ -6696,6 +6831,12 @@ def _(
             lines += lang_lines
             if lv:
                 used["lang"] = lv
+            if self.game_hooks and Reader.game_on(c):
+                for fn in list(self.game_hooks):
+                    try:
+                        lines += [x for x in (fn(chat_id, c, path) or []) if x]
+                    except Exception:
+                        pass  # a learning extra never breaks a turn
             tgt = self.length_target(c) if length is None else (length or None)
             if tgt:
                 total = tgt["paragraphs"] * (tgt["sent_lo"] + tgt["sent_hi"]) // 2
@@ -8693,7 +8834,9 @@ def _(
 
         # ---------- sending ----------
 
-        def send(self, chat_id, text, files=None, kind=None):
+        def send(self, chat_id, text, files=None, kind=None, inserted=None):
+            """inserted: text the reader put in from suggestions or phrase chips (kept in the message's meta; the learning
+            pack does not count those words as the reader's own)."""
             parsed = TXT.parse_input(text)
             if not chat_id or not self.store.chat(chat_id):
                 chat_id = self.new_chat(kind or "chat", (text or "New chat")[:60])
@@ -8704,7 +8847,8 @@ def _(
             m = re.match(r"^\s*ubah\s*:\s*(.+)$", parsed.get("text", ""), re.S | re.I)
             if parsed["kind"] == "ooc" and m and (self.store.chat(chat_id) or {}).get("kind") in ("rp", "group"):
                 return self.slash(chat_id, "studio", m.group(1).strip())
-            return self.run(self._send, chat_id, parsed, files or [], queue_text=text)
+            ins = [re.sub(r"\s+", " ", str(x)).strip()[:500] for x in (inserted or []) if isinstance(x, str) and x.strip()][:20]
+            return self.run(self._send, chat_id, parsed, files or [], ins, queue_text=text)
 
         def slash(self, chat_id, cmd, arg):
             head = (self.store.chat(chat_id) or {}).get("head_id")
@@ -8733,13 +8877,15 @@ def _(
                 self.run(self._fact_check, chat_id, head, True)
             return chat_id
 
-        def _send(self, chat_id, parsed, files):
+        def _send(self, chat_id, parsed, files, inserted=None):
             blocks, media, notes = Files.process(files)
             text = parsed["text"]
             full = "\n\n".join([text] + blocks).strip()
             chat = self.store.chat(chat_id)
             meta = {"typed": text, "notes": notes,
                     "attachments": [{"name": a["name"], "kind": a["kind"]} for a in media]}
+            if inserted:
+                meta["inserted"] = list(inserted)
             mention = re.match(r"^@(\S+)\s", text or "")
             if mention and chat["kind"] == "group":
                 self.store.chat_settings(chat_id, speaker=mention.group(1))
@@ -9395,9 +9541,10 @@ def _(
                 lines_ = TXT.dialogue_lines(full, lv["code"])
                 if len(lines_) >= 2 and sum(n for n, _ in lines_) / len(lines_) < lv["lo"] * 0.8:
                     avg = sum(n for n, _ in lines_) / len(lines_)
-                    flags.append({"kind": "lang_short", "text": f"{lv['label']} dialogue too short for {lv['band']} "
+                    band = lv.get("reader_band") or lv["band"]  # game mode: sized for the reader, not the character
+                    flags.append({"kind": "lang_short", "text": f"{lv['label']} dialogue too short for {band} "
                                                                 f"(average {avg:.0f} words, target {lv['lo']}-{lv['hi']})."})
-                    fixes.append(f"The previous turn's {lv['label']} lines were too short for level {lv['band']}: their "
+                    fixes.append(f"The previous turn's {lv['label']} lines were too short for level {band}: their "
                                  f"sentences must be {lv['lo']}-{lv['hi']} words.")
                 missing = sum(1 for _, tr in lines_ if not tr)
                 if missing:
@@ -10459,13 +10606,15 @@ def _(
             self.store.side_log("learn", {"text": text, "lang": lang, **data}, chat_id)
             self.emit("learn", {"text": text, "lang": lang, **data})
 
-        def vocab_add(self, term, translation="", note="", example="", lang="", kind="word"):
-            """A card for the review deck (kind: word, sentence or mistake). False when the term is already there."""
+        def vocab_add(self, term, translation="", note="", example="", lang="", kind="word", rarity=""):
+            """A card for the review deck (kind: word, sentence or mistake). False when the term is already there.
+            rarity (word cards): common, uncommon, rare, epic, or "" (filled in later)."""
             now = time.time()
             if self.store.one("SELECT id FROM vocab WHERE lower(term) = lower(?)", (term,)):
                 return False
-            self.store.x("INSERT INTO vocab (term, lang, translation, note, example, due, created, kind) "
-                         "VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (term, lang, translation, note, example, now, now, kind))
+            self.store.x("INSERT INTO vocab (term, lang, translation, note, example, due, created, kind, rarity) "
+                         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", (term, lang, translation, note, example, now, now, kind,
+                                                                str(rarity or "")))
             return True
 
         def vocab_due(self, limit=20):
@@ -10896,9 +11045,11 @@ def _(
 @app.cell(hide_code=True)
 def _(
     AnyEvent,
+    GameMixin,
     LLM,
     LLM_CLIENT,
     Lang,
+    Reader,
     TXT,
     Translator,
     os,
@@ -10986,7 +11137,8 @@ def _(
     "gloss": "literal English", "gender": "m|f|n", "article": "der|die|das"}}],
     "en": [{{"text": "natural English piece", "chunk": 1}}], "id": [{{"text": "natural Indonesian piece", "chunk": 1}}]}}],
     "nouns": {{"Noun": "m|f|n"}},
-    "words": [{{"lemma": "dictionary form", "en": "English meaning", "id": "Indonesian meaning", "example": "the sentence"}}]}}
+    "words": [{{"lemma": "dictionary form", "en": "English meaning", "id": "Indonesian meaning", "example": "the sentence",
+    "rarity": "common|uncommon|rare|epic"}}]}}
     "items": one per numbered sentence below, in order; "n" is the sentence's number. Break each sentence into chunks. "en"
     and "id" follow the natural word order of those languages; their chunk numbers start at 1 and point into the same
     item's "chunks", so the numbers show how the order moves. Every chunk appears in "en" and in "id". A chunk built around
@@ -10994,7 +11146,9 @@ def _(
     "nouns": every German noun in the sentences, written exactly as it appears there, with its gender.
     "words": up to {max_words} words from these sentences that a {level} learner may not know yet. Skip the most basic ones
     (ich, und, sein, haben, gut, ja). "lemma" is the dictionary form: nouns with their article ("der Tisch"), verbs in the
-    infinitive. "example" is the numbered sentence the word comes from, copied exactly. {id_style}
+    infinitive. "example" is the numbered sentence the word comes from, copied exactly. "rarity": "common" (among the
+    ~500 most used German words), "uncommon" (~2000), "rare" (beyond that), "epic" (an idiom, slang, or a particle used the
+    way speakers do). {id_style}
     Sentences:
     {sents}"""
 
@@ -11011,7 +11165,7 @@ def _(
         """A learning task failed in a way the reader is told as it is (not as "nothing to practice with")."""
 
 
-    class Learner:
+    class Learner(GameMixin):
         """The trilingual learning pack: the reader is Indonesian and learns German and English from the story.
         On request: corrections of the player's foreign lines, help writing a line, one sentence for every subject, a
         translation challenge from the story, a short daily session, and skill points. In the background (newest replies of
@@ -11019,6 +11173,7 @@ def _(
         Translator.word_order reads), the German nouns with their gender, new German words for the deck, and the hard
         English words of the narration."""
 
+        Error = LearnError
         SYSTEM = ("You are a careful language teacher for an Indonesian reader who learns German and English from a story. "
                   "Answer only with JSON.")
         AUTO_DEPTH = 3  # how many of the newest replies are studied without being asked
@@ -11030,7 +11185,8 @@ def _(
         SKILL_SEED = {"en": 50}  # the reader already follows English narration; others start at Lang.DEFAULT_BASE
         SUBJECTS = ("ich", "du", "er", "sie (she)", "es", "wir", "ihr", "sie (they)", "Sie")
         KINDS = ("word", "sentence", "mistake")
-        LEVEL_NOTES = {"A1": "very short, everyday words, present tense (3-6 words)",
+        LEVEL_NOTES = {"A0": "single words and fixed everyday phrases (1-4 words)",
+                       "A1": "very short, everyday words, present tense (3-6 words)",
                        "A2": "short simple sentences with common words (5-10 words)",
                        "B1": "everyday sentences that may join two ideas with because, when or that (8-15 words)",
                        "B2": "fluent, natural sentences with some idioms (12-25 words)",
@@ -11049,6 +11205,7 @@ def _(
             self._seen = None  # (chat, head, rev) last looked at for work
             self._tries = {}   # (root, text hash) -> failed attempts; a reply is given up after two
             self._recent = []  # lines the last challenges used, not offered again soon
+            self._game_init()
             engine.player_hooks.append(self.on_player_message)
             if os.environ.get("QCHAT_IDLE", "1") != "0":  # same switch as the engine's idle loop (tests run without it)
                 threading.Thread(target=self._loop, daemon=True).start()
@@ -11056,6 +11213,7 @@ def _(
         def retire(self):
             self.dead = True
             self.halt.set()
+            self._game_retire()
 
         # ---------- text ----------
 
@@ -11225,7 +11383,9 @@ def _(
 
         def level(self, chat_id, lang, c=None):
             """The reader's level in a language: the story's level when it is the story's target language, else the one
-            the skill points give."""
+            the skill points give. In game mode: the reader's own band (Reader), not their story character's."""
+            if chat_id and self.game_on(chat_id, c):
+                return self.reader(lang)["band"]
             v = self._story_value(chat_id, lang, c)
             if v is not None:
                 return Lang.band(v)[1]
@@ -11248,13 +11408,15 @@ def _(
 
         def skills(self, chat_id=None):
             """{lang: {listen, speak, read, write (0-100), level}}, global (not per chat). A language starts at the story's
-            level for it when there is one."""
+            level for it when there is one. In a game-mode chat "level" is the reader's own band (the game's level)."""
             out = {}
+            game = bool(chat_id) and self.game_on(chat_id)
             for code, row in self._skills_raw(chat_id).items():
                 if not isinstance(row, dict):
                     continue
                 vals = {k: int(round(max(0.0, min(100.0, float(row.get(k) or 0))))) for k in self.SKILLS}
-                out[code] = {**vals, "level": Lang.band(sum(vals.values()) / len(vals))[1]}
+                out[code] = {**vals, "level": Reader.get(self.store, code)["band"] if game
+                             else Lang.band(sum(vals.values()) / len(vals))[1]}
             return out
 
         def skill_add(self, lang, skill, points, chat_id=None):
@@ -11275,9 +11437,16 @@ def _(
         # ---------- corrections ----------
 
         def on_player_message(self, chat_id, uid, text):
-            """Engine hook: a player message in a story. Its German or English is checked in a thread of its own."""
+            """Engine hook: a player message in a story. Its German or English is checked in a thread of its own. In game
+            mode the reader's own words count first (no model call), and quests are judged after the reply."""
             chat = self.store.chat(chat_id)
-            if self.dead or not chat or not (chat.get("settings") or {}).get("learn_correct", True):
+            if self.dead or not chat:
+                return
+            try:
+                self._game_player(chat_id, uid)
+            except Exception:
+                pass  # the game never stops a turn
+            if not (chat.get("settings") or {}).get("learn_correct", True):
                 return
             if not self.foreign_part(text)[0]:
                 return
@@ -11377,10 +11546,7 @@ def _(
                 return None
             stop = stop or self.halt
             c = self.prompt.ctx(chat_id)
-            names = " and ".join(Lang.LABEL.get(x, x) for x in langs)
-            prompt = LEARN_CORRECT.format(level=self.level(chat_id, lang, c), lang=Lang.LABEL[lang], langs=names, text=original,
-                                          tr_rule='always "" (empty).' if lang == "en" else 'the English of "natural".',
-                                          id_style=LEARN_ID_STYLE)
+            prompt = self._correct_prompt(chat_id, lang, langs, original, c)
             got = self._ask_json(c, prompt, 1500 + len(original) // 2, stop, temperature=0.2)
             if self.dead or stop.is_set():
                 return None  # cancelled, not failed: done again later
@@ -11397,8 +11563,28 @@ def _(
             self.skill_add(lang, "write", 2 if data["ok"] else 1, chat_id)
             if not data["ok"]:
                 self.engine.vocab_add(original[:500], data["corrected"], "; ".join(data["why"]), data["natural"], lang, "mistake")
+            try:
+                if data["ok"] and self.game_on(chat_id, c) and Lang.code(c["cards"]) == lang \
+                        and self.own_words(typed, lang, (m.get("meta") or {}).get("inserted") or []):
+                    self._gain(chat_id, lang, self.OK_XP, "right first time")
+            except Exception:
+                pass
             self.engine.emit("history", chat_id)
             return data
+
+        def _correct_prompt(self, chat_id, lang, langs, text, c):
+            names = " and ".join(Lang.LABEL.get(x, x) for x in langs)
+            return LEARN_CORRECT.format(level=self.level(chat_id, lang, c), lang=Lang.LABEL[lang], langs=names, text=text,
+                                        tr_rule='always "" (empty).' if lang == "en" else 'the English of "natural".',
+                                        id_style=LEARN_ID_STYLE)
+
+        def _check_text(self, chat_id, lang, text, stop=None):
+            """The correction shape for a text that is no stored message (a boss reply), or None. Nothing is stored."""
+            lang = lang if lang in Lang.LABEL else "de"
+            c = self._ctx(chat_id)
+            got = self._ask_json(c, self._correct_prompt(chat_id, lang, [lang], text, c), 1500 + len(text) // 2,
+                                 stop or self.halt, temperature=0.2)
+            return self._correction(lang, text, got)
 
         # ---------- writing help, subjects, cards ----------
 
@@ -11638,10 +11824,14 @@ def _(
                 return
             try:
                 job = self._next_auto()
-                if not job or e.busy:
+                if e.busy:
                     return
-                with LLM_CLIENT.lane(LLM.BACKGROUND):
-                    self.study(*job, stop=e.bg_cancel)
+                if job:
+                    with LLM_CLIENT.lane(LLM.BACKGROUND):
+                        self.study(*job, stop=e.bg_cancel)
+                elif self._rarity_due():  # game mode: old word cards get a rarity, a batch at a time
+                    with LLM_CLIENT.lane(LLM.BACKGROUND):
+                        self.fill_rarity(stop=e.bg_cancel)
             finally:
                 e.end_bg()
 
@@ -11679,7 +11869,7 @@ def _(
                     nouns, words = got
                     changed = self._save_part(root, "de", h, nouns=nouns) or changed
                     if chat["settings"].get("learn_vocab", True):
-                        self._add_words(chat, words)
+                        self._add_words(chat, words, game=self.game_on(chat_id, c))
             if "en" in parts and not stop.is_set():
                 hard = self._hard_words(c, self.english_text(content, assume), stop)
                 if hard is None:
@@ -11699,9 +11889,10 @@ def _(
             except (TypeError, ValueError):
                 return self.NEW_CAP
 
-        def _add_words(self, chat, words):
+        def _add_words(self, chat, words, game=False):
             """New words of a reply as cards, within the day's cap: every new card is due at once, so a long reading
-            session would otherwise bury the reader in reviews."""
+            session would otherwise bury the reader in reviews. Each keeps its rarity; in game mode a rare or epic one is
+            celebrated."""
             day = time.strftime("%Y-%m-%d")
             with self.store.lock:
                 row = self.store.meta_get("learn_new_day") or {}
@@ -11711,8 +11902,10 @@ def _(
                 if added >= room:
                     break
                 if not self._known(w["lemma"]) and self.engine.vocab_add(w["lemma"], w["id"], w["en"], w["example"], "de",
-                                                                           "word"):
+                                                                           "word", w.get("rarity") or ""):
                     added += 1
+                    if game:
+                        self._new_word(chat["id"], w["lemma"], w.get("rarity") or "")
             if added:
                 with self.store.lock:
                     row = self.store.meta_get("learn_new_day") or {}
@@ -11758,8 +11951,9 @@ def _(
                         head = lemma.split()[-1].lower()
                         ex = next((s for s in part if head[:4] in s.lower()), part[0])
                     if len(words) < self.MAX_WORDS and lemma.lower() not in {x["lemma"].lower() for x in words}:
+                        rarity = str(w.get("rarity") or "").strip().lower()
                         words.append({"lemma": lemma, "en": str(w.get("en") or "").strip(), "id": str(w.get("id") or "").strip(),
-                                      "example": ex})
+                                      "example": ex, "rarity": rarity if rarity in self.RARITIES else ""})
             if not made:
                 return None
             for s, data in made.items():
@@ -11800,6 +11994,1204 @@ def _(
             return out[:8]
 
     return LearnError, Learner
+
+
+@app.cell(hide_code=True)
+def _(
+    AnyEvent,
+    LLM,
+    LLM_CLIENT,
+    Lang,
+    Reader,
+    TXT,
+    hashlib,
+    random,
+    re,
+    secrets,
+    threading,
+    time,
+):
+    GAME_QUEST = """Make one small quest for a player who is learning {lang} through a roleplay story. It is a fun game, not a
+    test: one small thing their character can do in the current scene by saying something in {lang}.
+    The reader is at level {band}, so the {lang} it needs is {size}.
+    The scene (the latest story reply):
+    {scene}
+    Phrases the player knows from the game (id: phrase = meaning):
+    {kit}
+
+    Return ONLY JSON: {{"title": "...", "goal": "...", "hint_chunks": ["id"], "check": "...", "reward": "..."}}
+    Rules:
+    - "title": at most 5 English words, playful, like "Order a coffee" or "Ask her name".
+    - "goal": one English sentence: what the player's character does in this scene by saying it in {lang}.
+    - "hint_chunks": up to 3 ids from the list above that help with the goal (an empty list when none fits).
+    - "check": what counts as done, for a judge who reads the player's next messages. Be generous: an attempt in {lang} that
+      gets the meaning across counts; mistakes are fine.
+    - "reward": something small and pleasant that happens in the story when it is done (a smile, a free cookie, a phone
+      number, a useful tip). It fits the scene and does not end it."""
+
+    GAME_JUDGE = """A player who is learning {lang} has these small quests in a roleplay story:
+    {quests}
+    The story just before their message:
+    {scene}
+    The player's message:
+    {text}
+
+    Which quests does this message complete? Be generous: an attempt in {lang} that gets the meaning across counts, and
+    mistakes are fine. A quest needs some {lang} in the message; the same thing said only in {others} does not count.
+    Return ONLY JSON: {{"done": ["quest id"], "why": {{"quest id": "a short, warm reason in English"}}}} ("done" is an empty
+    list when no quest is complete)."""
+
+    GAME_BOSS = """Write a short voicemail that {who} leaves for the player in a roleplay story. The player is learning {lang}
+    and reads at level {band}; write it one step harder, at {step}: {size}. It fits the story so far:
+    {scene}
+
+    Return ONLY JSON: {{"text": "...", "en": "...", "questions": [{{"q": "...", "options": ["...", "...", "...", "..."],
+    "answer": 0}}], "reply_prompt": "..."}}
+    Rules:
+    - "text": what {who} says, only in {lang}: 2-5 short sentences of natural spoken {lang}, the way people talk on a
+      voicemail. No translation in it.
+    - "en": the same message in natural English.
+    - "questions": exactly 3 questions in simple English about what the message says. Each has 4 short English options;
+      "answer" is the index (0-3) of the one right option.
+    - "reply_prompt": one short English line that asks the player to answer {who} in {lang} (a short phrase is fine)."""
+
+    GAME_RARITY = """How rare is each numbered {lang} word or phrase below for a learner? Return ONLY JSON:
+    {{"items": [{{"n": 1, "rarity": "common"}}]}} with one item per numbered line, in order.
+    "common": among the ~500 most used words. "uncommon": among the ~2000 most used. "rare": beyond that. "epic": an idiom,
+    slang, or a particle used the way speakers do (doch, halt, mal).
+    {lines}"""
+
+    # Scene words that make a group of phrases fit (matched against the latest reply, the player's message and the quest).
+    GAME_TAGS = {
+        "cafe": ["cafe", "café", "kaffee", "coffee", "latte", "cappuccino", "kuchen", "cake", "bäcker", "bakery", "barista",
+                 "order", "bestell", "menu", "speisekarte", "tea", "tee", "kopi", "croissant", "brötchen"],
+        "mensa": ["mensa", "canteen", "cafeteria", "tray", "tablett", "lunch", "mittag", "essen", "food", "meal", "eat",
+                  "queue", "schlange"],
+        "shop": ["shop", "store", "laden", "supermarkt", "supermarket", "kasse", "cashier", "price", "preis", "euro", "buy",
+                 "kauf", "rewe", "aldi", "edeka", "lidl", "receipt"],
+        "campus": ["uni", "university", "universität", "campus", "lecture", "vorlesung", "seminar", "hörsaal", "class", "kurs",
+                   "professor", "prof", "exam", "prüfung", "library", "bibliothek", "student", "studium", "homework",
+                   "hausaufgabe", "notes", "lesson", "teacher", "tutor"],
+        "directions": ["where", "way", "weg", "street", "straße", "left", "right", "links", "rechts", "map", "karte", "lost",
+                       "corner", "ecke", "building", "gebäude", "station", "find"],
+        "transport": ["bus", "train", "zug", "bahn", "tram", "straßenbahn", "ticket", "fahrkarte", "bahnhof", "haltestelle",
+                      "platform", "gleis", "seat", "platz"],
+        "greet": ["hello", "hallo", "morning", "meet", "kennen", "name", "introduce", "bye", "tschüss", "wave", "arrive",
+                  "enter", "stranger", "new"],
+        "feelings": ["tired", "müde", "happy", "sad", "nervous", "angry", "smile", "laugh", "cry", "worried", "excited",
+                     "glad", "upset", "hungry", "cold", "sick", "krank"],
+        "plans": ["tonight", "tomorrow", "weekend", "wochenende", "later", "plan", "treffen", "party", "time", "zeit",
+                  "free", "invite", "together", "abend", "join"],
+        "smalltalk": ["weather", "wetter", "day", "weekend", "family", "hobby", "music", "chat", "talk", "question", "home"],
+        "help": ["help", "hilfe", "understand", "verstehen", "repeat", "explain", "confused", "frage", "slow", "again", "pen"],
+        "agree": ["yes", "agree", "right", "okay", "sure", "idea", "good", "nod"],
+        "disagree": ["disagree", "wrong", "doubt", "argue", "frown", "shake"],
+        "thanks": ["thank", "danke", "gift", "favor", "gives", "hands"],
+        "sorry": ["sorry", "late", "spät", "mistake", "bump", "spill", "forgot", "apolog"],
+        "time": ["clock", "late", "early", "uhr", "minutes", "hour", "deadline", "when"],
+        "weather": ["rain", "regen", "snow", "schnee", "sun", "sonne", "cold", "kalt", "warm", "wind", "umbrella", "schirm"],
+        "home": ["wg", "flat", "apartment", "wohnung", "kitchen", "küche", "room", "zimmer", "roommate", "mitbewohner",
+                 "clean", "dishes", "night"],
+        "phone": ["phone", "handy", "number", "nummer", "text", "message", "nachricht", "whatsapp", "call", "anruf"],
+        "party": ["party", "feier", "beer", "bier", "drink", "club", "birthday", "geburtstag", "dance", "celebrate"],
+        "slang": ["friend", "dude", "kumpel", "buddy", "cool"],
+    }
+
+    # (key, phrase, English meaning, Indonesian meaning, band, tags). "___" is a slot the player fills.
+    _DE = [
+        ("hallo", "Hallo!", "Hello!", "Halo!", "A0", "greet"),
+        ("wie_gehts", "Hey, wie geht's?", "Hey, how's it going?", "Hai, apa kabar?", "A0", "greet smalltalk"),
+        ("morgen", "Guten Morgen!", "Good morning!", "Pagi!", "A0", "greet"),
+        ("tag", "Guten Tag!", "Hello! (polite)", "Selamat siang!", "A0", "greet"),
+        ("abend", "Guten Abend!", "Good evening!", "Malam!", "A0", "greet"),
+        ("tschuess", "Tschüss!", "Bye!", "Dadah!", "A0", "greet"),
+        ("bis_spaeter", "Bis später!", "See you later!", "Sampai nanti ya!", "A0", "greet plans"),
+        ("bis_morgen", "Bis morgen!", "See you tomorrow!", "Sampai besok ya!", "A0", "greet plans"),
+        ("danke", "Danke!", "Thanks!", "Makasih!", "A0", "thanks"),
+        ("danke_schoen", "Danke schön!", "Thank you so much!", "Makasih banyak ya!", "A0", "thanks"),
+        ("bitte", "Bitte.", "Please. / You're welcome.", "Tolong. / Sama-sama.", "A0", "thanks cafe"),
+        ("ja_klar", "Ja, klar!", "Yes, sure!", "Iya dong!", "A0", "agree"),
+        ("nein_danke", "Nein, danke.", "No, thanks.", "Nggak, makasih.", "A0", "disagree cafe"),
+        ("genau", "Genau!", "Exactly!", "Nah, bener!", "A0", "agree"),
+        ("okay_passt", "Okay, passt.", "Okay, that works.", "Oke, sip.", "A0", "agree plans"),
+        ("keine_ahnung", "Keine Ahnung.", "No idea.", "Nggak tahu deh.", "A0", "smalltalk help"),
+        ("alles_gut", "Alles gut?", "All good?", "Aman?", "A0", "feelings greet"),
+        ("alles_klar", "Alles klar!", "Got it! / All good!", "Oke, siap!", "A0", "agree"),
+        ("komm", "Komm!", "Come on!", "Ayo!", "A0", "plans"),
+        ("los_gehts", "Los geht's!", "Let's go!", "Yuk, gas!", "A0", "plans party"),
+        ("entschuldigung", "Entschuldigung!", "Excuse me! / Sorry!", "Permisi! / Maaf!", "A0", "sorry help"),
+        ("kein_problem", "Kein Problem.", "No problem.", "Nggak masalah.", "A0", "agree sorry thanks"),
+        ("wie_bitte", "Wie bitte?", "Sorry, what?", "Hah, gimana?", "A0", "help"),
+        ("ich_heisse", "Ich heiße ___.", "My name is ___.", "Namaku ___.", "A0", "greet smalltalk"),
+        ("wie_heisst_du", "Wie heißt du?", "What's your name?", "Namamu siapa?", "A0", "greet smalltalk"),
+        ("freut_mich", "Freut mich!", "Nice to meet you!", "Senang kenalan!", "A0", "greet"),
+        ("aus_indonesien", "Ich komme aus Indonesien.", "I'm from Indonesia.", "Aku dari Indonesia.", "A0", "smalltalk greet"),
+        ("verstehe_nicht", "Ich verstehe nicht.", "I don't understand.", "Aku nggak ngerti.", "A0", "help"),
+        ("noch_einmal", "Noch einmal, bitte.", "Once more, please.", "Sekali lagi dong.", "A0", "help"),
+        ("langsamer", "Langsamer, bitte.", "Slower, please.", "Pelan-pelan dong.", "A0", "help"),
+        ("haette_gern", "Ich hätte gern ___.", "I'd like ___.", "Aku mau ___ ya.", "A0", "cafe shop mensa"),
+        ("kaffee_bitte", "Einen Kaffee, bitte.", "A coffee, please.", "Kopi satu ya.", "A0", "cafe"),
+        ("was_kostet", "Was kostet das?", "How much is it?", "Ini berapa?", "A0", "shop cafe"),
+        ("zahlen_bitte", "Zahlen, bitte.", "The bill, please.", "Minta bill-nya ya.", "A0", "cafe"),
+        ("wo_ist", "Wo ist ___?", "Where is ___?", "___ di mana?", "A0", "directions"),
+        ("toilette", "Wo ist die Toilette?", "Where's the toilet?", "Toiletnya di mana?", "A0", "directions"),
+        ("lecker", "Lecker!", "Yummy!", "Enak!", "A0", "cafe mensa"),
+        ("super", "Super!", "Great!", "Mantap!", "A0", "feelings agree"),
+        ("muede", "Ich bin müde.", "I'm tired.", "Aku capek.", "A0", "feelings"),
+        ("hunger", "Ich habe Hunger.", "I'm hungry.", "Aku laper.", "A0", "feelings mensa cafe"),
+        ("moment", "Moment mal!", "Wait a sec!", "Bentar!", "A0", "help"),
+        ("echt", "Echt?", "Really?", "Serius?", "A0", "smalltalk"),
+        ("stimmt", "Stimmt.", "True.", "Bener juga.", "A0", "agree"),
+        ("vielleicht", "Vielleicht.", "Maybe.", "Mungkin.", "A0", "plans"),
+        ("gute_nacht", "Gute Nacht!", "Good night!", "Selamat tidur!", "A0", "greet home"),
+        ("prost", "Prost!", "Cheers!", "Cheers!", "A0", "party"),
+        ("mir_gehts_gut", "Mir geht's gut.", "I'm good.", "Aku baik kok.", "A0", "feelings greet"),
+        ("und_dir", "Und dir?", "And you?", "Kamu gimana?", "A0", "greet smalltalk"),
+        ("schade", "Schade!", "Too bad!", "Sayang banget!", "A0", "feelings"),
+        ("weiss_nicht", "Ich weiß nicht.", "I don't know.", "Aku nggak tahu.", "A0", "smalltalk help"),
+        ("tut_mir_leid", "Tut mir leid.", "I'm sorry.", "Maaf ya.", "A0", "sorry"),
+        ("viel_glueck", "Viel Glück!", "Good luck!", "Semoga sukses ya!", "A0", "feelings campus"),
+        ("gute_idee", "Gute Idee!", "Good idea!", "Ide bagus!", "A0", "agree plans"),
+        ("schreib_mir", "Schreib mir!", "Text me!", "Chat aku ya!", "A0", "phone plans"),
+        ("darf_ich", "Darf ich?", "May I?", "Boleh?", "A0", "help"),
+        ("wirklich", "Wirklich?", "Really?", "Beneran?", "A0", "smalltalk"),
+        ("woher", "Woher kommst du?", "Where are you from?", "Kamu dari mana?", "A1", "smalltalk greet"),
+        ("was_studierst", "Was studierst du?", "What do you study?", "Kamu kuliah jurusan apa?", "A1", "campus smalltalk"),
+        ("ich_studiere", "Ich studiere ___.", "I study ___.", "Aku kuliah ___.", "A1", "campus smalltalk"),
+        ("wo_mensa", "Wo ist die Mensa?", "Where's the Mensa?", "Mensa di mana ya?", "A1", "mensa directions campus"),
+        ("mensa_heute", "Was gibt's heute in der Mensa?", "What's on at the Mensa today?", "Hari ini Mensa ada menu apa?", "A1",
+         "mensa"),
+        ("noch_frei", "Ist hier noch frei?", "Is this seat free?", "Di sini kosong nggak?", "A1", "mensa cafe campus transport"),
+        ("ich_nehme", "Ich nehme ___.", "I'll have ___.", "Aku ambil ___.", "A1", "cafe shop mensa"),
+        ("mitnehmen", "Zum Mitnehmen, bitte.", "To go, please.", "Dibungkus ya.", "A1", "cafe"),
+        ("fuer_hier", "Für hier, bitte.", "For here, please.", "Makan di sini ya.", "A1", "cafe"),
+        ("karte_zahlen", "Kann ich mit Karte zahlen?", "Can I pay by card?", "Bisa bayar pakai kartu?", "A1", "shop cafe"),
+        ("schau_nur", "Ich schau nur.", "I'm just looking.", "Lihat-lihat aja kok.", "A1", "shop"),
+        ("ich_suche", "Ich suche ___.", "I'm looking for ___.", "Aku lagi nyari ___.", "A1", "directions shop"),
+        ("bahnhof", "Wie komme ich zum Bahnhof?", "How do I get to the station?", "Ke stasiun lewat mana ya?", "A1",
+         "directions transport"),
+        ("geradeaus", "Geradeaus und dann links.", "Straight on, then left.", "Lurus terus belok kiri.", "A1", "directions"),
+        ("ist_das_weit", "Ist das weit?", "Is it far?", "Jauh nggak?", "A1", "directions"),
+        ("bus_uni", "Welcher Bus fährt zur Uni?", "Which bus goes to the uni?", "Bus yang ke kampus yang mana?", "A1",
+         "transport campus"),
+        ("naechster_zug", "Wann fährt der nächste Zug?", "When's the next train?", "Kereta berikutnya jam berapa?", "A1",
+         "transport time"),
+        ("wie_spaet", "Wie spät ist es?", "What time is it?", "Jam berapa sekarang?", "A1", "time"),
+        ("hast_du_zeit", "Hast du Zeit?", "Do you have time?", "Kamu ada waktu?", "A1", "plans"),
+        ("heute_abend", "Hast du heute Abend Zeit?", "Are you free tonight?", "Nanti malam kamu free?", "A1", "plans party"),
+        ("wollen_wir", "Wollen wir ___?", "Shall we ___?", "Gimana kalau kita ___?", "A1", "plans"),
+        ("lass_uns", "Lass uns ___!", "Let's ___!", "Yuk kita ___!", "A1", "plans"),
+        ("bin_dabei", "Ich bin dabei!", "I'm in!", "Aku ikut!", "A1", "agree plans party"),
+        ("wann_treffen", "Wann treffen wir uns?", "When do we meet?", "Kita ketemu jam berapa?", "A1", "plans time"),
+        ("bis_gleich", "Bis gleich!", "See you in a bit!", "Sampai ketemu bentar lagi!", "A1", "greet plans"),
+        ("es_geht", "Es geht.", "So-so.", "Lumayan lah.", "A1", "feelings"),
+        ("freue_mich", "Ich freue mich!", "I'm so happy! / I can't wait!", "Aku seneng banget!", "A1", "feelings"),
+        ("nervoes", "Ich bin nervös.", "I'm nervous.", "Aku deg-degan.", "A1", "feelings campus"),
+        ("kein_stress", "Kein Stress.", "No stress.", "Santai aja.", "A1", "feelings slang"),
+        ("wiederholen", "Kannst du das wiederholen?", "Can you say that again?", "Bisa diulang nggak?", "A1", "help"),
+        ("was_heisst", "Was heißt ___ auf Deutsch?", "How do you say ___ in German?", "___ bahasa Jermannya apa?", "A1", "help"),
+        ("was_bedeutet", "Was bedeutet das?", "What does that mean?", "Itu artinya apa?", "A1", "help"),
+        ("bisschen_deutsch", "Ich spreche nur ein bisschen Deutsch.", "I only speak a little German.",
+         "Aku cuma bisa dikit bahasa Jerman.", "A1", "help smalltalk"),
+        ("helfen", "Kannst du mir helfen?", "Can you help me?", "Bisa bantu aku nggak?", "A1", "help"),
+        ("finde_ich_gut", "Das finde ich gut.", "I like that.", "Aku suka itu.", "A1", "agree"),
+        ("glaube_nicht", "Ich glaube nicht.", "I don't think so.", "Kayaknya nggak deh.", "A1", "disagree"),
+        ("stimmt_nicht", "Das stimmt nicht.", "That's not true.", "Nggak bener tuh.", "A1", "disagree"),
+        ("na_ja", "Na ja ...", "Well ...", "Ya gimana ya ...", "A1", "disagree smalltalk"),
+        ("klingt_gut", "Das klingt gut.", "That sounds good.", "Kedengarannya oke.", "A1", "agree plans"),
+        ("na_klar", "Na klar!", "Of course!", "Ya iyalah!", "A1", "agree"),
+        ("mal_sehen", "Mal sehen.", "We'll see.", "Lihat nanti deh.", "A1", "plans"),
+        ("kalt_heute", "Heute ist es kalt.", "It's cold today.", "Hari ini dingin.", "A1", "weather smalltalk"),
+        ("regnet", "Es regnet schon wieder.", "It's raining again.", "Hujan lagi deh.", "A1", "weather"),
+        ("mir_ist_kalt", "Mir ist kalt.", "I'm cold.", "Aku kedinginan.", "A1", "feelings weather"),
+        ("dein_tag", "Wie war dein Tag?", "How was your day?", "Harimu gimana?", "A1", "smalltalk"),
+        ("wochenende", "Was machst du am Wochenende?", "What are you doing this weekend?", "Weekend ini mau ngapain?", "A1",
+         "plans smalltalk"),
+        ("muss_los", "Ich muss los.", "I have to go.", "Aku cabut dulu ya.", "A1", "greet plans"),
+        ("spaet_dran", "Ich bin spät dran.", "I'm running late.", "Aku telat nih.", "A1", "sorry time"),
+        ("hoersaal", "Wo ist der Hörsaal?", "Where's the lecture hall?", "Ruang kuliahnya di mana?", "A1", "campus directions"),
+        ("vorlesung", "Wann beginnt die Vorlesung?", "When does the lecture start?", "Kuliahnya mulai jam berapa?", "A1",
+         "campus time"),
+        ("stift", "Hast du einen Stift?", "Do you have a pen?", "Ada pulpen nggak?", "A1", "campus help"),
+        ("muss_lernen", "Ich muss noch lernen.", "I still have to study.", "Aku masih harus belajar.", "A1", "campus plans"),
+        ("wg", "Ich wohne in einer WG.", "I live in a shared flat.", "Aku tinggal di WG, kayak kos bareng gitu.", "A1",
+         "home smalltalk"),
+        ("wlan", "Gibt's hier WLAN?", "Is there Wi-Fi here?", "Di sini ada WiFi nggak?", "A1", "cafe home phone"),
+        ("nummer", "Schick mir deine Nummer.", "Send me your number.", "Kirim nomormu ya.", "A1", "phone plans"),
+        ("komme_gleich", "Ich komme gleich.", "I'll be right there.", "Bentar lagi aku dateng.", "A1", "plans"),
+        ("echt_leid", "Es tut mir echt leid.", "I'm really sorry.", "Maaf banget ya.", "A1", "sorry"),
+        ("macht_nichts", "Macht nichts.", "Never mind.", "Nggak apa-apa kok.", "A1", "sorry agree"),
+        ("spass", "Das macht Spaß!", "This is fun!", "Seru banget!", "A1", "feelings party"),
+        ("glueckwunsch", "Herzlichen Glückwunsch!", "Congratulations!", "Selamat ya!", "A1", "feelings party"),
+        ("besserung", "Gute Besserung!", "Get well soon!", "Cepet sembuh ya!", "A1", "feelings"),
+        ("wie_wars", "Wie war's?", "How was it?", "Gimana tadi?", "A1", "smalltalk"),
+        ("zeig_mal", "Zeig mal!", "Show me!", "Coba lihat!", "A1", "slang help"),
+        ("na_alles_klar", "Na, alles klar?", "Hey, all good?", "Gimana, aman?", "A1", "greet slang"),
+        ("krass", "Krass!", "Wow, that's wild!", "Gila!", "A1", "slang feelings"),
+        ("alter", "Alter!", "Dude!", "Bro!", "A1", "slang"),
+        ("hab_vergessen", "Ich hab's vergessen.", "I forgot.", "Aku lupa.", "A2", "sorry"),
+        ("keine_lust", "Ich hab keine Lust.", "I don't feel like it.", "Aku males.", "A2", "feelings slang"),
+        ("lust_auf", "Hast du Lust auf ___?", "Do you feel like ___?", "Mau ___ nggak?", "A2", "plans"),
+        ("recht", "Da hast du recht.", "You're right.", "Iya, kamu bener.", "A2", "agree"),
+        ("anders", "Ich sehe das anders.", "I see it differently.", "Menurutku beda sih.", "A2", "disagree"),
+        ("meinst_du", "Meinst du?", "You think so?", "Masa sih?", "A2", "disagree smalltalk"),
+        ("ehrlich", "Ehrlich gesagt ...", "Honestly ...", "Jujur aja ...", "A2", "smalltalk"),
+        ("verlaufen", "Ich hab mich verlaufen.", "I'm lost.", "Aku nyasar.", "A2", "directions"),
+        ("umsteigen", "Wo muss ich umsteigen?", "Where do I change?", "Aku harus transit di mana?", "A2", "transport"),
+        ("unterwegs", "Ich bin gerade unterwegs.", "I'm on my way.", "Aku lagi di jalan.", "A2", "plans phone transport"),
+        ("kaputt", "Ich bin total kaputt.", "I'm completely worn out.", "Aku capek banget, sumpah.", "A2", "feelings slang"),
+        ("nervt", "Das nervt.", "That's annoying.", "Nyebelin banget.", "A2", "feelings slang"),
+        ("bock", "Hast du Bock?", "You up for it?", "Mau ikut nggak?", "A2", "slang plans"),
+        ("laeuft", "Läuft bei dir!", "You're on a roll!", "Keren lo!", "A2", "slang"),
+        ("wie_laeufts", "Wie läuft's mit ___?", "How's it going with ___?", "___ gimana, lancar?", "A2", "smalltalk"),
+        ("bestanden", "Ich hab die Prüfung bestanden!", "I passed the exam!", "Aku lulus ujian!", "A2", "campus feelings"),
+        ("abgabe", "Wann ist die Abgabe?", "When's the deadline?", "Deadline-nya kapan?", "A2", "campus time"),
+        ("notizen", "Kannst du mir deine Notizen schicken?", "Can you send me your notes?", "Bisa kirimin catatanmu nggak?",
+         "A2", "campus help"),
+        ("kaffee_trinken", "Gehen wir einen Kaffee trinken?", "Shall we grab a coffee?", "Ngopi yuk?", "A2", "cafe plans"),
+        ("lade_ein", "Ich lade dich ein.", "My treat.", "Aku traktir.", "A2", "cafe party"),
+        ("stimmt_so", "Stimmt so.", "Keep the change.", "Kembaliannya ambil aja.", "A2", "cafe"),
+        ("auch_in", "Haben Sie das auch in ___?", "Do you have this in ___ too?", "Ada yang ___ juga nggak?", "A2", "shop"),
+        ("vermisse", "Ich vermisse meine Familie.", "I miss my family.", "Aku kangen keluargaku.", "A2", "feelings smalltalk"),
+        ("kein_ding", "Kein Ding.", "No biggie.", "Santai, bukan apa-apa.", "A2", "slang thanks"),
+        ("geil", "Geil!", "Awesome!", "Mantul!", "A2", "slang"),
+        ("putzen", "Wer ist dran mit Putzen?", "Whose turn is it to clean?", "Giliran siapa bersih-bersih?", "A2", "home"),
+        ("koennten_sie", "Könnten Sie mir bitte helfen?", "Could you help me, please?", "Permisi, bisa bantu saya?", "A2",
+         "help"),
+        ("hat_spass", "Hat Spaß gemacht!", "That was fun!", "Tadi seru banget!", "A2", "feelings party"),
+    ]
+
+    # English: "en" says when to use it (the phrase is English already).
+    _EN = [
+        ("hi", "Hey, how's it going?", "a friendly greeting", "Hai, apa kabar?", "A0", "greet smalltalk"),
+        ("nice_meet", "Nice to meet you.", "when you meet someone new", "Senang kenalan.", "A0", "greet"),
+        ("name", "What's your name?", "asking someone's name", "Namamu siapa?", "A0", "greet smalltalk"),
+        ("from", "I'm from Indonesia.", "saying where you come from", "Aku dari Indonesia.", "A0", "smalltalk greet"),
+        ("thanks", "Thanks so much!", "a warm thank you", "Makasih banyak!", "A0", "thanks"),
+        ("no_worries", "No worries.", "it's fine, or you're welcome", "Santai aja.", "A1", "thanks sorry"),
+        ("sorry_late", "Sorry, I'm late.", "apologizing for being late", "Maaf, aku telat.", "A1", "sorry time"),
+        ("excuse_me", "Excuse me.", "getting someone's attention politely", "Permisi.", "A0", "help sorry"),
+        ("say_again", "Could you say that again?", "asking someone to repeat", "Bisa diulang?", "A1", "help"),
+        ("what_mean", "What does ___ mean?", "asking for a meaning", "___ artinya apa?", "A1", "help"),
+        ("help_me", "Can you help me?", "asking for help", "Bisa bantu aku?", "A0", "help"),
+        ("dont_get", "I don't get it.", "you don't understand", "Aku nggak ngerti.", "A1", "help"),
+        ("like", "I'd like ___, please.", "ordering politely", "Aku mau ___ ya.", "A0", "cafe shop mensa"),
+        ("coffee", "Can I get a coffee?", "ordering a coffee", "Kopi satu ya?", "A0", "cafe"),
+        ("how_much", "How much is this?", "asking the price", "Ini berapa?", "A0", "shop cafe"),
+        ("card", "Can I pay by card?", "paying by card", "Bisa bayar pakai kartu?", "A1", "shop cafe"),
+        ("here_go", "For here or to go?", "what staff ask when you order", "Makan sini atau bungkus?", "A1", "cafe"),
+        ("bathroom", "Where's the bathroom?", "asking for the toilet", "Toiletnya di mana?", "A0", "directions"),
+        ("get_to", "How do I get to ___?", "asking the way", "Ke ___ lewat mana?", "A1", "directions transport"),
+        ("far", "Is it far from here?", "asking how far", "Jauh nggak dari sini?", "A1", "directions"),
+        ("straight", "Go straight and turn left.", "giving directions", "Lurus terus belok kiri.", "A1", "directions"),
+        ("lost", "I'm lost.", "you don't know where you are", "Aku nyasar.", "A1", "directions"),
+        ("time", "What time is it?", "asking the time", "Jam berapa sekarang?", "A0", "time"),
+        ("free_tonight", "Are you free tonight?", "inviting someone", "Nanti malam free nggak?", "A1", "plans party"),
+        ("grab_coffee", "Let's grab a coffee.", "a casual invitation", "Ngopi yuk.", "A1", "plans cafe"),
+        ("sounds_good", "Sounds good!", "agreeing to a plan", "Oke, boleh!", "A0", "agree plans"),
+        ("im_in", "I'm in!", "joining a plan", "Aku ikut!", "A1", "agree plans party"),
+        ("next_time", "Maybe next time.", "saying no softly", "Lain kali aja ya.", "A1", "plans disagree"),
+        ("see_later", "See you later!", "saying bye", "Sampai nanti!", "A0", "greet"),
+        ("take_care", "Take care!", "a warm goodbye", "Hati-hati ya!", "A0", "greet"),
+        ("tired", "I'm so tired.", "you need a rest", "Aku capek banget.", "A0", "feelings"),
+        ("starving", "I'm starving.", "you are very hungry", "Aku laper banget.", "A1", "feelings mensa cafe"),
+        ("awesome", "That's awesome!", "something is great", "Keren banget!", "A0", "feelings"),
+        ("too_bad", "That's too bad.", "showing sympathy", "Sayang banget.", "A1", "feelings"),
+        ("nervous", "I'm a bit nervous.", "you feel nervous", "Aku agak deg-degan.", "A1", "feelings campus"),
+        ("agree", "I agree.", "you think the same", "Aku setuju.", "A0", "agree"),
+        ("not_sure", "I'm not sure about that.", "polite doubt", "Aku nggak yakin sih.", "A2", "disagree"),
+        ("fair_enough", "Fair enough.", "accepting a point", "Oke, masuk akal.", "A2", "agree"),
+        ("no_way", "No way!", "surprise or disbelief", "Masa sih!", "A1", "smalltalk slang"),
+        ("study", "What do you study?", "asking someone's major", "Kamu kuliah jurusan apa?", "A1", "campus smalltalk"),
+        ("deadline", "When's the deadline?", "asking when work is due", "Deadline-nya kapan?", "A2", "campus time"),
+        ("notes", "Can you send me the notes?", "asking for class notes", "Bisa kirim catatannya?", "A2", "campus help"),
+        ("weekend", "How was your weekend?", "small talk on a Monday", "Weekend kemarin gimana?", "A1", "smalltalk"),
+        ("freezing", "It's freezing today.", "very cold weather", "Dingin banget hari ini.", "A1", "weather"),
+        ("text_me", "Text me!", "keeping in touch", "Chat aku ya!", "A0", "phone plans"),
+        ("have_to_go", "I have to go.", "leaving", "Aku harus pergi.", "A0", "greet plans"),
+        ("good_luck", "Good luck!", "wishing someone well", "Semoga sukses!", "A0", "feelings campus"),
+        ("congrats", "Congrats!", "celebrating someone", "Selamat ya!", "A0", "feelings party"),
+        ("my_bad", "My bad.", "a casual sorry", "Salahku.", "A2", "sorry slang"),
+        ("never_mind", "Never mind.", "forget it", "Nggak jadi deh.", "A1", "sorry"),
+        ("hang_on", "Hang on a sec.", "wait a moment", "Bentar ya.", "A1", "help slang"),
+        ("whats_up", "What's up?", "a casual hello", "Gimana, ada apa?", "A1", "greet slang"),
+    ]
+
+    GAME_CHUNKS = {lang: [{"id": f"{lang}_{k}", "text": t, "en": en, "id_": idn, "band": b, "tags": tags.split()}
+                          for k, t, en, idn, b, tags in rows]
+                   for lang, rows in (("de", _DE), ("en", _EN))}
+
+    GAME_BADGES = [
+        ("first_sentence", "First sentence", "You wrote a whole sentence yourself."),
+        ("first_quest", "First quest", "You finished your first quest."),
+        ("quests_10", "Quest hero", "Ten quests done."),
+        ("words_50", "50 words", "50 words in your collection."),
+        ("words_100", "100 words", "100 words in your collection."),
+        ("words_250", "250 words", "250 words in your collection."),
+        ("first_rare", "Rare find", "Your first rare word."),
+        ("first_epic", "Epic find", "Your first epic word."),
+        ("first_boss", "Boss beaten", "You beat your first boss."),
+        ("days_7", "Seven days", "You played on seven different days."),
+        ("band_A1", "Reached A1", "Your level reached A1."),
+        ("band_A2", "Reached A2", "Your level reached A2."),
+        ("band_B1", "Reached B1", "Your level reached B1."),
+        ("band_B2", "Reached B2", "Your level reached B2."),
+        ("band_C1", "Reached C1", "Your level reached C1."),
+    ]
+
+
+    class GameMixin:
+        """Game mode of the learning pack (chat setting learn_game): the reader's own level (Reader), a phrase kit, quests
+        the story offers, words collected with a rarity, a daily five, a weekly boss and badges. Never a penalty and never
+        a lost streak. Celebrations go to game_listeners as fn(chat_id, event) (the widget subscribes); game_state() is the
+        whole picture for the page. Mixed into Learner, which provides the model calls, corrections and the store."""
+
+        WORD_XP, WORD_XP_MAX, OK_XP = 0.05, 0.5, 0.2   # own words in a player message, and a correction that says ok
+        QUEST_XP, DAILY_XP, BOSS_XP, ADJUST = 1.5, 0.5, 5.0, 3.0
+        QUEST_TURNS = 4      # player turns since the last offer before the story offers a new quest
+        MAX_QUESTS = 2
+        MASTERED = 5         # uses of a phrase that make it mastered
+        BOSS_DAYS, BOSS_RETRY_DAYS, BOSS_POINTS, BOSS_PASS = 7, 2, 5.0, 70
+        RARITIES = ("common", "uncommon", "rare", "epic")
+        QUEST_SIZE = {"A0": "one short phrase of 1-4 words", "A1": "one short sentence of 3-6 words",
+                      "A2": "one or two short sentences", "B1": "a few sentences", "B2": "a few sentences",
+                      "C1": "a few sentences"}
+        BOSS_SIZE = {"A1": "sentences of 3-6 words, present tense, everyday words",
+                     "A2": "sentences of 5-10 words, everyday words, the Perfekt allowed",
+                     "B1": "sentences of 8-15 words that may join two ideas", "B2": "natural speed with some idioms",
+                     "C1": "like a native speaker, slang allowed"}
+        INTERNATIONAL = {"okay", "ok", "super", "hi", "cool", "wifi", "wlan", "bro", "deadline", "party"}
+
+        def _game_init(self):
+            self.game_listeners = []  # fn(chat_id, event) for small celebrations (the widget's game_event)
+            self._judged = set()      # player messages whose quests were judged
+            self._rarity_tries = {}   # card id -> failed rarity answers (given up after two)
+            self._rarity_rev = None
+            self.prompt.game_hooks.append(self._game_note)
+
+        def _game_retire(self):
+            if self._game_note in self.prompt.game_hooks:
+                self.prompt.game_hooks.remove(self._game_note)
+
+        # ---------- basics ----------
+
+        def game_on(self, chat_id, c=None):
+            """Game mode in this chat (setting learn_game; on by default in stories with a target language)."""
+            try:
+                if not chat_id or not self.store.chat(chat_id):
+                    return False
+                return Reader.game_on(c or self.prompt.ctx(chat_id))
+            except Exception:
+                return False
+
+        def game_set(self, chat_id, on):
+            """Switch game mode for a chat; the frozen prompt follows on the next turn. Returns game_state."""
+            if not self.store.chat(chat_id):
+                raise self.Error("That chat is no longer there.")
+            self.store.chat_settings(chat_id, learn_game=bool(on))
+            return self.game_state(chat_id)
+
+        @staticmethod
+        def _lang_code(lang):
+            lang = str(lang or "").strip().lower()
+            if not re.fullmatch(r"[a-z]{2}", lang):
+                raise ValueError(f"Unknown language: {lang}")
+            return lang
+
+        def _game_lang(self, chat_id, c=None):
+            """The language this chat's game is about (the story's target language), or ""."""
+            try:
+                c = c or self._ctx(chat_id)
+                return Lang.code(c["cards"]) or ""
+            except Exception:
+                return ""
+
+        def _event(self, chat_id, ev):
+            for fn in list(self.game_listeners):
+                try:
+                    fn(chat_id, ev)
+                except Exception:
+                    pass
+
+        def _today(self):
+            return time.strftime("%Y-%m-%d")
+
+        @staticmethod
+        def norm(text):
+            """Lowercase words separated by single spaces (punctuation and quote marks gone): how phrases are matched."""
+            return re.sub(r"\s+", " ", re.sub(r"[^\w\s]", " ", str(text or "").casefold())).strip()
+
+        # ---------- the reader's level ----------
+
+        def reader(self, lang):
+            """{"lang", "value", "band", "next_band", "progress" (0..1 within the band), "label"}."""
+            return Reader.get(self.store, self._lang_code(lang))
+
+        def reader_set(self, lang, value):
+            """The reader sets their own level (0-100). No celebration: it is a setting, not a gain."""
+            lang = self._lang_code(lang)
+            v = max(0.0, min(100.0, float(value)))
+            with self.store.lock:
+                raw = Reader.raw(self.store)
+                row = dict(raw.get(lang)) if isinstance(raw.get(lang), dict) else {}
+                now = round(time.time(), 1)
+                row.update(value=round(v, 3), set_at=now)
+                row["history"] = ((row.get("history") or []) + [[now, row["value"], "set"]])[-50:]
+                raw[lang] = row
+                self.store.meta_set(Reader.KEY, raw)
+            return self.reader(lang)
+
+        def reader_adjust(self, lang, direction, chat_id=None):
+            """The reader says the story's {lang} is too easy ("harder": +3) or too hard ("easier": -3). The next turn's
+            note tells the story at once."""
+            lang = self._lang_code(lang)
+            if direction not in ("harder", "easier"):
+                raise ValueError(f"Unknown direction: {direction}")
+            harder = direction == "harder"
+            self._gain(chat_id, lang, self.ADJUST if harder else -self.ADJUST, "too easy" if harder else "too hard",
+                       earned=False, quiet=True)
+            label = Lang.LABEL.get(lang, lang)
+            sid = self._story_chat(chat_id)
+            if sid:
+                self._add_note(sid, f"The reader said the {label} feels too easy: from this turn on, a little more {label} and "
+                                    f"slightly longer lines." if harder else
+                               f"The reader said the {label} feels too hard: from this turn on, fewer and shorter {label} "
+                               f"lines with the most common words only.")
+            return self.reader(lang)
+
+        def _gain(self, chat_id, lang, points, reason, floor=None, earned=True, quiet=False):
+            """Change the reader's value (0-100). Points earned in play also count toward the boss. A band reached is
+            celebrated (level_up and its badge) unless quiet. Returns the change."""
+            with self.store.lock:
+                raw = Reader.raw(self.store)
+                row = dict(raw.get(lang)) if isinstance(raw.get(lang), dict) else {}
+                before = Reader.value(self.store, lang)
+                val = max(0.0, min(100.0, before + float(points)))
+                if floor is not None:
+                    val = max(val, float(floor))
+                row["value"] = round(val, 3)
+                if earned and val > before:
+                    row["earned"] = round(float(row.get("earned") or 0) + val - before, 3)
+                row["history"] = ((row.get("history") or []) + [[round(time.time(), 1), row["value"], reason]])[-50:]
+                raw[lang] = row
+                self.store.meta_set(Reader.KEY, raw)
+            b0, b1 = Reader.band(before), Reader.band(val)
+            if not quiet:
+                self._event(chat_id, {"type": "xp", "lang": lang, "gain": round(val - before, 3), "reason": reason,
+                                      "reader": Reader.info(lang, val)})
+                if b1[1] > b0[1]:
+                    self._event(chat_id, {"type": "level_up", "lang": lang, "band": b1[0]})
+                    for i in range(b0[1] + 1, b1[1] + 1):
+                        self._badge(chat_id, "band_" + Reader.BANDS[i][1])
+            return val - before
+
+        def _earned(self, lang):
+            row = Reader.raw(self.store).get(lang)
+            try:
+                return float(row.get("earned") or 0) if isinstance(row, dict) else 0.0
+            except (TypeError, ValueError):
+                return 0.0
+
+        # ---------- notes for the next turn ----------
+
+        def _add_note(self, chat_id, text, after=None):
+            """A line for the note of the first player message after message `after` (default: anything there now)."""
+            if after is None:
+                row = self.store.one("SELECT MAX(id) AS m FROM messages")
+                after = int((row or {}).get("m") or 0)
+            with self.store.lock:
+                notes = list(((self.store.chat(chat_id) or {}).get("settings") or {}).get("game_notes") or [])
+                notes.append({"text": text, "after": int(after), "at": round(time.time(), 1)})
+                self.store.chat_settings(chat_id, game_notes=notes[-8:])
+
+        def _pending_notes(self, chat_id, path):
+            """Notes waiting for this turn: the current player message is the first one on the path after their message
+            (a reroll of that reply gets them again; later turns do not)."""
+            if not path or path[-1]["role"] != "user":
+                return []
+            notes = ((self.store.chat(chat_id) or {}).get("settings") or {}).get("game_notes") or []
+            users = [m["id"] for m in path if m["role"] == "user"]
+            out = []
+            for n in notes:
+                later = [u for u in users if u > int(n.get("after") or 0)]
+                if later and later[0] == path[-1]["id"] and n.get("text"):
+                    out.append(str(n["text"]))
+            return out
+
+        def _game_note(self, chat_id, c, path):
+            """Prompt hook: what game mode adds to the note of a turn (the phrases to recycle, active quests, rewards)."""
+            if self.dead or self.engine.dead:
+                return []
+            lang = Lang.code(c["cards"])
+            if not lang:
+                return []
+            label = Lang.LABEL.get(lang, lang)
+            out = []
+            phrases = self.recycle(chat_id, lang)
+            if phrases:
+                out.append(f"{label} the reader is learning right now (let characters reuse one or two of these naturally "
+                           f"where they fit; never force them): " + " · ".join(f'"{p}"' for p in phrases))
+            for q in self._quests(chat_id)["active"]:
+                out.append(f"The player has a small goal in this scene: {q['goal']} Give them a natural chance to do it "
+                           f"(a character asks, or the situation invites it); never mention goals or quests.")
+            return out + self._pending_notes(chat_id, path)
+
+        def recycle(self, chat_id, lang, n=6):
+            """Up to n phrases the reader is learning now: the active quests' phrases, due or newly met words, then the
+            phrases that fit the scene and are not mastered yet."""
+            kit = {ch["id"]: ch for ch in GAME_CHUNKS.get(lang, [])}
+            out = []
+            for q in self._quests(chat_id)["active"]:
+                out += [kit[h]["text"] for h in q.get("hint_chunks") or [] if h in kit]
+            now = time.time()
+            out += [r["term"] for r in self.store.q(
+                "SELECT term FROM vocab WHERE kind = 'word' AND lang = ? AND (due <= ? OR created >= ?) ORDER BY due LIMIT 3",
+                (lang, now, now - 3 * 86400))]
+            out += [ch["text"] for ch in self.chunks(chat_id, n) if not ch["mastered"]]
+            seen, uniq = set(), []
+            for p in out:
+                if p and p.casefold() not in seen:
+                    seen.add(p.casefold())
+                    uniq.append(p)
+            return uniq[:n]
+
+        # ---------- phrases ----------
+
+        @classmethod
+        def _chunk_rx(cls, text):
+            """A phrase as a pattern over normalized text: "___" is a slot, filled (up to 4 words) or not."""
+            parts = [cls.norm(p) for p in str(text).split("___")]
+            segs = []
+            for i, p in enumerate(parts):
+                if p:
+                    segs.append(re.escape(p))
+                if i < len(parts) - 1:
+                    segs.append(r"(?:\s*\S+){0,4}?")
+            return re.compile(r"(?<!\w)" + r"\s*".join(segs) + r"(?!\w)")
+
+        def _chunk_patterns(self, lang):
+            cache = getattr(type(self), "_rx_cache", None)
+            if cache is None:
+                cache = type(self)._rx_cache = {}
+            if lang not in cache:
+                cache[lang] = [(ch["id"], self._chunk_rx(ch["text"])) for ch in GAME_CHUNKS.get(lang, [])
+                               if self.norm(ch["text"].replace("___", ""))]
+            return cache[lang]
+
+        def chunk_uses(self, lang):
+            data = self.store.meta_get("learn_chunks") or {}
+            row = data.get(lang) if isinstance(data, dict) else None
+            return row if isinstance(row, dict) else {}
+
+        def _count_chunks(self, lang, text):
+            """Phrases of the kit in a player message: each counts one use (5 = mastered). Returns their ids."""
+            t = self.norm(text)
+            hit = [cid for cid, rx in self._chunk_patterns(lang) if rx.search(t)]
+            if hit:
+                with self.store.lock:
+                    data = self.store.meta_get("learn_chunks") or {}
+                    row = dict(data.get(lang) or {})
+                    for cid in hit:
+                        row[cid] = int(row.get(cid) or 0) + 1
+                    data[lang] = row
+                    self.store.meta_set("learn_chunks", data)
+            return hit
+
+        def _scene_text(self, chat_id, n=3):
+            """The newest messages of the story (its latest reply and the player's message), for matching phrases."""
+            try:
+                path = self.store.path(chat_id)
+            except Exception:
+                return ""
+            msgs = [m for m in path if m["role"] in ("user", "assistant") and (m.get("content") or "").strip()][-n:]
+            return "\n".join(m["content"] for m in msgs)[-4000:]
+
+        def _last_reply(self, chat_id, before=None):
+            try:
+                path = self.store.path(chat_id)
+            except Exception:
+                return ""
+            if before is not None:
+                ids = [m["id"] for m in path]
+                path = path[:ids.index(before)] if before in ids else path
+            for m in reversed(path):
+                if m["role"] == "assistant" and (m.get("content") or "").strip() and not m.get("ooc"):
+                    return m["content"]
+            return ""
+
+        def chunks(self, chat_id, n=6):
+            """Phrases for this scene and the reader's band, no model call: the active quests' phrases first, then those
+            whose tags match the latest messages, near the reader's band, not mastered yet (rotating daily). Each with
+            "uses" and "mastered"."""
+            lang = self._game_lang(chat_id)
+            kit = GAME_CHUNKS.get(lang) or []
+            if not kit:
+                return []
+            rb = Reader.order(self.reader(lang)["band"])
+            uses = self.chunk_uses(lang)
+            active = self._quests(chat_id)["active"] if chat_id and self.store.chat(chat_id) else []
+            hints = {h for q in active for h in q.get("hint_chunks") or []}
+            words = set(TXT.words(self._scene_text(chat_id) + " " + " ".join(q.get("goal", "") for q in active)))
+            blob = " " + " ".join(words) + " "  # a key matches a whole word, or the start of one when it has 4+ letters
+            tag_hits = {tag: sum(1 for k in keys if (" " + k + ("" if len(k) >= 4 else " ")) in blob)
+                        for tag, keys in GAME_TAGS.items()}
+            day = self._today()
+            scored = []
+            for ch in kit:
+                bi = Reader.order(ch["band"])
+                if bi > rb + 1 and ch["id"] not in hints:
+                    continue
+                s = 10.0 if ch["id"] in hints else 0.0
+                s += 1.5 * min(3, sum(tag_hits.get(t, 0) for t in ch["tags"]))
+                s += 2.0 if bi == rb else 1.0 if bi < rb else 0.5
+                if int(uses.get(ch["id"]) or 0) >= self.MASTERED:
+                    s -= 2.5
+                s += int(hashlib.md5((day + ch["id"]).encode()).hexdigest()[:4], 16) / 65535 * 0.9
+                scored.append((s, ch))
+            scored.sort(key=lambda x: -x[0])
+            return [self._chunk_out(ch, uses) for _, ch in scored[:max(0, int(n))]]
+
+        def _chunk_out(self, ch, uses):
+            u = int(uses.get(ch["id"]) or 0)
+            return {**ch, "tags": list(ch["tags"]), "uses": u, "mastered": u >= self.MASTERED}
+
+        # ---------- the reader's own words ----------
+
+        @classmethod
+        def _lexicon(cls, lang):
+            cache = getattr(cls, "_lex_cache", None)
+            if cache is None:
+                cache = cls._lex_cache = {}
+            if lang not in cache:
+                mine = {w for ch in GAME_CHUNKS.get(lang, []) for w in TXT.words(ch["text"].replace("___", " "))}
+                others = {w for code, rows in GAME_CHUNKS.items() if code != lang
+                          for ch in rows for w in TXT.words(ch["text"].replace("___", " "))}
+                cache[lang] = ((mine - others) | TXT.STOP.get(lang, set())) - cls.INTERNATIONAL
+            return cache[lang]
+
+        @classmethod
+        def own_words(cls, text, lang, inserted=()):
+            """How many words of `lang` the reader typed themselves in a message: text they inserted from suggestions or
+            phrase chips does not count, translations in parentheses do not count, Indonesian never counts. A sentence
+            in `lang` counts its words; elsewhere only known words of `lang` count ("Aku bilang danke")."""
+            t = str(text or "")
+            for s in inserted or ():
+                s = str(s or "").strip()
+                if not s:
+                    continue
+                for cand in (s, s.strip("\"'“”„«»"), re.sub(r"\s*\([^()]*\)\s*$", "", s).strip("\"'“”„«» ")):
+                    i = t.find(cand) if cand else -1
+                    if i >= 0:
+                        t = t[:i] + " " + t[i + len(cand):]
+                        break
+            t = re.sub(r"\([^()]*\)", " ", t)
+            lex = cls._lexicon(lang)
+            other = set().union(*(v for k, v in TXT.STOP.items() if k != lang))
+            segs = [m.group(1) for m in TXT.QUOTE.finditer(t)]
+            segs += TXT.sentences(TXT.QUOTE.sub(" ", t))
+            n = 0
+            for seg in segs:
+                is_lang = TXT.lang_of(seg) == lang
+                for w in TXT.words(seg):
+                    if w.isdigit() or w in cls.INTERNATIONAL:
+                        continue
+                    if (is_lang and (w not in other or w in lex)) or (not is_lang and w in lex and w not in other):
+                        n += 1
+            return n
+
+        # ---------- after a player message ----------
+
+        def _game_player(self, chat_id, uid):
+            """Engine hook part for game mode (no model call, in the turn's thread): XP for the reader's own words, phrase
+            uses, the day played, the quest turn counter; quests are judged and offered in a thread after the reply."""
+            c = self.prompt.ctx(chat_id)
+            if not Reader.game_on(c):
+                return False
+            lang = Lang.code(c["cards"])
+            m = self.store.msg(uid)
+            if not lang or not m or m["role"] != "user" or m["chat_id"] != chat_id:
+                return False
+            typed = self._typed(m)
+            n = self.own_words(typed, lang, (m.get("meta") or {}).get("inserted") or [])
+            if n:
+                self._gain(chat_id, lang, min(self.WORD_XP_MAX, self.WORD_XP * n), "own words")
+                if n >= 3:
+                    self._badge(chat_id, "first_sentence")
+            self._count_chunks(lang, typed)
+            self._played_today(chat_id)
+            with self.store.lock:
+                q = self._quests(chat_id)
+                q["turns"] += 1
+                self._save_quests(chat_id, q)
+            if q["active"] or self._offer_due(q):
+                threading.Thread(target=self._game_quietly, args=(chat_id, uid), daemon=True).start()
+            return True
+
+        def _offer_due(self, q):
+            return not q["active"] and q["turns"] >= self.QUEST_TURNS and time.time() >= float(q.get("next_at") or 0)
+
+        def _game_quietly(self, chat_id, uid, delay=0.3):
+            """Quests after the reply, in the background slot like corrections: a new turn cancels it (it runs again
+            after that turn), loading a database waits for it."""
+            e = self.engine
+            end = time.time() + self.WAIT_LIMIT
+            time.sleep(delay)
+            while not self.dead and not e.dead and time.time() < end:
+                if e.busy or e.importing or not e.try_bg():
+                    time.sleep(0.5)
+                    continue
+                stop = AnyEvent(e.bg_cancel, self.halt)
+                try:
+                    self.game_after(chat_id, uid, stop=stop)
+                    if not stop.is_set():
+                        return
+                except Exception:
+                    if not stop.is_set():
+                        return  # failed softly: the next player message tries again
+                finally:
+                    e.end_bg()
+                time.sleep(0.5)
+
+        def game_after(self, chat_id, uid, stop=None):
+            """After the reply to a player message: judge the active quests (one request), then offer a new quest when
+            none is active and enough turns passed. {"judged": result or None, "offered": quest or None}."""
+            stop = stop or self.halt
+            out = {"judged": None, "offered": None}
+            if not self.store.chat(chat_id):
+                return out
+            if self._quests(chat_id)["active"] and uid not in self._judged:
+                with LLM_CLIENT.lane(LLM.ASKED):
+                    out["judged"] = self.quest_judge(chat_id, uid, stop=stop)
+                if stop.is_set():
+                    return out
+                self._judged.add(uid)
+            q = self._quests(chat_id)
+            if self._offer_due(q) and not self.engine.busy and not stop.is_set():
+                out["offered"] = self.quest_new(chat_id, stop=stop, auto=True)
+            return out
+
+        def _played_today(self, chat_id):
+            day = self._today()
+            with self.store.lock:
+                stats = self.store.meta_get("learn_stats") or {}
+                days = list(stats.get("days") or [])
+                if day in days:
+                    return
+                stats["days"] = (days + [day])[-60:]
+                self.store.meta_set("learn_stats", stats)
+            if len(stats["days"]) >= 7:
+                self._badge(chat_id, "days_7")
+
+        # ---------- quests ----------
+
+        def _quests(self, chat_id):
+            q = ((self.store.chat(chat_id) or {}).get("settings") or {}).get("quests") or {}
+            return {"active": [x for x in q.get("active") or [] if isinstance(x, dict)],
+                    "done": [x for x in q.get("done") or [] if isinstance(x, dict)],
+                    "next_at": q.get("next_at"), "turns": int(q.get("turns") or 0)}
+
+        def _save_quests(self, chat_id, q):
+            self.store.chat_settings(chat_id, quests={"active": q["active"][-self.MAX_QUESTS:], "done": q["done"][-30:],
+                                                      "next_at": q.get("next_at"), "turns": int(q.get("turns") or 0)})
+
+        def quests(self, chat_id):
+            """{"active": [quest], "done": [quest, newest first, up to 10], "next_at", "turns"}."""
+            q = self._quests(chat_id)
+            return {**q, "done": list(reversed(q["done"]))[:10]}
+
+        def quest_new(self, chat_id, stop=None, auto=False):
+            """A small quest for the current scene at the reader's band (one model request, JSON). auto: offered by the
+            story after a reply (background lane; nothing when one is active by then). Returns the quest, or None when the
+            model gave nothing usable or it was cancelled."""
+            stop = stop or self.halt
+            chat = self.store.chat(chat_id)
+            if not chat or chat["kind"] not in ("rp", "group"):
+                raise self.Error("Quests happen in a story chat.")
+            c = self.prompt.ctx(chat_id)
+            lang = Lang.code(c["cards"])
+            if not lang:
+                raise self.Error("This story has no language to learn (Style: target language).")
+            q = self._quests(chat_id)
+            if len(q["active"]) >= self.MAX_QUESTS or (auto and q["active"]):
+                if auto:
+                    return None
+                raise self.Error("Two quests are running already. Finish or skip one first.")
+            label = Lang.LABEL.get(lang, lang)
+            rd = self.reader(lang)
+            kit = self.chunks(chat_id, 12)
+            scene = self._last_reply(chat_id)[-1500:] or "(the story is just starting)"
+            prompt = GAME_QUEST.format(lang=label, band=rd["band"], size=self.QUEST_SIZE.get(rd["band"], "a few sentences"),
+                                       scene=scene, kit="\n".join(f"{ch['id']}: {ch['text']} = {ch['en']}" for ch in kit) or "-")
+            with LLM_CLIENT.lane(LLM.BACKGROUND if auto else LLM.ASKED):
+                got = self._ask_json(c, prompt, 700, stop, temperature=0.7)
+            if self.dead or stop.is_set():
+                return None
+            title = re.sub(r"\s+", " ", str(got.get("title") or "")).strip()[:60]
+            goal = re.sub(r"\s+", " ", str(got.get("goal") or "")).strip()[:300]
+            if not title or not goal:
+                return None
+            ids = {ch["id"] for ch in GAME_CHUNKS.get(lang, [])}
+            hints = [str(h).strip() for h in (got.get("hint_chunks") or []) if str(h).strip() in ids] \
+                if isinstance(got.get("hint_chunks"), list) else []
+            quest = {"id": "q" + secrets.token_hex(4), "lang": lang, "title": title, "goal": goal,
+                     "hint_chunks": list(dict.fromkeys(hints))[:3],
+                     "check": re.sub(r"\s+", " ", str(got.get("check") or "")).strip()[:300] or goal,
+                     "reward": re.sub(r"\s+", " ", str(got.get("reward") or "")).strip()[:300],
+                     "xp": self.QUEST_XP, "created": round(time.time(), 1), "turn": chat.get("head_id"), "done_at": None}
+            with self.store.lock:  # read again: a quest may have started meanwhile
+                q = self._quests(chat_id)
+                if len(q["active"]) >= self.MAX_QUESTS or (auto and q["active"]):
+                    return None
+                q["active"].append(quest)
+                q["turns"], q["next_at"] = 0, None
+                self._save_quests(chat_id, q)
+            self._event(chat_id, {"type": "quest_new", "quest": quest})
+            return quest
+
+        def quest_skip(self, chat_id, qid):
+            """Drop an active quest, no penalty. The next one comes after a few turns. Returns quests()."""
+            with self.store.lock:
+                q = self._quests(chat_id)
+                if not any(x.get("id") == qid for x in q["active"]):
+                    raise self.Error("That quest is no longer there.")
+                q["active"] = [x for x in q["active"] if x.get("id") != qid]
+                q["turns"] = 0
+                self._save_quests(chat_id, q)
+            return self.quests(chat_id)
+
+        def quest_judge(self, chat_id, uid, stop=None):
+            """Did this player message complete active quests? One request for all of them. Done quests give XP, a
+            quest_done event, and their reward goes into the next turn's note. {"done": [ids], "why": {id: str}}, or None
+            when cancelled. No request when the message has no word of the quests' language."""
+            stop = stop or self.halt
+            m = self.store.msg(uid)
+            if not m or m["role"] != "user" or m["chat_id"] != chat_id:
+                return {"done": [], "why": {}}
+            typed = self._typed(m)
+            active = self._quests(chat_id)["active"]
+            lang = (active[0].get("lang") if active else "") or self._game_lang(chat_id)
+            active = [x for x in active if (x.get("lang") or lang) == lang]
+            if not active or not self.own_words(typed, lang):
+                return {"done": [], "why": {}}
+            label = Lang.LABEL.get(lang, lang)
+            others = "Indonesian" if lang == "en" else "Indonesian or English"
+            prompt = GAME_JUDGE.format(lang=label, others=others, text=typed[:1500],
+                                       scene=self._last_reply(chat_id, before=uid)[-1200:] or "-",
+                                       quests="\n".join(f"- id {x['id']}: {x['goal']} Counts when: {x.get('check') or x['goal']}"
+                                                        for x in active))
+            got = self._ask_json(self._ctx(chat_id), prompt, 400, stop, temperature=0.2)
+            if self.dead or stop.is_set():
+                return None
+            ids = {x["id"] for x in active}
+            done = [str(i) for i in (got.get("done") or []) if str(i) in ids] if isinstance(got.get("done"), list) else []
+            why_raw = got.get("why") if isinstance(got.get("why"), dict) else {}
+            why = {i: re.sub(r"\s+", " ", str(why_raw.get(i) or "")).strip()[:200] for i in done}
+            for i in dict.fromkeys(done):
+                self._quest_done(chat_id, i, why.get(i, ""), uid)
+            return {"done": list(dict.fromkeys(done)), "why": why}
+
+        def _quest_done(self, chat_id, qid, why, uid):
+            with self.store.lock:
+                q = self._quests(chat_id)
+                quest = next((x for x in q["active"] if x.get("id") == qid), None)
+                if not quest:
+                    return None
+                q["active"] = [x for x in q["active"] if x.get("id") != qid]
+                quest = {**quest, "done_at": round(time.time(), 1), "why": why, "done_by": uid}
+                q["done"].append(quest)
+                self._save_quests(chat_id, q)
+                stats = self.store.meta_get("learn_stats") or {}
+                stats["quests"] = int(stats.get("quests") or 0) + 1
+                self.store.meta_set("learn_stats", stats)
+            if quest.get("reward"):
+                self._add_note(chat_id, f"The player just reached a small goal ({quest['title']}). Let this happen in the story "
+                                        f"now, naturally: {quest['reward']}", after=uid)
+            self._gain(chat_id, quest.get("lang") or self._game_lang(chat_id), float(quest.get("xp") or self.QUEST_XP),
+                       "quest")
+            self._event(chat_id, {"type": "quest_done", "quest": quest, "why": why})
+            self._badge(chat_id, "first_quest")
+            if stats["quests"] >= 10:
+                self._badge(chat_id, "quests_10")
+            return quest
+
+        # ---------- collection ----------
+
+        def _new_word(self, chat_id, term, rarity):
+            """A word card made from the story: rare and epic ones are celebrated; badges for the collection's size."""
+            if rarity in ("rare", "epic"):
+                self._event(chat_id, {"type": "new_word", "term": term, "rarity": rarity})
+                self._badge(chat_id, "first_" + rarity)
+            n = (self.store.one("SELECT COUNT(*) AS n FROM vocab WHERE kind = 'word'") or {}).get("n") or 0
+            for k in (50, 100, 250):
+                if n >= k:
+                    self._badge(chat_id, f"words_{k}")
+
+        def collection(self, lang):
+            """Word cards met in the story: {"total", "mastered" (interval of 21 days or more), "by_rarity", "words":
+            [{"id", "term", "translation", "rarity", "reps", "interval", "met"}] newest first, up to 500}."""
+            lang = self._lang_code(lang)
+            rows = self.store.q("SELECT rarity, COUNT(*) AS n, SUM(CASE WHEN interval >= 21 THEN 1 ELSE 0 END) AS m "
+                                "FROM vocab WHERE kind = 'word' AND lang = ? GROUP BY rarity", (lang,))
+            by = {r: 0 for r in self.RARITIES + ("unknown",)}
+            for r in rows:
+                key = r["rarity"] if r["rarity"] in self.RARITIES else "unknown"
+                by[key] += int(r["n"] or 0)
+            words = [{"id": r["id"], "term": r["term"], "translation": r["translation"], "rarity": r["rarity"],
+                      "reps": r["reps"], "interval": r["interval"], "met": r["created"]}
+                     for r in self.store.q("SELECT * FROM vocab WHERE kind = 'word' AND lang = ? ORDER BY created DESC, id DESC "
+                                           "LIMIT 500", (lang,))]
+            return {"lang": lang, "total": sum(int(r["n"] or 0) for r in rows),
+                    "mastered": sum(int(r["m"] or 0) for r in rows), "by_rarity": by, "words": words}
+
+        def _rarity_due(self):
+            """Old word cards without a rarity, while a game-mode story is open (checked again only after a change)."""
+            rev = getattr(self.store, "rev", None)
+            if rev == self._rarity_rev:
+                return False
+            self._rarity_rev = rev
+            if not self.game_on(self.engine.active_chat):
+                return False
+            return bool(self.store.one("SELECT id FROM vocab WHERE kind = 'word' AND rarity = '' LIMIT 1"))
+
+        def fill_rarity(self, stop=None, limit=20):
+            """Rarity for old word cards that have none (background, one request for up to `limit` cards of one language).
+            A card the model leaves out twice is given up. Returns how many got one."""
+            stop = stop or self.halt
+            rows = [r for r in self.store.q("SELECT id, term, lang FROM vocab WHERE kind = 'word' AND rarity = '' "
+                                            "ORDER BY id DESC LIMIT 200") if self._rarity_tries.get(r["id"], 0) < 2]
+            if not rows:
+                return 0
+            lang = rows[0]["lang"] or "de"
+            rows = [r for r in rows if (r["lang"] or "de") == lang][:limit]
+            got = self._ask_json(self._ctx(None), GAME_RARITY.format(lang=Lang.LABEL.get(lang, lang), lines="\n".join(
+                f"{k + 1}. {r['term']}" for k, r in enumerate(rows))), 150 + 25 * len(rows), stop, temperature=0.2)
+            if self.dead or stop.is_set():
+                return 0
+            items = [x for x in (got.get("items") or []) if isinstance(x, dict)] if isinstance(got.get("items"), list) else []
+            n = 0
+            for k, r in enumerate(rows):
+                it = next((x for x in items if str(x.get("n")) == str(k + 1)), None)
+                if it is None and len(items) == len(rows):
+                    it = items[k]
+                rar = str((it or {}).get("rarity") or "").strip().lower()
+                if rar in self.RARITIES:
+                    self.store.x("UPDATE vocab SET rarity = ? WHERE id = ? AND rarity = ''", (rar, r["id"]))
+                    n += 1
+                else:
+                    self._rarity_tries[r["id"]] = self._rarity_tries.get(r["id"], 0) + 1
+            return n
+
+        # ---------- the daily five ----------
+
+        def daily(self, chat_id=None):
+            """Up to 5 cards for today: due ones first, then the newest never reviewed. {"cards", "done_today"}."""
+            rows = list(self.engine.vocab_due(5))
+            if len(rows) < 5:
+                have = {r["id"] for r in rows}
+                more = self.store.q("SELECT * FROM vocab WHERE reps = 0 ORDER BY created DESC, id DESC LIMIT 10")
+                rows += [r for r in more if r["id"] not in have][:5 - len(rows)]
+            return {"cards": rows, "done_today": self._daily_done_today()}
+
+        def _daily_done_today(self):
+            return (self.store.meta_get("learn_daily") or {}).get("day") == self._today()
+
+        def daily_done(self, chat_id=None, lang=None):
+            """The daily five is done: +0.5 once a day. {"bonus": bool (given now), "done_today": True, "reader"}."""
+            lang = self._lang_code(lang) if lang else (self._game_lang(self._story_chat(chat_id)) or "de")
+            day = self._today()
+            with self.store.lock:
+                if (self.store.meta_get("learn_daily") or {}).get("day") == day:
+                    return {"bonus": False, "done_today": True, "reader": self.reader(lang)}
+                self.store.meta_set("learn_daily", {"day": day})
+            self._gain(chat_id, lang, self.DAILY_XP, "daily five")
+            return {"bonus": True, "done_today": True, "reader": self.reader(lang)}
+
+        # ---------- the weekly boss ----------
+
+        def boss_status(self, lang, now=None):
+            """{"ready", "next_at" (when time allows it; None: no boss yet), "points" earned since the last boss,
+            "points_needed"}. Ready: 7 days after the last passed boss (2 after a failed try) and 5 points earned since."""
+            lang = self._lang_code(lang)
+            now = time.time() if now is None else now
+            b = (self.store.meta_get("learn_boss") or {}).get(lang) or {}
+            at = max(float(b["last"]) + self.BOSS_DAYS * 86400 if b.get("last") else 0.0, float(b.get("retry_at") or 0))
+            points = self._earned(lang) - float(b.get("points_at_last") or 0)
+            return {"ready": now >= at and points >= self.BOSS_POINTS, "next_at": at or None, "points": round(points, 2),
+                    "points_needed": self.BOSS_POINTS}
+
+        def _boss_from(self, chat_id, c):
+            chars = c["cards"].get("character") or []
+            if not chars:
+                return "a friend"
+            try:
+                st = self.engine.world.state(chat_id, self.store.path_ids(chat_id))
+                here = self.prompt.present_characters(c, self._scene_text(chat_id), st["status"])
+            except Exception:
+                here = []
+            return (here or chars)[0]["name"]
+
+        def boss(self, chat_id, stop=None, force=False):
+            """A short voicemail from a character of the story, one step above the reader's band, with 3 questions and a
+            reply to write. The answers are checked by boss_check. None when the model gave nothing usable."""
+            stop = stop or self.halt
+            sid = self._story_chat(chat_id)
+            if not sid:
+                raise self.Error("The boss needs a story to come from.")
+            c = self.prompt.ctx(sid)
+            lang = Lang.code(c["cards"]) or "de"
+            if not force and not self.boss_status(lang)["ready"]:
+                raise self.Error("The boss isn't ready yet. Keep playing!")
+            label = Lang.LABEL.get(lang, lang)
+            rd = self.reader(lang)
+            step = rd["next_band"] or rd["band"]
+            who = self._boss_from(sid, c)
+            prompt = GAME_BOSS.format(who=who, lang=label, band=rd["band"], step=step,
+                                      size=self.BOSS_SIZE.get(step, "sentences of 3-6 words"),
+                                      scene=self._last_reply(sid)[-1200:] or "(the story is just starting)")
+            data = None
+            with LLM_CLIENT.lane(LLM.ASKED):
+                for attempt in range(2):
+                    got = self._ask_json(c, prompt + ("" if not attempt else "\nExactly 3 questions, 4 options each."),
+                                         1500, stop, temperature=0.7)
+                    if self.dead or stop.is_set():
+                        return None
+                    data = self._boss_parse(got)
+                    if data:
+                        break
+            if not data:
+                return None
+            boss = {"id": "b" + secrets.token_hex(4), "lang": lang, "kind": "voicemail", "from": who, **data}
+            with self.store.lock:
+                open_ = self.store.meta_get("learn_boss_open") or {}
+                open_[boss["id"]] = {**boss, "chat_id": sid, "band": rd["band"], "created": round(time.time(), 1)}
+                keep = sorted(open_, key=lambda k: open_[k].get("created") or 0)[-3:]
+                self.store.meta_set("learn_boss_open", {k: open_[k] for k in keep})
+            return boss
+
+        @staticmethod
+        def _boss_parse(got):
+            text = re.sub(r"\s+", " ", str(got.get("text") or "")).strip()
+            if not text:
+                return None
+            questions = []
+            for x in got.get("questions") or [] if isinstance(got.get("questions"), list) else []:
+                if not isinstance(x, dict):
+                    continue
+                opts = [re.sub(r"\s+", " ", str(o)).strip() for o in (x.get("options") or [])] \
+                    if isinstance(x.get("options"), list) else []
+                try:
+                    ans = int(x.get("answer"))
+                except (TypeError, ValueError):
+                    continue
+                q = re.sub(r"\s+", " ", str(x.get("q") or "")).strip()
+                if not q or len(opts) != 4 or not all(opts) or not 0 <= ans < 4:
+                    continue
+                order = list(range(4))
+                random.shuffle(order)  # the model tends to put the right one first
+                questions.append({"q": q, "options": [opts[i] for i in order], "answer": order.index(ans)})
+            if len(questions) < 3:
+                return None
+            return {"text": text, "en": re.sub(r"\s+", " ", str(got.get("en") or "")).strip(), "questions": questions[:3],
+                    "reply_prompt": re.sub(r"\s+", " ", str(got.get("reply_prompt") or "")).strip()
+                    or "Answer in a few words (a short phrase is fine)."}
+
+        def boss_check(self, boss_id, answers, reply="", chat_id=None, stop=None):
+            """Score a boss: the questions here (70 points), the reply through the correction (30: right 30, an attempt
+            in the language 20, anything else 5). {"score", "passed" (70 or more), "right": [bool], "reply_fix": the
+            correction shape or None, "band_before", "band_after"}. Passed: +5 and at least the next band; failed: no
+            penalty, ready again in 2 days. None when cancelled."""
+            stop = stop or self.halt
+            b = (self.store.meta_get("learn_boss_open") or {}).get(str(boss_id))
+            if not b:
+                raise self.Error("That boss fight is over. Start a new one when it is ready.")
+            lang = b["lang"]
+            qs = b["questions"]
+            answers = list(answers or [])
+            right = []
+            for i, q in enumerate(qs):
+                try:
+                    right.append(int(answers[i]) == int(q["answer"]))
+                except (IndexError, TypeError, ValueError):
+                    right.append(False)
+            reply = str(reply or "").strip()[:500]
+            fix, pts = None, 0.0
+            if reply:
+                with LLM_CLIENT.lane(LLM.ASKED):
+                    fix = self._check_text(b.get("chat_id") or chat_id, lang, reply, stop=stop)
+                if self.dead or stop.is_set():
+                    return None
+                in_lang = self.own_words(reply, lang) > 0
+                pts = 30.0 if in_lang and fix and fix["ok"] else 20.0 if in_lang else 5.0
+            score = int(round(70.0 * sum(right) / max(1, len(qs)) + pts))
+            passed = score >= self.BOSS_PASS
+            before = self.reader(lang)
+            cid = chat_id or b.get("chat_id")
+            with self.store.lock:
+                open_ = self.store.meta_get("learn_boss_open") or {}
+                if str(boss_id) not in open_:
+                    raise self.Error("That boss fight is over. Start a new one when it is ready.")
+                open_.pop(str(boss_id))
+                self.store.meta_set("learn_boss_open", open_)
+                data = self.store.meta_get("learn_boss") or {}
+                row = dict(data.get(lang) or {})
+                row["history"] = ((row.get("history") or []) + [{"at": round(time.time(), 1), "score": score,
+                                                                 "passed": passed}])[-20:]
+                if passed:
+                    row.update(last=round(time.time(), 1), retry_at=None)
+                else:
+                    row["retry_at"] = round(time.time() + self.BOSS_RETRY_DAYS * 86400, 1)
+                data[lang] = row
+                self.store.meta_set("learn_boss", data)
+            if passed:
+                nxt = before["next_band"]
+                self._gain(cid, lang, self.BOSS_XP, "boss", floor=Reader.start_of(nxt) if nxt else None)
+                with self.store.lock:  # the boss's own points do not count toward the next one
+                    data = self.store.meta_get("learn_boss") or {}
+                    data.setdefault(lang, {})["points_at_last"] = self._earned(lang)
+                    self.store.meta_set("learn_boss", data)
+                after = self.reader(lang)
+                self._event(cid, {"type": "boss_passed", "lang": lang, "score": score, "band": after["band"]})
+                self._badge(cid, "first_boss")
+            return {"score": score, "passed": passed, "right": right, "reply_fix": fix, "band_before": before["band"],
+                    "band_after": self.reader(lang)["band"]}
+
+        # ---------- badges and the whole picture ----------
+
+        def _badge(self, chat_id, bid):
+            """Award a badge once (badge event). False when it was there already."""
+            row = next((b for b in GAME_BADGES if b[0] == bid), None)
+            if not row:
+                return False
+            with self.store.lock:
+                got = self.store.meta_get("learn_badges") or {}
+                if bid in got:
+                    return False
+                got[bid] = round(time.time(), 1)
+                self.store.meta_set("learn_badges", got)
+            self._event(chat_id, {"type": "badge", "id": bid, "title": row[1], "desc": row[2]})
+            return True
+
+        def badges(self):
+            """Every badge in order: [{"id", "title", "desc", "at": ts or None (not earned yet)}]."""
+            got = self.store.meta_get("learn_badges") or {}
+            return [{"id": b, "title": t, "desc": d, "at": got.get(b)} for b, t, d in GAME_BADGES]
+
+        def game_state(self, chat_id):
+            """The page's game panel: {"chat_id", "on", "lang", "reader", "quests", "chunks", "boss": {"ready", "next_at",
+            ...}, "badges", "daily": {"done_today", "due"}, "collection": {"total", "mastered"}}."""
+            chat = self.store.chat(chat_id) if chat_id else None
+            c = self.prompt.ctx(chat_id) if chat else None
+            on = bool(c) and Reader.game_on(c)
+            lang = (Lang.code(c["cards"]) if c else "") or "de"
+            col = self.collection(lang)
+            due = len(self.daily(chat_id)["cards"])
+            return {"chat_id": chat_id, "on": on, "lang": lang, "reader": self.reader(lang),
+                    "quests": self.quests(chat_id) if chat else {"active": [], "done": [], "next_at": None, "turns": 0},
+                    "chunks": self.chunks(chat_id) if on else [], "boss": self.boss_status(lang), "badges": self.badges(),
+                    "daily": {"done_today": self._daily_done_today(), "due": due},
+                    "collection": {"total": col["total"], "mastered": col["mastered"]}}
+
+    return (GameMixin,)
 
 
 @app.cell(hide_code=True)
@@ -11867,6 +13259,10 @@ def _():
       target: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1"/>',
       timer: '<circle cx="12" cy="13" r="8"/><path d="M12 9v4l2 2M9 2h6"/>',
       play: '<circle cx="12" cy="12" r="9"/><path d="M10 8.5v7l5.5-3.5z"/>',
+      trophy: '<path d="M8 4h8v5a4 4 0 0 1-8 0V4z"/><path d="M8 6H5a3 3 0 0 0 3 4M16 6h3a3 3 0 0 1-3 4M12 13v4M9 20h6M10 17h4"/>',
+      star: '<path d="M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8-4.3-4.1 5.9-.9L12 3.5z"/>',
+      gamepad: '<rect x="3" y="7" width="18" height="11" rx="4"/><path d="M7.5 12.5h4M9.5 10.5v4M15.5 11.5h.01M17.5 13.5h.01"/>',
+      phone: '<path d="M5 4h3.5l2 5-2.4 1.5a11 11 0 0 0 5.4 5.4L15 13.5l5 2V19a2 2 0 0 1-2 2A16 16 0 0 1 3 6a2 2 0 0 1 2-2z"/>',
     };
     const icon = (n, cls = "") => `<svg class="qi ${cls}" viewBox="0 0 24 24" aria-hidden="true">${ICONS[n] || ""}</svg>`;
     const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -12173,6 +13569,8 @@ def _():
           <div class="qr-speaker-bar" hidden></div>
           <div class="qr-pending" hidden></div>
           <div class="qr-statusline" hidden></div>
+          <div class="qr-quest" hidden aria-label="Quest"></div>
+          <div class="qr-phrases" hidden role="group" aria-label="Phrases to try"></div>
           <div class="qr-hw" hidden aria-live="polite"></div>
           <form class="qr-form">
             <button type="button" class="qr-icon" data-act="attach" title="Attach files" aria-label="Attach files">${icon("clip")}</button>
@@ -12193,6 +13591,7 @@ def _():
       <div class="qr-modal" hidden><div class="qr-modal-box" role="dialog" aria-modal="true"><div class="qr-modal-head"><span class="qr-modal-title"></span>
         <button class="qr-icon" data-act="close-modal" aria-label="Close">${icon("x")}</button></div><div class="qr-modal-body"></div></div></div>
       <div class="qr-toasts"></div>
+      <div class="qr-cheers" role="status" aria-live="polite"></div>
       <input type="file" class="qr-file-db" accept=".sqlite,.db" hidden>
       <input type="file" class="qr-file-att" multiple hidden>
       <input type="file" class="qr-file-card" accept=".json,.png" hidden>
@@ -12210,7 +13609,10 @@ def _():
         setOv: {}, heard: new Set(), cloze: new Map(), wo: new Map(), woAsk: new Map(), woErr: new Map(), lc: null, deckKind: "all", ch: null, sess: null,
         skills: null, hw: null, rec: null, sttWait: new Map(), noVoice: new Set(), playing: null, pitches: new Map(), lsig: "",
         // the latest request id per answer kind, modals waiting for the one holding input to close, dictation generation
-        req: {}, modalQueue: [], dictGen: 0, guards: new Map() };
+        req: {}, modalQueue: [], dictGen: 0, guards: new Map(),
+        // game mode: its panel for the open chat, the word collection and its filter, the daily five, the boss, and per
+        // chat the text inserted into the draft (phrase chips, writing help): it goes with the message as not typed
+        game: null, coll: null, collF: "all", collN: 120, daily: null, boss: null, bossOpen: false, ins: new Map() };
       const rootActive = () => el.getRootNode().activeElement || document.activeElement;
       const els = new Map();
       const fol = follower(scroll, (on) => { $(".qr-jump").hidden = on; });
@@ -12444,13 +13846,15 @@ def _():
           : n.tagName === "SELECT" ? [...n.options].some((o) => o.selected !== o.defaultSelected) : n.value !== n.defaultValue));
       const recInModal = () => (!!(state.rec && state.rec.box && modal.contains(state.rec.box))
         || [...state.sttWait.values()].some((w) => w.box && modal.contains(w.box)));
-      const modalHeld = () => !modal.hidden && (modalDirty() || recInModal() || !!state.editSave || !!(state.sess && state.sess.steps[state.sess.i]));
+      const modalHeld = () => !modal.hidden && (modalDirty() || recInModal() || !!state.editSave || !!(state.sess && state.sess.steps[state.sess.i])
+        || !!state.bossOpen);
       // what the modal on screen holds ends with it: its recording, the wait for its text, a save in flight, the session
       function leaveModal(keepSess) {
         if (state.rec && state.rec.box && modal.contains(state.rec.box)) stopRec(true);
         for (const [k, w] of [...state.sttWait]) if (w.box && modal.contains(w.box)) { clearTimeout(w.timer); state.sttWait.delete(k); }
         state.editSave = null;
         if (!keepSess) state.sess = null;
+        if (state.bossOpen) { state.bossOpen = false; stopSpeech(); }
       }
       function focusModal() {
         const n = modalBody.querySelector("textarea, input:not([type=checkbox]):not([type=hidden]), select") || modalBody.querySelector(FOCUSABLE)
@@ -13059,7 +14463,7 @@ def _():
         if (state.tab === "story") refreshStory();
         if (state.tab === "cards" || state.tab === "story") send("library");
         if (state.tab === "memory") send("memory", { q: "" });
-        if (state.tab === "learn") { send("vocab"); send("skills"); }
+        if (state.tab === "learn") { send("vocab"); send("skills"); askGame(); state.coll = null; state.collWait = false; }
         renderDrawer();
       }
       function renderDrawer() {
@@ -13477,7 +14881,10 @@ def _():
             <button type="button" class="qr-btn qr-sm" data-act="lc-switch" aria-label="Switch the subject">${icon("swap")}Subject</button>
             <button type="button" class="qr-btn qr-sm" data-act="lc-save" aria-label="Save the sentence to the deck">${icon("bookmark")}Save</button>
             <button type="button" class="qr-btn qr-sm" data-act="lc-shadow" aria-label="Shadow: say the line after it">${icon("repeat")}Shadow</button>
-            <button type="button" class="qr-btn qr-sm" data-act="lc-explain" aria-label="Explain the grammar">${icon("learn")}Explain</button></div>`;
+            <button type="button" class="qr-btn qr-sm" data-act="lc-explain" aria-label="Explain the grammar">${icon("learn")}Explain</button></div>
+          ${gameOn() ? `<div class="qr-lc-game"><span class="qr-muted">The story's German is</span>
+            <button type="button" class="qr-chip" data-act="g-adjust" data-dir="easier" aria-label="Too hard: simpler German from the next reply">Too hard</button>
+            <button type="button" class="qr-chip" data-act="g-adjust" data-dir="harder" aria-label="Too easy: a bit more German from the next reply">Too easy</button></div>` : ""}`;
         placeCard();
       }
       function placeCard() {
@@ -13917,6 +15324,315 @@ def _():
         openModal("5-minute session", prog + body, { kind: "session" });
       }
 
+
+      // ---------- game mode (chat setting learn_game): play, never school ----------
+      // The reader's level (a band per language), quests the story offers, phrase chips sized to the band, the words
+      // collected with a rarity, the daily five, a weekly boss (a voicemail) and badges. Celebrations are small and pass by
+      // on their own: they never take focus or block typing. Everything the model or a card wrote is escaped.
+      const BANDS = [["A0", 0, 10], ["A1", 10, 25], ["A2", 25, 45], ["B1", 45, 65], ["B2", 65, 85], ["C1", 85, 100]];
+      const BAND_NAMES = { A0: "Starter", A1: "Beginner", A2: "Explorer", B1: "Talker", B2: "Storyteller", C1: "Native-like" };
+      const RARITY = [["common", "Common"], ["uncommon", "Uncommon"], ["rare", "Rare"], ["epic", "Epic"], ["unknown", "Unsorted"]];
+      const rarityOf = (w) => (["common", "uncommon", "rare", "epic"].includes(w && w.rarity) ? w.rarity : "unknown");
+      const gameOn = () => { const g = state.game, c = get("chat"); return !!(g && g.on && c.id && g.chat_id === c.id && storyChat()); };
+      const gameLang = () => ((state.game && state.game.lang) === "en" ? "en" : "de");
+      const gReader = () => (state.game && state.game.reader) || {};
+      const lowBand = () => ["A0", "A1", "A2"].includes(gReader().band);
+      const chunkBy = (cid) => ((state.game && state.game.chunks) || []).find((c) => c.id === cid);
+      function askGame() { if (get("chat").id && storyChat()) ask("game", "game"); }
+      // the collection is asked for once the Learn tab shows the game (and again after a new word)
+      function wantColl() {
+        if (!gameOn() || drawer.hidden || state.tab !== "learn" || state.coll || state.collWait) return;
+        state.collWait = true;
+        ask("collection", "collection", { lang: gameLang() });
+      }
+      // ---- what the reader inserts (phrase chips, writing help, a drafted reply) is not their own writing ----
+      const insList = () => { const k = String(get("chat").id || ""); if (!state.ins.has(k)) state.ins.set(k, []); return state.ins.get(k); };
+      function addInserted(...texts) {
+        const l = insList();
+        for (const t of texts) {
+          // a phrase with a slot goes as its fixed parts: what the reader puts in the slot is theirs
+          for (const p of String(t || "").split("___").map((x) => x.replace(/\s+/g, " ").trim()).filter((x) => /\p{L}/u.test(x))) if (!l.includes(p)) l.push(p);
+        }
+        if (l.length > 20) l.splice(0, l.length - 20);
+      }
+      // a phrase goes in at the caret; its ___ slot comes selected, so typing fills it
+      function insertAtCaret(text) {
+        const t = String(text || "").trim();
+        if (!t) return;
+        const v = input.value;
+        const s = Number.isInteger(input.selectionStart) ? input.selectionStart : v.length;
+        const e2 = Number.isInteger(input.selectionEnd) ? Math.max(s, input.selectionEnd) : s;
+        let before = v.slice(0, s), after = v.slice(e2);
+        if (before && !/\s$/.test(before)) before += " ";
+        if (after && !/^[\s.,!?;:)]/.test(after)) after = ` ${after}`;
+        input.value = before + t + after;
+        const slot = t.indexOf("___"), at = before.length + (slot >= 0 ? slot : t.length);
+        input.focus({ preventScroll: true });
+        input.setSelectionRange(at, slot >= 0 ? at + 3 : at);
+        grow();
+        const cid = get("chat").id;
+        if (cid) { drafts.set(String(cid), input.value); clearTimeout(draftTimer); draftTimer = setTimeout(() => saveDraft(cid, input.value), 400); }
+        addInserted(t);
+      }
+      function chunkChip(ch) {
+        const tip = [ch.en ? `EN: ${ch.en}` : "", ch.id_ ? `ID: ${ch.id_}` : ""].filter(Boolean).join(" · ");
+        return `<button type="button" class="qr-phrase${ch.mastered ? " done" : ""}" data-act="chunk" data-text="${esc(ch.text)}" title="${esc(tip)}"
+          aria-label="Insert ${esc(ch.text)}${tip ? ` (${esc(tip)})` : ""}"><span lang="${gameLang()}">${esc(ch.text)}</span>${ch.mastered ? icon("check") : ""}</button>`;
+      }
+      // ---- chat view: the quest strip and the phrase bar above the message box ----
+      const questMin = () => prefNow("qr-qmin", "0") === "1";
+      function renderQuest() {
+        const box = $(".qr-quest");
+        const qs = gameOn() ? ((state.game.quests || {}).active || []) : [];
+        box.hidden = !qs.length;
+        if (!qs.length) { box.innerHTML = ""; return; }
+        const min = questMin();
+        box.classList.toggle("min", min);
+        const head = `<div class="qr-quest-head">${icon("flag")}<span class="qr-quest-k">Quest</span><b>${esc(qs[0].title)}</b>${qs.length > 1 ? `<span class="qr-muted">+${qs.length - 1}</span>` : ""}
+          <button type="button" class="qr-icon qr-xs qr-quest-tog" data-act="quest-min" aria-expanded="${!min}" title="${min ? "Show the quest" : "Hide the quest details"}" aria-label="${min ? "Show the quest" : "Hide the quest details"}">${icon("down")}</button></div>`;
+        box.innerHTML = head + (min ? "" : qs.map((q, i) => {
+          const hints = (q.hint_chunks || []).map(chunkBy).filter(Boolean);
+          return `<div class="qr-quest-row">${i ? `<b class="qr-quest-t2">${esc(q.title)}</b>` : ""}<div class="qr-quest-goal">${esc(q.goal)}</div>
+            ${hints.length ? `<div class="qr-quest-hints" role="group" aria-label="Phrases for this quest">${hints.map(chunkChip).join("")}</div>` : ""}</div>`;
+        }).join(""));
+      }
+      function renderPhrases() {
+        const box = $(".qr-phrases");
+        // the quest strip, when open, shows its own phrases
+        const shown = new Set(gameOn() && !questMin() ? ((state.game.quests || {}).active || []).flatMap((q) => q.hint_chunks || []) : []);
+        const chs = gameOn() && lowBand() ? (state.game.chunks || []).filter((c) => !shown.has(c.id)) : [];
+        box.hidden = !chs.length;
+        box.innerHTML = chs.length ? `<span class="qr-phr-k">${icon("sparkles")}Try</span>${chs.map(chunkChip).join("")}` : "";
+      }
+      // ---- celebrations: small, they pass by on their own ----
+      function cheer(cls, title, sub = "", ic = "sparkles", big = false) {
+        const box = $(".qr-cheers"), n = document.createElement("div");
+        n.className = `qr-cheer ${cls}${big ? " big" : ""}`;
+        n.innerHTML = `<span class="qr-cheer-i">${icon(ic)}</span><span class="qr-cheer-t"><b>${esc(title)}</b>${sub ? `<small>${esc(sub)}</small>` : ""}</span>`;
+        n.addEventListener("click", () => n.remove());
+        box.appendChild(n);
+        while (box.children.length > 4) box.firstElementChild.remove();
+        setTimeout(() => n.remove(), big ? 6500 : 4500);
+      }
+      function xpFloat(gain) {
+        const g = Number(gain) || 0;
+        if (g <= 0) return;
+        const n = document.createElement("span");
+        n.className = "qr-xp";
+        n.setAttribute("aria-hidden", "true");
+        n.textContent = `+${g < 0.1 ? g.toFixed(2) : g.toFixed(1)}`;
+        $(".qr-composer").appendChild(n);
+        setTimeout(() => n.remove(), 1800);
+      }
+      function onGameEvent(ev) {
+        const L = LANG_NAMES[ev.lang] || "";
+        const q = ev.quest || {};
+        switch (ev.type) {
+          case "level_up": cheer("qr-cheer-level", `Level up! ${L ? `${L} ` : ""}${ev.band || ""}`.trim(), BAND_NAMES[ev.band] ? `${BAND_NAMES[ev.band]} now. The story's ${L || "language"} grows with you.` : "", "trophy", true); break;
+          case "quest_done": cheer("qr-cheer-quest", `Quest done: ${q.title || ""}`, ev.why || "Nice one.", "flag"); break;
+          case "quest_new": cheer("qr-cheer-new", `New quest: ${q.title || ""}`, q.goal || "", "target"); break;
+          case "new_word": {
+            const r = rarityOf(ev);
+            if (r !== "rare" && r !== "epic") break;
+            cheer(`qr-cheer-word r-${r}`, `${r === "epic" ? "Epic" : "Rare"} word: ${ev.term || ""}`, "Added to your collection.", "star");
+            state.coll = null; wantColl();
+            break; }
+          case "badge": cheer("qr-cheer-badge", `Badge: ${ev.title || ""}`, ev.desc || "", "trophy"); break;
+          case "boss_passed": cheer("qr-cheer-boss", "Boss beaten!", `${Number(ev.score) || 0}/100${ev.band ? ` · ${L ? `${L} ` : ""}${ev.band}` : ""}`, "trophy", true); break;
+          case "xp":
+            xpFloat(ev.gain);
+            if (ev.reader && state.game && (!ev.lang || ev.lang === state.game.lang)) { state.game.reader = ev.reader; renderPlay(); }
+            break;
+          default: break;
+        }
+      }
+      // ---- the Learn tab's Play section ----
+      const pct = (x) => Math.max(0, Math.min(100, Math.round((Number(x) || 0) * 100)));
+      const daysFrom = (t) => {
+        const s = Number(t) - Date.now() / 1000;
+        if (!(s > 0)) return "";
+        const h = Math.ceil(s / 3600);
+        return h < 24 ? `in ${h} ${h === 1 ? "hour" : "hours"}` : `in ${Math.ceil(h / 24)} ${Math.ceil(h / 24) === 1 ? "day" : "days"}`;
+      };
+      function readerHTML(g) {
+        const r = g.reader || {}, L = LANG_NAMES[g.lang] || "German", p = pct(r.progress), band = r.band || "A0";
+        const val = Number(r.value) || 0;
+        return `<div class="qr-gcard qr-reader">
+          <div class="qr-reader-top"><span class="qr-band" aria-hidden="true">${esc(band)}</span>
+            <div class="qr-reader-name"><b>${esc(BAND_NAMES[band] || r.label || band)}</b><span class="qr-muted">Your ${esc(L)} · ${r.next_band ? `${p}% of the way to ${esc(r.next_band)}` : "top level"}</span></div></div>
+          <div class="qr-sbar qr-reader-bar" role="progressbar" aria-label="Your ${esc(L)} level ${esc(band)}: progress to ${esc(r.next_band || "the top")}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${p}"><i style="width:${p}%"></i></div>
+          <div class="qr-row qr-wrap qr-reader-ctl"><label class="qr-inline">My level<select class="qr-reader-sel" aria-label="My ${esc(L)} level">${BANDS.map(([b, lo, hi]) =>
+            `<option value="${(lo + hi) / 2}" ${b === band ? "selected" : ""}>${b} ${BAND_NAMES[b]}</option>`).join("")}</select></label>
+            <button type="button" class="qr-btn qr-sm" data-act="g-adjust" data-dir="easier" aria-label="Too hard: simpler ${esc(L)} from the next reply">Too hard</button>
+            <button type="button" class="qr-btn qr-sm" data-act="g-adjust" data-dir="harder" aria-label="Too easy: a bit more ${esc(L)} from the next reply">Too easy</button></div>
+          <div class="qr-help">The story sizes the ${esc(L)} you read to this level (${Math.round(val)}/100). Your own ${esc(L)} words move it up.</div></div>`;
+      }
+      function questsHTML(g) {
+        const Q = g.quests || {}, act = Q.active || [], done = Q.done || [];
+        const rows = act.map((q) => {
+          const hints = (q.hint_chunks || []).map(chunkBy).filter(Boolean);
+          return `<div class="qr-gquest"><div class="qr-gquest-top">${icon("flag")}<b>${esc(q.title)}</b>
+              <button type="button" class="qr-btn qr-sm" data-act="quest-skip" data-qid="${esc(q.id)}" aria-label="Skip the quest ${esc(q.title)}">Skip</button></div>
+            <div class="qr-gquest-goal">${esc(q.goal)}</div>${hints.length ? `<div class="qr-quest-hints" role="group" aria-label="Phrases for this quest">${hints.map(chunkChip).join("")}</div>` : ""}</div>`;
+        }).join("");
+        const full = act.length >= 2;
+        return `<div class="qr-gsec"><div class="qr-gsec-h"><b>Quests</b>${done.length ? `<span class="qr-muted">${done.length} done lately</span>` : ""}</div>
+          ${rows || '<div class="qr-muted">No quest right now. The story offers one every few turns, or ask for one.</div>'}
+          <div class="qr-row"><button type="button" class="qr-btn qr-sm" data-act="quest-new" ${state.questWait || full ? "disabled" : ""} ${full ? 'title="Two quests are running. Finish or skip one first."' : ""}>${icon("plus")}${state.questWait ? "Thinking of a quest…" : "New quest"}</button></div>
+          ${done.length ? `<details class="qr-gdone" data-key="g-done" ${state.open.has("g-done") ? "open" : ""}><summary>Done lately</summary>${done.map((q) =>
+            `<div class="qr-gdone-row">${icon("check")}<span><b>${esc(q.title)}</b>${q.why ? `<small>${esc(q.why)}</small>` : ""}</span></div>`).join("")}</details>` : ""}</div>`;
+      }
+      function bossCardHTML(g) {
+        const b = g.boss || {}, need = Number(b.points_needed) || 5, have = Math.max(0, Number(b.points) || 0);
+        const when = b.next_at ? daysFrom(b.next_at) : "";
+        const left = Math.max(0, need - have);
+        let body;
+        if (b.ready) body = `<div>A voicemail is waiting for you. Listen, answer three questions and reply.</div>
+          <div class="qr-row"><button type="button" class="qr-btn qr-sm qr-primary" data-act="boss-start" ${state.bossWait ? "disabled" : ""}>${icon("play")}${state.bossWait ? "Recording the voicemail…" : "Start"}</button></div>`;
+        else {
+          const parts = [];
+          if (when) parts.push(`comes ${when}`);
+          if (left > 0) parts.push(`${left.toFixed(1)} more ${left === 1 ? "point" : "points"} from playing`);
+          body = `<div class="qr-muted">The next voicemail ${parts.join(" and ") || "comes soon"}.</div>
+            <div class="qr-sbar qr-boss-bar" role="progressbar" aria-label="Points toward the boss" aria-valuemin="0" aria-valuemax="${need}" aria-valuenow="${Math.min(need, have).toFixed(1)}"><i style="width:${Math.round(100 * Math.min(1, have / need))}%"></i></div>`;
+        }
+        return `<div class="qr-gcard qr-gboss"><div class="qr-gsec-h">${icon("phone")}<b>Weekly boss</b>${b.ready ? '<span class="qr-badge qr-ready">Ready</span>' : ""}</div>${body}</div>`;
+      }
+      function dailyHTML(g) {
+        const info = g.daily || {}, D = state.daily;
+        let body;
+        if (D && D.finished) body = `<div><b>Daily five done!</b> ${D.graded} ${D.graded === 1 ? "card" : "cards"} reviewed${D.bonus ? " · +0.5 to your level" : ""}.</div>
+          <div class="qr-row"><button type="button" class="qr-btn qr-sm" data-act="daily-close">Close</button></div>`;
+        else if (D && D.cards[D.i]) body = `<div class="qr-help">Card ${D.i + 1} of ${D.cards.length}</div><div class="qr-daily-card">${flashHTML(D.cards[D.i], "dl-grade")}</div>
+          <div class="qr-row"><button type="button" class="qr-btn qr-sm" data-act="daily-close">Stop for now</button></div>`;
+        else if (info.done_today) body = `<div class="qr-muted">${icon("check")} Done today. Come back tomorrow for five more.</div>
+          <div class="qr-row"><button type="button" class="qr-btn qr-sm" data-act="daily-start" ${state.dailyWait ? "disabled" : ""}>Practise again</button></div>`;
+        else if (!Number(info.due)) body = '<div class="qr-muted">No cards yet. Words from the story land here as you play.</div>';
+        else body = `<div>${Number(info.due)} ${Number(info.due) === 1 ? "card is" : "cards are"} ready for today.</div>
+          <div class="qr-row"><button type="button" class="qr-btn qr-sm qr-primary" data-act="daily-start" ${state.dailyWait ? "disabled" : ""}>${icon("timer")}${state.dailyWait ? "Getting the cards…" : "Start"}</button></div>`;
+        return `<div class="qr-gcard qr-gdaily"><div class="qr-gsec-h">${icon("repeat")}<b>Daily five</b></div>${body}</div>`;
+      }
+      function collHTML(g) {
+        const co = state.coll, sum = g.collection || {};
+        const head = `<summary>${icon("right", "qr-sum-i")}<b>Collection</b><span class="qr-muted">${fmtN(sum.total)} ${Number(sum.total) === 1 ? "word" : "words"} · ${fmtN(sum.mastered)} mastered</span></summary>`;
+        let body;
+        if (!co) body = '<div class="qr-muted">Loading…</div>';
+        else if (co.error) body = `<div class="qr-muted">${esc(co.error)}</div>`;
+        else {
+          const by = co.by_rarity || {}, F = state.collF, lang = co.lang === "en" ? "en" : "de";
+          const words = (co.words || []).filter((w) => F === "all" || rarityOf(w) === F);
+          const chips = [["all", "All", Number(co.total) || 0], ...RARITY.map(([k, l]) => [k, l, Number(by[k]) || 0]).filter(([k, , n]) => k !== "unknown" || n)];
+          const lim = state.collN;
+          body = `<div class="qr-deck-kinds" role="group" aria-label="Rarity">${chips.map(([k, l, n]) => `<button type="button" class="qr-chip ${k === "all" ? "" : `r-${k}`} ${F === k ? "on" : ""}" data-act="coll-f" data-r="${k}" aria-pressed="${F === k}" aria-label="${l}: ${n}">${k === "all" ? "" : '<i class="qr-rdot" aria-hidden="true"></i>'}${l}<span class="qr-muted">${n}</span></button>`).join("")}</div>
+            <div class="qr-words">${words.slice(0, lim).map((w) => `<div class="qr-word r-${rarityOf(w)}"><b lang="${lang}">${esc(w.term)}</b><small>${esc(w.translation || "")}</small>${Number(w.interval) >= 21 ? `<span class="qr-word-m" title="Mastered">${icon("check")}<span class="qr-sr">mastered</span></span>` : ""}</div>`).join("")
+              || `<div class="qr-muted">${F === "all" ? "Words you meet in the story land here." : "None of these yet."}</div>`}</div>
+            ${words.length > lim ? `<button type="button" class="qr-btn qr-sm" data-act="coll-more">Show all ${words.length}</button>` : ""}`;
+        }
+        return `<details class="qr-gcoll" data-key="g-coll" ${state.open.has("g-coll") ? "open" : ""}>${head}${body}</details>`;
+      }
+      function badgesHTML(g) {
+        const list = g.badges || [], got = list.filter((b) => b.at).length;
+        return `<details class="qr-gbadges" data-key="g-badges" ${state.open.has("g-badges") ? "open" : ""}><summary>${icon("right", "qr-sum-i")}<b>Badges</b><span class="qr-muted">${got} of ${list.length}</span></summary>
+          <div class="qr-badges">${list.map((b) => `<div class="qr-bdg ${b.at ? "got" : "locked"}"><span class="qr-bdg-i">${icon(b.at ? "trophy" : "lock")}</span>
+            <span class="qr-bdg-t"><b>${esc(b.title)}</b><small>${esc(b.desc || "")}</small><span class="qr-sr">${b.at ? "earned" : "not earned yet"}</span></span></div>`).join("")}</div></details>`;
+      }
+      const gameSwitch = (on) => `<button type="button" class="qr-switch" role="switch" aria-checked="${on}" data-act="game-toggle" aria-label="Game mode">${on ? "On" : "Off"}</button>`;
+      function playInner() {
+        const c = get("chat"), g = state.game && state.game.chat_id === c.id ? state.game : null;
+        const h = (on) => `<h4>${icon("gamepad")}Play <span class="qr-play-sw">${gameSwitch(on)}</span></h4>`;
+        if (!g) return `${h(false)}<div class="qr-muted">Loading…</div>`;
+        if (!g.on) return `${h(false)}<div class="qr-muted">Game mode turns the story into play: German sized to your level, quests, phrases to try, a word collection and a weekly boss. No penalties.</div>`;
+        return `${h(true)}${readerHTML(g)}${questsHTML(g)}${bossCardHTML(g)}${dailyHTML(g)}${collHTML(g)}${badgesHTML(g)}`;
+      }
+      function playHTML() {
+        const c = get("chat");
+        return c.id && storyChat() ? `<section class="qr-play" aria-label="Play">${playInner()}</section>` : "";
+      }
+      // The control that has focus in the drawer, as a selector that finds its twin after a redraw ("" for none).
+      function focusKey(n) {
+        if (!n || !dbody.contains(n)) return "";
+        if (n.dataset && n.dataset.act) return ["act", "id", "r", "dir", "grade", "kind", "qid"].filter((k) => n.dataset[k] != null)
+          .map((k) => `[data-${k}="${CSS.escape(n.dataset[k])}"]`).join("");
+        if (n.tagName === "SUMMARY") {
+          const d = n.closest("details[data-key]");
+          if (d) return `details[data-key="${CSS.escape(d.dataset.key)}"] > summary`;
+          if (n.closest(".qr-daily-card")) return ".qr-daily-card summary";
+        }
+        return "";
+      }
+      // a redraw took the focused control away: its twin (or the one asked for) gets focus again
+      function refocus(key, root = dbody) {
+        const now = rootActive();
+        if (!key || (now && now !== document.body && now.isConnected && el.contains(now))) return;
+        const n = root.querySelector(key);
+        if (n) n.focus({ preventScroll: true });
+      }
+      function keepFocus(run) { const k = focusKey(rootActive()); run(); refocus(k); }
+      // the Play section again (only it, unless it should come or go); focus goes back to the control it had
+      function renderPlay(focusSel) {
+        if (drawer.hidden || state.tab !== "learn") return;
+        const box = dbody.querySelector(".qr-play"), want = !!(get("chat").id && storyChat());
+        if (!box || !want) { if (want !== !!box) keepFocus(renderDrawer); return; }
+        const k = focusSel || focusKey(rootActive());
+        redraw(box, playInner);
+        refocus(k, box);
+      }
+      function renderGame() { renderQuest(); renderPhrases(); renderPlay(); wantColl(); }
+      // ---- the daily five (the deck's review cards, five a day) ----
+      function dailyStart(d) {
+        const cards = Array.isArray(d.cards) ? d.cards : [];
+        if (!cards.length) { state.daily = null; toast("No cards to review yet. Words from the story land here as you play."); renderPlay(); return; }
+        state.daily = { cards, i: 0, graded: 0, finished: false, bonus: false };
+        renderPlay('.qr-daily-card summary');
+      }
+      // ---- the weekly boss: a voicemail from a character ----
+      function bossHTML() {
+        const B = state.boss, d = B.d, lang = d.lang === "en" ? "en" : "de";
+        const qs = Array.isArray(d.questions) ? d.questions : [];
+        if (B.result) {
+          const r = B.result, sc = Math.max(0, Math.min(100, Math.round(Number(r.score) || 0))), right = Array.isArray(r.right) ? r.right : [];
+          const fix = r.reply_fix && typeof r.reply_fix === "object" ? r.reply_fix : null;
+          const up = r.band_after && r.band_before && r.band_after !== r.band_before;
+          return `<div class="qr-boss-res">
+            <div class="qr-score ${r.passed ? "ok" : ""}"><b>${sc}</b><span>/100</span></div>
+            <p class="qr-boss-msg" tabindex="-1" data-focus><b>${r.passed ? "You beat the boss!" : "Good try! The next voicemail comes in two days."}</b></p>
+            <p class="qr-boss-band">${up ? `${icon("trophy")}<span>Level <b>${esc(r.band_before)}</b> → <b>${esc(r.band_after)}</b></span>` : `<span class="qr-muted">Your level: ${esc(r.band_after || r.band_before || "")}</span>`}</p>
+            <ol class="qr-bres">${qs.map((q, i) => { const ok = !!right[i], ans = (q.options || [])[q.answer];
+              return `<li class="${ok ? "ok" : "miss"}">${icon(ok ? "check" : "right")}<span><span>${esc(q.q)}</span><small>${ok ? "Right" : "The answer"}: ${esc(ans ?? "")}</small><span class="qr-sr">${ok ? "you got it" : "not this time"}</span></span></li>`; }).join("")}</ol>
+            ${fix ? `<details class="qr-corr ${fix.ok ? "ok" : "fix"} qr-boss-fix" data-key="boss-fix"><summary>${fix.ok ? `${icon("check")}<span>Your reply looks right</span>` : `${icon("edit")}<span>See a better way to say your reply</span>`}</summary>
+              <div class="qr-corr-body"><div class="qr-corr-row"><span class="qr-corr-k">You wrote</span><span lang="${lang}">${esc(fix.original || B.reply || "")}</span></div>${corrBody(fix, "boss", 0)}</div></details>` : ""}
+            <details class="qr-boss-tr"><summary>Show the voicemail with its translation</summary><div class="qr-boss-text" lang="${lang}">${esc(d.text)}</div>${d.en ? `<div class="qr-muted">${esc(d.en)}</div>` : ""}</details>
+            <div class="qr-row"><button type="button" class="qr-btn qr-sm" data-act="boss-play" aria-label="Play the voicemail again">${icon("volume")}Play again</button>
+              <button type="button" class="qr-btn qr-primary" data-act="close-modal">Close</button></div></div>`;
+        }
+        return `<div class="qr-boss">
+          <p class="qr-help">${esc(d.from || "Someone")} left you a voicemail. Listen (as often as you like), then answer.</p>
+          <div class="qr-row qr-wrap"><button type="button" class="qr-btn qr-primary" data-act="boss-play" aria-label="Play the voicemail">${icon("volume")}Play</button>
+            <button type="button" class="qr-btn qr-sm" data-act="boss-text" aria-expanded="false">Show text</button></div>
+          <div class="qr-boss-text" lang="${lang}" hidden>${esc(d.text)}</div>
+          ${qs.map((q, i) => `<fieldset class="qr-bq"><legend>${i + 1}. ${esc(q.q)}</legend>${(q.options || []).map((o, j) =>
+            `<label class="qr-check"><input type="radio" name="qr-bq-${i}" value="${j}"> <span>${esc(o)}</span></label>`).join("")}</fieldset>`).join("")}
+          <label class="qr-boss-rl">${esc(d.reply_prompt || "Answer in a few words.")}<textarea class="qr-boss-reply" rows="2" lang="${lang}" aria-label="Your reply"></textarea></label>
+          <div class="qr-boss-err qr-muted" role="status"></div>
+          <div class="qr-row"><button type="button" class="qr-btn qr-primary" data-act="boss-submit">${icon("send")}Submit</button></div></div>`;
+      }
+      // the voicemail or its result in the modal; it holds input until it closes (late answers wait: modalHeld)
+      function bossShow() {
+        if (!state.boss) return;
+        openModal(`Voicemail from ${state.boss.d.from || "a friend"}`, bossHTML());
+        state.bossOpen = true;
+        // the result's message, or Play (not the first answer: nothing is picked before listening)
+        const f = modalBody.querySelector(state.boss.result ? "[data-focus]" : '[data-act="boss-play"]');
+        if (f) f.focus({ preventScroll: true });
+      }
+      function bossSync() {  // the Submit button and the error line, without redrawing what was typed
+        const B = state.boss, btn = modalBody.querySelector('[data-act="boss-submit"]'), err = modalBody.querySelector(".qr-boss-err");
+        if (!B || !btn) return;
+        btn.disabled = !!B.checking;
+        btn.innerHTML = B.checking ? "Checking…" : `${icon("send")}${B.err ? "Try again" : "Submit"}`;
+        if (err) err.textContent = B.err || "";
+      }
+
       // ---------- pamor (fame) ----------
       const FAME_LEVELS = ["bintang", "terkenal", "dikenal di lingkungannya", "biasa"], TOP_FAME = ["bintang", "terkenal"];
       function topHTML(st) {
@@ -14033,7 +15749,7 @@ def _():
           : '<section><h4>Practice</h4><p class="qr-muted">Open a story chat for the 5-minute session and the challenges.</p></section>';
         const empty = { mistake: "Mistakes you save from corrections land here.", sentence: "Save sentences from the line card: point at or tap a German line.",
           word: "New German words from the story land here.", all: "New German words from the story land here; save sentences and mistakes as you play." }[K];
-        return `${practice}
+        return `${playHTML()}${practice}
           <section><h4>Flashcards (${due.length} due)</h4>
             <div class="qr-deck-kinds" role="group" aria-label="Deck">${kinds.map(([k, l]) => `<button class="qr-chip ${K === k ? "on" : ""}" data-act="deck-kind" data-kind="${k}" aria-pressed="${K === k}" aria-label="${l}: ${dueN(k)} due">${l}<span class="qr-muted">${dueN(k)}</span></button>`).join("")}</div>
             ${card ? flashHTML(card) : `<div class="qr-muted">Nothing due${K === "all" ? "" : " in this deck"}.</div>`}</section>
@@ -14154,6 +15870,7 @@ def _():
       input.addEventListener("input", () => {
         const cid = get("chat").id, t = input.value;
         if (!cid) return;
+        if (!t.trim()) state.ins.delete(String(cid));  // an emptied draft has nothing inserted left
         drafts.set(String(cid), t);
         clearTimeout(draftTimer);
         draftTimer = setTimeout(() => saveDraft(cid, t), 400);
@@ -14178,14 +15895,17 @@ def _():
         if (state.rec && state.rec.purpose === "dictate") stopRec(true);
         dropDictation();
         const cid = get("chat").id;
+        // text put in from phrase chips or the writing help (still in the message) does not count as the reader's own
+        const insAll = state.ins.get(String(cid)) || [], inserted = insAll.filter((x) => text.includes(x));
+        state.ins.delete(String(cid));
         state.sending = true; input.value = ""; state.pending = []; renderPending(); grow();
         clearTimeout(draftTimer); saveDraft(cid, "");
         try {
           const files = await Promise.all(pending.map(async (f) => ({ name: f.name, mime: f.type || "", b64: await readB64(f) })));
-          send("send", { text, files });
+          send("send", inserted.length ? { text, files, inserted } : { text, files });
           fol.jump();
         } catch (err) {
-          input.value = text; state.pending = pending; renderPending(); grow(); saveDraft(cid, text);
+          input.value = text; state.pending = pending; renderPending(); grow(); saveDraft(cid, text); state.ins.set(String(cid), insAll);
           toast(`Could not read the attachment: ${err}`, "error");
         } finally { state.sending = false; }
       });
@@ -14201,6 +15921,7 @@ def _():
         const d = e.target;
         if (!(d instanceof HTMLDetailsElement) || !d.dataset.key) return;
         d.open ? state.open.add(d.dataset.key) : state.open.delete(d.dataset.key);
+        if (d.dataset.key === "g-coll" && d.open) wantColl();
       }, true);
       $(".qr-file-db").addEventListener("change", (e) => {
         const f = e.target.files?.[0]; e.target.value = "";
@@ -14281,6 +16002,7 @@ def _():
             if (t.dataset.set === "stt_engine") renderDrawer();
           }
         } else if (t.classList.contains("qr-lc-pref")) { setPref("qr-lc", t.checked ? "1" : "0"); applyLearn(); if (!t.checked) closeCard(); }
+        else if (t.classList.contains("qr-reader-sel")) ask("reader_set", "game", { lang: gameLang(), value: Number(t.value) });
         else if (t.classList.contains("qr-dlang")) { setPref("qr-dlang", t.value); syncMic(); }
         else if (t.dataset.smp) {
           const s = { ...((get("chat").settings || {}).sampling || {}) };
@@ -14423,7 +16145,8 @@ def _():
           case "sh-play": { const box = btn.closest(".qr-shadow"), lang = box.dataset.lang === "en" ? "en" : "de"; if (lang === "de") markHeard(speechOf(box.dataset.text)); speak([{ text: speechOf(box.dataset.text), lang }]); break; }
           case "sh-go": shadowGo(btn.closest(".qr-shadow")); break;
           case "save-mistake": {
-            const c = btn.dataset.src === "ch" ? state.ch && state.ch.result : (findItem(id) || {}).correction;
+            const c = btn.dataset.src === "ch" ? state.ch && state.ch.result
+              : btn.dataset.src === "boss" ? state.boss && state.boss.result && state.boss.result.reply_fix : (findItem(id) || {}).correction;
             if (c) send("save_card", { kind: "mistake", term: c.original || "", translation: c.corrected || "", note: (c.why || []).join(" "), example: c.natural || "" });
             break; }
           case "help-write": {
@@ -14436,6 +16159,7 @@ def _():
             const h = state.hw, o = h && (h.options || [])[Number(btn.dataset.i)];
             if (!o) break;
             input.value = [h.action, o.text].map((x) => String(x || "").trim()).filter(Boolean).join(" ");
+            state.ins.set(String(get("chat").id || ""), []); addInserted(h.action, o.text);
             grow(); input.focus(); state.hw = null; renderHw(); break; }
           case "dictate": dictate(); break;
           case "deck-kind": state.deckKind = btn.dataset.kind || "all"; renderDrawer(); break;
@@ -14579,6 +16303,41 @@ def _():
           case "correct": btn.disabled = true; btn.textContent = "Correcting…"; send("correct", { mid: id });
             setTimeout(() => { if (btn.isConnected) { btn.disabled = false; btn.textContent = "Try again"; } }, 60000); break;
           case "vocab-del": send("vocab_delete", { vid: id }); break;
+          // game mode
+          case "chunk": insertAtCaret(btn.dataset.text); break;
+          case "quest-min": setPref("qr-qmin", questMin() ? "0" : "1"); renderQuest(); renderPhrases(); { const t = $(".qr-quest-tog"); if (t) t.focus({ preventScroll: true }); } break;
+          case "game-toggle": { const g = state.game, on = !(g && g.on); if (!guard("game-toggle", 1200)) break;
+            ask("game_set", "game", { on }); if (g) { g.on = on; renderGame(); } break; }
+          case "g-adjust": { const dir = btn.dataset.dir === "harder" ? "harder" : "easier"; if (!guard(`g-adjust-${dir}`, 1500)) break;
+            ask("reader_adjust", "game", { lang: gameLang(), direction: dir });
+            toast(dir === "easier" ? "Got it: simpler German from the next reply." : "Got it: a bit more German from the next reply."); break; }
+          case "quest-new": if (state.questWait) break; state.questWait = ask("quest_new", "quest"); renderPlay();
+            clearTimeout(state.questTimer); state.questTimer = setTimeout(() => { if (state.questWait) { state.questWait = 0; renderPlay(); } }, 90000); break;
+          case "quest-skip": { const qid = btn.dataset.qid; if (!qid || !guard(`skip-${qid}`, 3000)) break;
+            ask("quest_skip", "game", { qid }); break; }
+          case "boss-start": if (state.bossWait) break; state.bossWait = ask("boss", "boss"); renderPlay();
+            clearTimeout(state.bossTimer); state.bossTimer = setTimeout(() => { if (state.bossWait) { state.bossWait = 0; renderPlay(); failToast("No voicemail came back. Try again."); } }, 120000); break;
+          case "boss-play": { const B = state.boss; if (!B) break; B.played = true; speak([{ text: String(B.d.text || ""), lang: B.d.lang === "en" ? "en" : "de" }]); break; }
+          case "boss-text": { const t = modalBody.querySelector(".qr-boss .qr-boss-text"); if (!t) break; t.hidden = !t.hidden;
+            btn.textContent = t.hidden ? "Show text" : "Hide text"; btn.setAttribute("aria-expanded", String(!t.hidden)); break; }
+          case "boss-submit": {
+            const B = state.boss; if (!B || B.checking || B.result) break;
+            const qs = B.d.questions || [];
+            const answers = qs.map((q, i) => { const r = modalBody.querySelector(`input[name="qr-bq-${i}"]:checked`); return r ? Number(r.value) : -1; });
+            if (answers.some((x) => x < 0)) { B.err = "Pick an answer for each question (a guess is fine)."; bossSync(); break; }
+            const ta = modalBody.querySelector(".qr-boss-reply");
+            B.reply = ta ? ta.value.trim() : ""; B.err = ""; B.checking = true;
+            ask("boss_check", "boss_result", { id: B.d.id, answers, reply: B.reply });
+            clearTimeout(B.timer); B.timer = setTimeout(() => { if (state.boss === B && B.checking) { B.checking = false; B.err = "No answer came back. Try again."; bossSync(); } }, 120000);
+            bossSync(); break; }
+          case "daily-start": if (state.dailyWait) break; state.dailyWait = ask("daily", "daily"); renderPlay(); break;
+          case "daily-close": state.daily = null; renderPlay('[data-act="daily-start"]'); break;
+          case "dl-grade": { const D = state.daily; if (!D || !D.cards[D.i] || !guard("dl-grade", 600)) break;
+            send("vocab_review", { vid: id, grade: Number(btn.dataset.grade) }); D.graded++; D.i++;
+            if (D.i >= D.cards.length) { D.finished = true; ask("daily_done", "daily_done"); }
+            renderPlay(D.finished ? '[data-act="daily-close"]' : ".qr-daily-card summary"); break; }
+          case "coll-f": state.collF = btn.dataset.r || "all"; state.collN = 120; renderPlay(`[data-act="coll-f"][data-r="${state.collF}"]`); break;
+          case "coll-more": state.collN = 2000; renderPlay(".qr-word"); break;
           case "vocab-add": send("vocab_add", { term: btn.dataset.term, translation: btn.dataset.tr, note: btn.dataset.note, example: btn.dataset.ex }); break;
           case "jump-to": send("jump", { chat_id: Number(btn.dataset.chat), mid: id }); closeModal(); break;
           case "wizard-go": {
@@ -14632,7 +16391,7 @@ def _():
             if (q !== null) { const n = dbody.querySelector(".qr-mem-q"); n.value = q; n.focus(); n.setSelectionRange(pos, pos); }
           }
         }
-        else if (a.kind === "vocab") { state.vocab = d; if (state.tab === "learn") renderDrawer(); }
+        else if (a.kind === "vocab") { state.vocab = d; if (state.tab === "learn") keepFocus(renderDrawer); }
         else if (a.kind === "skills") { state.skills = d; if (state.tab === "learn") renderDrawer(); }
         // the challenge panel takes only the answer it waits for (it was not closed or moved on meanwhile)
         else if (a.kind === "challenge") {
@@ -14668,6 +16427,58 @@ def _():
           if (failed) failToast(String(d.error)); else showLate("Switch the subject", () => openModal("Switch the subject", switchHTML(d || {})));
         }
         else if (a.kind === "stt") sttDone(d || {});
+        // game mode
+        else if (a.kind === "game") {
+          if (failed) { failToast(String(d.error)); if (state.game && "on" in d && state.game.on === d.on) { state.game.on = !d.on; renderGame(); } return; }
+          if (!d || typeof d !== "object" || (d.chat_id != null && d.chat_id !== get("chat").id)) return;
+          state.game = d;
+          renderGame();
+        }
+        else if (a.kind === "game_event") onGameEvent(d || {});
+        else if (a.kind === "quest") {
+          if (!state.questWait) return;
+          state.questWait = 0; clearTimeout(state.questTimer);
+          if (failed) failToast(String(d.error));
+          renderPlay();
+        }
+        else if (a.kind === "collection") {
+          state.collWait = false;
+          state.coll = failed ? { error: String(d.error) } : d;
+          renderPlay();
+        }
+        else if (a.kind === "daily") {
+          if (!state.dailyWait) return;
+          state.dailyWait = 0;
+          if (failed) { failToast(String(d.error)); renderPlay(); return; }
+          dailyStart(d || {});
+        }
+        else if (a.kind === "daily_done") {
+          const D = state.daily;
+          if (failed) { failToast(String(d.error)); return; }
+          if (D && D.finished) D.bonus = !!(d && d.bonus);
+          if (state.game && state.game.daily) state.game.daily.done_today = true;
+          if (d && d.bonus) cheer("qr-cheer-daily", "Daily five done!", "+0.5 to your level. See you tomorrow.", "check");
+          if (d && d.reader && state.game) state.game.reader = d.reader;
+          renderPlay();
+        }
+        else if (a.kind === "boss") {
+          if (!state.bossWait) return;
+          state.bossWait = 0; clearTimeout(state.bossTimer);
+          renderPlay();
+          if (failed) { failToast(String(d.error)); return; }
+          if (!d || !Array.isArray(d.questions)) return;
+          state.boss = { d, result: null, checking: false, err: "", reply: "" };
+          showLate("Voicemail", bossShow);
+        }
+        else if (a.kind === "boss_result") {
+          const B = state.boss;
+          if (!B || !B.checking || (d && d.id && d.id !== B.d.id)) return;
+          clearTimeout(B.timer); B.checking = false;
+          if (failed) { B.err = String(d.error); if (state.bossOpen && !modal.hidden) bossSync(); else failToast(B.err); return; }
+          B.result = d;
+          if (state.bossOpen && !modal.hidden) { modalBody.innerHTML = bossHTML(); const f = modalBody.querySelector("[data-focus]"); if (f) f.focus({ preventScroll: true }); }
+          else showLate("Boss result", bossShow);
+        }
         else if (a.kind === "load") {  // the database upload: begun (its id), failed, or loaded
           const u = state.up, x = d || {};
           if (!u || (x.id && u.id && x.id !== u.id)) return;
@@ -14840,7 +16651,8 @@ def _():
         if (state.editSave && (t.kind === "error" || (t.kind === "warn" && /wait for the reply|click stop/i.test(t.text)))) state.editSave.refused = String(t.text);
         toast(t.text, t.kind || "info", !!t.long);
       };
-      const onCompose = () => { const c = model.get("compose") || {}; if (c.text) { input.value = c.text; grow(); input.focus(); } };
+      // a reply the model drafted for the reader (impersonate): not their own words either
+      const onCompose = () => { const c = model.get("compose") || {}; if (c.text) { input.value = c.text; state.ins.set(String(get("chat").id || ""), []); addInserted(c.text); grow(); input.focus(); } };
       const onChat = () => {
         const c = get("chat");
         state.setOv = {};
@@ -14858,10 +16670,13 @@ def _():
           if (state.hw) clearTimeout(state.hw.timer);
           if (state.ch) clearTimeout(state.ch.timer);
           state.hw = null; state.ch = null; state.sessWait = null; state.swWait = null; state.woModal = null; state.modalQueue = [];
+          // game mode: the panel comes with the chat (the server sends it when the game is on there)
+          state.game = null; state.coll = null; state.collWait = false; state.daily = null; state.dailyWait = 0; state.questWait = 0; state.bossWait = 0;
+          if (prev === undefined) askGame();  // a page (re)loaded: ask, the chat was opened before it was there
           for (const [k, w] of [...state.sttWait]) { clearTimeout(w.timer); state.sttWait.delete(k); w.onState("idle"); }
           renderHw();
         }
-        applyLearn(); syncMic();
+        applyLearn(); syncMic(); renderQuest(); renderPhrases();
         syncAvatars(); renderSpeakerBar();
         renderTop(); renderChats(); renderStudio(); renderDrawer(); renderHistory();
       };
@@ -15419,6 +17234,142 @@ def _(UI_APP_JS, UI_BASE_JS, UI_PURIFY_JS):
     .qr-sess-line.veil { filter:blur(7px); user-select:none; }
     @media (prefers-reduced-motion: reduce) { .qr-form .qr-icon.rec { animation:none; } }
 
+    /* game mode: quest strip, phrase bar, celebrations, the Play section, the boss */
+    .qr { --r-common:#9b9b9b; --r-uncommon:#5fd08a; --r-rare:#6ea8ff; --r-epic:#c79bff; --gold:#e8b949; }
+    .qr[data-theme="light"] { --r-common:#6b6b72; --r-uncommon:#14793a; --r-rare:#1b5fc4; --r-epic:#7a3fc2; --gold:#9a6a00; }
+    .qr-sr { position:absolute; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden; clip:rect(0 0 0 0); white-space:nowrap; border:0; }
+    .qr-composer { position:relative; }
+    .qr-quest { max-width:800px; margin:0 auto 6px; background:var(--panel); border:1px solid color-mix(in srgb, var(--accent) 35%, var(--line));
+      border-radius:12px; padding:5px 8px 7px 10px; font-size:13.5px; }
+    .qr-quest.min { padding-bottom:5px; }
+    .qr-quest-head { display:flex; align-items:center; gap:6px; min-width:0; }
+    .qr-quest-head > .qi { width:15px; height:15px; color:var(--accent); }
+    .qr-quest-head b { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+    .qr-quest-k { font-size:11.5px; font-weight:600; color:var(--accent); }
+    .qr-quest-tog .qi { transition:transform .15s ease; transform:rotate(180deg); }
+    .qr-quest.min .qr-quest-tog .qi { transform:none; }
+    .qr-quest-row { padding-left:21px; }
+    .qr-quest-row + .qr-quest-row { border-top:1px solid var(--line); margin-top:5px; padding-top:5px; }
+    .qr-quest-goal, .qr-gquest-goal { color:var(--muted); overflow-wrap:anywhere; }
+    .qr-quest-t2 { display:block; }
+    .qr-quest-hints { display:flex; flex-wrap:wrap; gap:5px; margin-top:5px; }
+    .qr-phrases { max-width:800px; margin:0 auto 6px; display:flex; gap:6px; align-items:center; overflow-x:auto; overscroll-behavior-x:contain;
+      scrollbar-width:thin; padding-bottom:2px; }
+    .qr-phr-k { display:inline-flex; align-items:center; gap:4px; flex:none; font-size:12px; color:var(--muted); }
+    .qr-phr-k .qi { width:13px; height:13px; color:var(--accent); }
+    .qr-phrase { display:inline-flex; align-items:center; gap:4px; flex:none; font-size:13px; padding:3px 10px; border-radius:999px; white-space:nowrap;
+      background:color-mix(in srgb, var(--accent) 10%, var(--raise)); border:1px solid color-mix(in srgb, var(--accent) 35%, var(--line)); color:var(--text); }
+    .qr-phrase:hover { border-color:var(--accent); }
+    .qr-phrase.done { background:var(--raise); border-color:var(--line); }
+    .qr-phrase .qi { width:12px; height:12px; color:var(--ok); }
+    .qr-xp { position:absolute; right:28px; bottom:58px; font-size:13px; font-weight:700; color:var(--accent); pointer-events:none;
+      font-variant-numeric:tabular-nums; animation:qr-xp 1.8s ease-out forwards; }
+    @keyframes qr-xp { 0% { opacity:0; transform:translateY(6px); } 15% { opacity:1; } 100% { opacity:0; transform:translateY(-22px); } }
+    .qr-cheers { position:absolute; top:62px; left:50%; transform:translateX(-50%); display:flex; flex-direction:column; align-items:center; gap:6px;
+      z-index:7; width:min(420px, 92%); pointer-events:none; }
+    .qr-cheer { pointer-events:auto; display:flex; align-items:center; gap:10px; background:var(--panel); color:var(--text); border:1px solid var(--line);
+      border-left:3px solid var(--accent); border-radius:12px; padding:7px 12px; font-size:13.5px; box-shadow:0 6px 20px rgba(0,0,0,.3); cursor:pointer;
+      max-width:100%; animation:qr-cheer-in .25s ease-out; }
+    .qr-cheer-i { display:grid; place-items:center; width:28px; height:28px; border-radius:50%; flex:none; color:var(--accent);
+      background:color-mix(in srgb, var(--accent) 14%, transparent); }
+    .qr-cheer-t { display:flex; flex-direction:column; min-width:0; }
+    .qr-cheer-t b, .qr-cheer-t small { overflow-wrap:anywhere; }
+    .qr-cheer-t small { color:var(--muted); font-size:12.5px; }
+    .qr-cheer.big { padding:10px 16px; font-size:15px; border-left-color:var(--gold); animation:qr-cheer-big .6s cubic-bezier(.2,1.4,.4,1); }
+    .qr-cheer.big .qr-cheer-i { width:36px; height:36px; color:var(--gold); background:color-mix(in srgb, var(--gold) 16%, transparent); }
+    .qr-cheer.big .qr-cheer-i .qi { width:22px; height:22px; }
+    .qr-cheer-badge, .qr-cheer-boss { border-left-color:var(--gold); }
+    .qr-cheer-badge .qr-cheer-i, .qr-cheer-boss .qr-cheer-i { color:var(--gold); background:color-mix(in srgb, var(--gold) 16%, transparent); }
+    .qr-cheer-word.r-rare { border-left-color:var(--r-rare); } .qr-cheer-word.r-rare .qr-cheer-i { color:var(--r-rare); }
+    .qr-cheer-word.r-epic { border-left-color:var(--r-epic); } .qr-cheer-word.r-epic .qr-cheer-i { color:var(--r-epic); }
+    @keyframes qr-cheer-in { from { opacity:0; transform:translateY(-6px); } to { opacity:1; transform:none; } }
+    @keyframes qr-cheer-big { 0% { opacity:0; transform:scale(.7); } 60% { opacity:1; transform:scale(1.06); } 100% { transform:scale(1); } }
+    @media (prefers-reduced-motion: reduce) { .qr-cheer, .qr-cheer.big, .qr-xp, .qr-quest-tog .qi, .qr-sum-i { animation:none; transition:none; } }
+    .qr-lc-game { display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin-top:8px; padding-top:8px; border-top:1px solid var(--line); }
+    .qr-lc-game .qr-chip { font-size:12.5px; padding:3px 9px; }
+    .qr-play h4 { justify-content:flex-start; }
+    .qr-play h4 > .qi { width:16px; height:16px; color:var(--accent); }
+    .qr-play-sw { margin-left:auto; }
+    .qr-switch { min-width:52px; font-size:12px; font-weight:600; padding:3px 10px; border-radius:999px; border:1px solid var(--line); background:var(--raise); color:var(--muted); }
+    .qr-switch[aria-checked="true"] { background:var(--accent); color:var(--accent-ink); border-color:transparent; }
+    .qr-gcard { border:1px solid var(--line); border-radius:12px; padding:10px 12px; margin:8px 0; font-size:14px; }
+    .qr-gcard .qr-row { margin-top:8px; }
+    .qr-gsec { margin:10px 0; font-size:14px; }
+    .qr-gsec-h { display:flex; align-items:center; gap:6px; margin-bottom:4px; }
+    .qr-gsec-h .qi { width:16px; height:16px; color:var(--accent); }
+    .qr-gsec-h .qr-muted { margin-left:auto; }
+    .qr-reader-top { display:flex; align-items:center; gap:10px; }
+    .qr-band { display:grid; place-items:center; width:44px; height:44px; border-radius:12px; font-weight:700; font-size:16px; flex:none;
+      background:color-mix(in srgb, var(--accent) 16%, var(--raise)); color:var(--text); border:1px solid color-mix(in srgb, var(--accent) 45%, var(--line)); }
+    .qr-reader-name { display:flex; flex-direction:column; min-width:0; }
+    .qr-reader-bar, .qr-boss-bar { width:auto; height:7px; margin-top:8px; }
+    .qr-reader-ctl label.qr-inline { flex-direction:row; align-items:center; gap:6px; margin:0; color:var(--text); }
+    .qr-reader-ctl select { width:auto; padding:4px 8px; }
+    .qr-gquest { border:1px solid var(--line); border-radius:10px; padding:8px 10px; margin:6px 0; }
+    .qr-gquest-top { display:flex; align-items:center; gap:6px; }
+    .qr-gquest-top .qi { width:15px; height:15px; color:var(--accent); flex:none; }
+    .qr-gquest-top b { flex:1; min-width:0; overflow-wrap:anywhere; }
+    .qr-gdone { margin-top:6px; font-size:13px; }
+    .qr-gdone summary, .qr-gcoll summary, .qr-gbadges summary { cursor:pointer; }
+    .qr-gdone-row { display:flex; gap:6px; align-items:flex-start; padding:3px 0; }
+    .qr-gdone-row .qi { width:14px; height:14px; color:var(--ok); margin-top:3px; flex:none; }
+    .qr-gdone-row small { display:block; color:var(--muted); }
+    .qr-ready { color:var(--accent); border-color:color-mix(in srgb, var(--accent) 50%, var(--line)); }
+    .qr-gdaily .qr-muted .qi { width:14px; height:14px; color:var(--ok); vertical-align:-2px; }
+    .qr-daily-card { margin-top:4px; }
+    .qr-gcoll, .qr-gbadges { margin:10px 0; }
+    .qr-gcoll > summary, .qr-gbadges > summary { display:flex; align-items:baseline; gap:8px; padding:4px 0; }
+    .qr-gcoll > summary .qr-muted, .qr-gbadges > summary .qr-muted { margin-left:auto; }
+    .qr-gcoll > summary::-webkit-details-marker, .qr-gbadges > summary::-webkit-details-marker { display:none; }
+    .qr-sum-i { width:14px !important; height:14px !important; align-self:center; color:var(--muted); transition:transform .15s ease; }
+    .qr details[open] > summary > .qr-sum-i { transform:rotate(90deg); }
+    .qr-boss-msg:focus { outline:none; }
+    .qr-rdot { width:8px; height:8px; border-radius:50%; display:inline-block; background:var(--rc, var(--muted)); }
+    .qr .r-common { --rc:var(--r-common); } .qr .r-uncommon { --rc:var(--r-uncommon); } .qr .r-rare { --rc:var(--r-rare); }
+    .qr .r-epic { --rc:var(--r-epic); } .qr .r-unknown { --rc:var(--line); }
+    .qr-words { display:grid; grid-template-columns:repeat(auto-fill, minmax(118px, 1fr)); gap:6px; margin-top:6px; }
+    .qr-word { position:relative; display:flex; flex-direction:column; padding:6px 8px; border-radius:9px; border:1px solid var(--line);
+      border-left:3px solid var(--rc, var(--line)); background:color-mix(in srgb, var(--rc, var(--raise)) 7%, var(--panel)); min-width:0; }
+    .qr-word b { font-weight:600; overflow-wrap:break-word; hyphens:auto; }
+    .qr-word small { color:var(--muted); font-size:12px; overflow-wrap:anywhere; }
+    .qr-word-m { position:absolute; top:4px; right:5px; color:var(--ok); }
+    .qr-word-m .qi { width:12px; height:12px; }
+    .qr-badges { display:grid; grid-template-columns:repeat(auto-fill, minmax(150px, 1fr)); gap:6px; margin-top:6px; }
+    .qr-bdg { display:flex; gap:8px; align-items:flex-start; padding:7px 8px; border:1px solid var(--line); border-radius:10px; font-size:13px; }
+    .qr-bdg-i { display:grid; place-items:center; width:26px; height:26px; border-radius:50%; flex:none; background:var(--raise); color:var(--muted); }
+    .qr-bdg-i .qi { width:15px; height:15px; }
+    .qr-bdg-t { display:flex; flex-direction:column; min-width:0; }
+    .qr-bdg-t small { color:var(--muted); font-size:12px; }
+    .qr-bdg.got { border-color:color-mix(in srgb, var(--gold) 45%, var(--line)); }
+    .qr-bdg.got .qr-bdg-i { color:var(--gold); background:color-mix(in srgb, var(--gold) 16%, transparent); }
+    .qr-bdg.locked .qr-bdg-t b { color:var(--muted); font-weight:500; }
+    .qr-boss .qr-row, .qr-boss-res .qr-row { margin-top:10px; flex-wrap:wrap; }
+    .qr-boss-text { font-size:16px; font-weight:500; margin:10px 0 4px; padding:8px 10px; background:var(--raise); border-radius:10px; overflow-wrap:anywhere; }
+    .qr-bq { border:1px solid var(--line); border-radius:10px; padding:6px 12px 4px; margin:10px 0 0; }
+    .qr-bq legend { padding:0 4px; font-weight:600; font-size:14px; overflow-wrap:anywhere; }
+    .qr-bq label.qr-check { margin:4px 0; align-items:flex-start; }
+    .qr-bq label.qr-check input { margin-top:4px; }
+    .qr-boss-rl { margin-top:12px !important; color:var(--text) !important; }
+    .qr-boss-err { min-height:1.2em; margin-top:4px; }
+    .qr-boss-msg { margin:4px 0; }
+    .qr-boss-band { display:flex; align-items:center; gap:6px; margin:4px 0 8px; }
+    .qr-boss-band .qi { color:var(--gold); }
+    .qr-bres { margin:6px 0 10px; padding-left:0; list-style:none; }
+    .qr-bres li { display:flex; gap:8px; align-items:flex-start; padding:5px 0; border-bottom:1px solid color-mix(in srgb, var(--line) 60%, transparent); }
+    .qr-bres li .qi { width:16px; height:16px; margin-top:3px; flex:none; color:var(--muted); }
+    .qr-bres li.ok .qi { color:var(--ok); }
+    .qr-bres li > span { display:flex; flex-direction:column; min-width:0; overflow-wrap:anywhere; }
+    .qr-bres small { color:var(--muted); font-size:12.5px; }
+    .qr-boss-fix { max-width:none; align-self:auto; margin:6px 0; }
+    .qr-boss-tr { margin:8px 0; font-size:13.5px; }
+    .qr-boss-tr summary { cursor:pointer; }
+    @media (max-width: 760px) {
+      .qr-cheers { top:56px; }
+      .qr-xp { right:16px; bottom:52px; }
+      .qr-words { grid-template-columns:repeat(auto-fill, minmax(100px, 1fr)); }
+      .qr-badges { grid-template-columns:1fr 1fr; }
+    }
+
     /* narrow screens */
     @media (max-width: 900px) { .qr.studio-on .qr-studio { position:absolute; inset:52px 0 0 auto; width:min(400px, 92%); z-index:4; box-shadow:-6px 0 18px rgba(0,0,0,.25); } }
     @media (max-width: 760px) {
@@ -15603,6 +17554,8 @@ def _(
             self._hist_state = None
             self._hist_chats = set()  # chats with a history event not shown yet
             self._hist_soon = _Throttle(self._history_now, float(os.environ.get("QCHAT_HIST_GAP", "0.25")))
+            # game mode: a burst of game events (a quest done brings points, a level and badges) sends the panel once
+            self._game_soon = _Throttle(self._game_push, float(os.environ.get("QCHAT_HIST_GAP", "0.25")))
             self._sid = None  # the page (its session id) whose command runs now
             self._early = set()  # (sid, seq) of commands acted on at once on arrival (see _act_now)
             self._cmd_q = None
@@ -15623,6 +17576,7 @@ def _(
                     STORE.import_hooks.remove(old._after_import)
             reg.app = self
             STORE.import_hooks.append(self._after_import)
+            self.learner.game_listeners.append(self._on_game)
             CARDS.on_change = self._cards_changed
             TOOLS.on_call = lambda chat_id, name: self._cards_changed("tool")
             self._scrub_secrets()
@@ -15669,6 +17623,7 @@ def _(
                 self._put_history(chat_id, self.engine.display(chat_id, self.limit), full=True)
                 self.w.panels = self.engine.panels(chat_id)
             self.w.ctx = {"used": self.engine.last_used.get(chat_id, 0), "max": LLM_CLIENT.max_context() if SERVERS.ready() else 0}
+            self._game_push()  # game mode on there: the page gets its game panel with the chat
 
         def _view(self, cur, history=False, chat=False, story=False, panels=False, full=False):
             """Fresh data of chat `cur` for the screen. It is made outside the lock (a long story takes a while), then
@@ -15870,6 +17825,9 @@ def _(
                     self._view(cur, panels=True)
             elif kind == "busy":
                 w.busy = bool(payload)
+                if not payload:  # a turn ended: phrases for the new scene, quests offered meanwhile
+                    soon = self.__dict__.get("_game_soon")
+                    soon() if soon else self._game_push()
             elif kind == "status":
                 w.status = payload or ""
             elif kind == "toast":
@@ -16074,7 +18032,13 @@ def _(
                    "switch_subject": ("switch", {"text": "text"}), "help_write": ("help_write", {"input": "text"}),
                    "challenge": ("challenge", {"lang": "lang"}),
                    "challenge_check": ("challenge_result", {"ref": "ref", "lang": "lang"}),
-                   "session": ("session", {}), "translate": ("translate", {"root": "mid"})}
+                   "session": ("session", {}), "translate": ("translate", {"root": "mid"}),
+                   # game mode
+                   "game": ("game", {}), "game_set": ("game", {"on": "on"}), "reader_set": ("game", {"lang": "lang"}),
+                   "reader_adjust": ("game", {"lang": "lang", "direction": "direction"}), "quest_new": ("quest", {}),
+                   "quest_skip": ("game", {"qid": "qid"}), "collection": ("collection", {"lang": "lang"}),
+                   "daily": ("daily", {}), "daily_done": ("daily_done", {}), "boss": ("boss", {}),
+                   "boss_check": ("boss_result", {"id": "id"})}
 
         def _answer_failure(self, action, payload, error, req=None):
             """A command the page waits on failed before it could answer (bad or missing fields): answer with the error."""
@@ -16102,8 +18066,10 @@ def _(
             return (self.w.chat or {}).get("id")
 
         # chat
-        def c_send(self, text="", files=None, kind=None):
-            self.engine.send(self._cur(), text, files or [], kind)
+        def c_send(self, text="", files=None, kind=None, inserted=None):
+            """inserted: text the reader put into this message from phrase chips or writing help (not their own words)."""
+            ins = [x for x in inserted if isinstance(x, str)] if isinstance(inserted, list) else None
+            self.engine.send(self._cur(), text, files or [], kind, inserted=ins or None)
 
         def c_stop(self):
             self.engine.stop_now()
@@ -16768,6 +18734,98 @@ def _(
 
         def c_skill_add(self, lang, skill, points=1):
             self._aux("skills", self.learner.skill_add(lang, skill, points, self._cur()), self._req)
+
+        # game mode: the reader's level, quests, phrases, the word collection, the daily five, the weekly boss
+        def _on_game(self, chat_id, ev):
+            """A game event of the learning pack (Learner.game_listeners): to the page as aux game_event (a small
+            celebration), then the open chat's game panel fresh."""
+            if self.dead:
+                return
+            self._aux("game_event", dict(ev or {}), None, chat_id)
+            soon = self.__dict__.get("_game_soon")
+            soon() if soon else self._game_push()
+
+        def _game_push(self):
+            """The open chat's game panel to the page (aux game, no request id), when game mode is on there."""
+            cid = self._cur()
+            if not cid or self.dead:
+                return
+            try:
+                if not self.learner.game_on(cid):
+                    return
+                data = self.learner.game_state(cid)
+            except Exception:
+                return
+            if self._cur() == cid:
+                self._aux("game", data, None, cid)
+
+        def _game_answer(self, kind, fn, echo=None):
+            """A game command that needs no model: fn(open chat)'s result as aux `kind`; an expected failure answers
+            {error, ...echo} (and a toast), so the page stops waiting."""
+            req, cid = self._req, self._cur()
+            try:
+                data = fn(cid)
+            except (LearnError, ValueError) as e:
+                self._toast(str(e), "warn")
+                return self._aux(kind, {"error": str(e), **dict(echo or {})}, req, cid)
+            self._aux(kind, data, req, cid)
+            return data
+
+        def c_game(self):
+            self._game_answer("game", self.learner.game_state)
+
+        def c_game_set(self, on):
+            on = bool(on)
+            self._game_answer("game", lambda cid: self.learner.game_set(cid, on), {"on": on})
+            row = STORE.chat(self._cur()) if self._cur() else None
+            if row:
+                self.w.chat = self.chat_info(row)
+
+        def c_reader_set(self, lang, value):
+            def run(cid):
+                self.learner.reader_set(lang, value)
+                return self.learner.game_state(cid)
+            self._game_answer("game", run, {"lang": lang})
+
+        def c_reader_adjust(self, lang, direction):
+            """Too hard ("easier") or too easy ("harder"): the level moves 3 points and the next turn's note says so."""
+            def run(cid):
+                self.learner.reader_adjust(lang, direction, chat_id=cid)
+                return self.learner.game_state(cid)
+            self._game_answer("game", run, {"lang": lang, "direction": direction})
+
+        def c_quest_new(self):
+            cid = self._cur()
+            self._learn_job("quest", lambda: self.learner.quest_new(cid), "Couldn't think of a quest. Try again.")
+
+        def c_quest_skip(self, qid):
+            def run(cid):
+                self.learner.quest_skip(cid, str(qid))
+                return self.learner.game_state(cid)
+            self._game_answer("game", run, {"qid": qid})
+
+        def c_collection(self, lang=None):
+            cid = self._cur()
+            lang = lang or self.learner._game_lang(cid) or "de"
+            self._game_answer("collection", lambda _cid: self.learner.collection(lang), {"lang": lang})
+
+        def c_daily(self):
+            self._game_answer("daily", self.learner.daily)
+
+        def c_daily_done(self):
+            self._game_answer("daily_done", self.learner.daily_done)
+
+        def c_boss(self):
+            cid = self._cur()
+            self._learn_job("boss", lambda: self.learner.boss(cid), "Couldn't record the voicemail. Try again.")
+
+        def c_boss_check(self, id, answers, reply=""):
+            cid, bid = self._cur(), str(id)
+
+            def run():
+                res = self.learner.boss_check(bid, answers, reply, chat_id=cid)
+                return {**res, "id": bid} if res else None
+            self._learn_job("boss_result", run, "Couldn't check your answers. Try again.", {"id": bid})
 
         # pamor
         def c_fame_suggest(self):

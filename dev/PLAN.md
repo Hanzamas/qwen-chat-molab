@@ -865,3 +865,35 @@ dicatat di bawah sebagai usulan.
 - [x] History: update latar digabung (≤4/detik) dan hanya item yang berubah dikirim dan digambar ulang.
 - [ ] Belum terverifikasi: perilaku transport marimo di Molab (reload di iframe, storage, websocket putus), vLLM
       priority + MTP di GPU nyata, memori CUDA graph untuk 4 request.
+
+### Game mode belajar (selesai; belum dites di Molab/GPU/browser asli)
+
+Untuk pembaca yang nol bahasa Jerman: belajar lewat main, bukan sekolah. Tanpa penalti, tanpa tanda merah kecuali
+diminta, streak tidak hilang, cerita tidak pernah diblokir. Level B1 Hanz tetap level tokoh di dalam cerita.
+
+- [x] Sakelar `learn_game` per chat: default nyala untuk chat rp/group yang Gaya-nya punya bahasa target. Kalau mati,
+      semuanya persis seperti sebelumnya.
+- [x] Level pembaca per bahasa (global, bukan per cerita): de mulai 5 (A0), en 55 (B1). Band A0 ≤10, A1 ≤25, A2 ≤45,
+      B1 ≤65, B2 ≤85, C1. Naik pelan dari kata Jerman/Inggris yang kamu tulis sendiri (bukan yang di-Insert), quest,
+      daily five, dan boss. Turun hanya lewat "Too hard". Level bisa kamu atur sendiri ("My level").
+- [x] Ucapan Jerman tokoh lain diukur dari level PEMBACA. A0: 2-3 frasa pendek per balasan. A1: 3-5 baris pendek
+      present tense. A2: sebagian besar baris pendek. B1+: aturan lama. Selalu dengan terjemahan dalam kurung.
+      Frasa yang sedang dipelajari dipakai ulang secara natural. Kesalahan Jermanmu diulang benar oleh tokoh (recast)
+      tanpa penjelasan grammar. Campur Indonesia/Inggris/Jerman boleh.
+- [x] Phrase kit bawaan (Jerman A0-A2, Inggris) dengan arti EN dan ID. Bar chip frasa di atas kotak pesan saat band
+      A0-A2: klik memasukkan frasa di posisi kursor dan memilih slot `___`. Dipakai 5 kali = mastered.
+- [x] Quest kecil dari adegan ("Pesan kopi di Mensa dalam bahasa Jerman"), maks 2 aktif, ditawarkan otomatis tiap
+      ±4 giliran. Dinilai di latar setelah pesanmu; hadiahnya terjadi di cerita. Skip tanpa penalti. Strip quest di
+      atas kotak pesan bisa dilipat.
+- [x] Koleksi kata dari cerita dengan rarity (common / uncommon / rare / epic), grid berwarna dengan filter. Daily
+      five memakai review dek yang sudah ada.
+- [x] Boss mingguan "Voicemail from <tokoh>": didengar lewat TTS, teks disembunyikan dulu, 3 soal pilihan, balasan
+      singkat dalam bahasa Jerman yang dikoreksi. Lulus ≥70 naik band; gagal tanpa penalti, siap lagi 2 hari kemudian.
+- [x] Badge (kalimat Jerman pertama, quest, 50/100/250 kata, rare/epic pertama, boss, 7 hari, tiap band). Perayaan
+      berupa toast kecil yang tidak mengambil fokus. Level up sedikit lebih besar, tanpa animasi kalau
+      reduced-motion. XP tampil sebagai "+0.3" kecil.
+- [x] Too hard / Too easy di kartu kalimat dan tab Learn → level ±3, berlaku di giliran berikutnya.
+- [x] Teks dari chip frasa dan Help me write Insert dikirim sebagai `inserted`, jadi tidak dihitung sebagai kata
+      sendiri.
+- [ ] Belum terverifikasi: kualitas quest/boss/rarity dari model nyata, suara TTS Jerman di browser, sinkron marimo
+      asli, screen reader.
