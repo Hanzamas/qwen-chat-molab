@@ -61,12 +61,25 @@ class Stories:
         return out
 
     def refresh_versions(self, story_id):
-        """Point the story at the newest version of each card (done at a new prompt epoch)."""
-        for link in self.card_links(story_id):
-            c = self.store.one("SELECT version FROM cards WHERE id = ?", (link["card_id"],))
-            if c and c["version"] != link["version"]:
-                self.store.x("UPDATE story_cards SET version = ? WHERE story_id = ? AND card_id = ? AND role = ?",
-                             (c["version"], story_id, link["card_id"], link["role"]))
+        """Point the story at the newest version of each card (done at a new prompt epoch). The story remembers the
+        newest pending note at that moment (pending_baked): a prompt frozen from these versions already holds every
+        story-wide note up to it."""
+        with self.store.lock:
+            for link in self.card_links(story_id):
+                c = self.store.one("SELECT version FROM cards WHERE id = ?", (link["card_id"],))
+                if c and c["version"] != link["version"]:
+                    self.store.x("UPDATE story_cards SET version = ? WHERE story_id = ? AND card_id = ? AND role = ?",
+                                 (c["version"], story_id, link["card_id"], link["role"]))
+            s = self.get(story_id)
+            if s:
+                top = self.store.one("SELECT COALESCE(MAX(id), 0) AS m FROM pending_changes")["m"]
+                if s["data"].get("pending_baked") != top:
+                    s["data"]["pending_baked"] = top
+                    self._save_data(story_id, s["data"])
+
+    def pending_baked(self, story_id):
+        s = self.get(story_id)
+        return int((s or {}).get("data", {}).get("pending_baked") or 0)
 
     def outdated(self, story_id):
         rows = self.store.q("SELECT sc.card_id, c.name, sc.version, c.version AS latest FROM story_cards sc "
@@ -95,20 +108,23 @@ class Stories:
                      message_id=message_id, chat_only=bool(chat_wide or message_id))
 
     def canon(self, story_id, visible=None, chat_id=None):
-        """Sections as they are on a branch: the base, then the logged changes whose message is visible."""
+        """Sections as they are on a branch: the base, then the logged changes whose message is visible, in the order
+        of the path (a late change written for an old message, like compaction notes on its cutoff, never overrides
+        a newer turn's change)."""
         s = self.get(story_id)
         if not s:
             return {}
         out = dict(s["data"]["canon"])
         if visible is not None:
-            for r in self.store.q("SELECT chat_id, message_id, section, text FROM canon_log WHERE story_id = ? ORDER BY id",
-                                  (story_id,)):
-                # a turn's change counts on its branch; a manual edit (no message) counts in its whole chat
-                if r["message_id"] in visible or (not r["message_id"] and chat_id and r["chat_id"] == chat_id):
-                    if r["text"]:
-                        out[r["section"]] = r["text"]
-                    else:
-                        out.pop(r["section"], None)
+            rows = [r for r in self.store.q("SELECT id, chat_id, message_id, section, text, created FROM canon_log "
+                                            "WHERE story_id = ? ORDER BY id", (story_id,))
+                    # a turn's change counts on its branch; a manual edit (no message) counts in its whole chat
+                    if r["message_id"] in visible or (not r["message_id"] and chat_id and r["chat_id"] == chat_id)]
+            for r in self.store.replay_order(rows, visible) if rows else []:
+                if r["text"]:
+                    out[r["section"]] = r["text"]
+                else:
+                    out.pop(r["section"], None)
         return out
 
     def canon_text(self, story_id, limit=48000, visible=None, chat_id=None):
@@ -135,11 +151,40 @@ class Stories:
     # Prefixes of pending lines written before the prompts were in English, read as the English ones.
     PENDING_OLD = (("Buku cerita · ", "Story book · "), ("Kartu ", "Card "))
 
+    def _frozen_view(self, chat_id):
+        """What the chat's current frozen prompt already holds: (story-wide notes up to this id, the head it was built
+        on, when it was built). No frozen prompt yet: the next one is built from the story's card versions as they
+        are now, and from the whole path."""
+        snap = self.store.one("SELECT s.pending_seen, s.head_id, s.created FROM snapshots s JOIN chats c ON c.id = s.chat_id "
+                              "AND c.epoch = s.epoch WHERE s.chat_id = ?", (chat_id,)) if chat_id else None
+        if snap is None:
+            chat = self.store.chat(chat_id) if chat_id else None
+            return (self.pending_baked((chat or {}).get("story_id")) if chat else 0), None, None
+        return snap["pending_seen"] or 0, snap["head_id"], snap["created"]
+
     def pending_list(self, story_id, chat_id):
-        rows = self.store.q("SELECT id, text, message_id FROM pending_changes WHERE (story_id = ? AND story_id IS NOT NULL) "
-                            "OR chat_id = ? ORDER BY id", (story_id, chat_id))
+        """Changes made since this chat's prompt was frozen, newest per section or field. Story-wide notes count until
+        this chat's own prompt holds them (another chat's new epoch does not take them away). A turn's story book
+        change counts on its branch unless the frozen prompt already has it: written before that prompt was built,
+        for a message up to the head it was built on."""
+        rows = self.store.q("SELECT id, story_id, text, message_id, created FROM pending_changes WHERE (story_id = ? AND "
+                            "story_id IS NOT NULL) OR chat_id = ? ORDER BY id", (story_id, chat_id))
+        seen, head, made = self._frozen_view(chat_id)
         vis = self.store.visible_ids(chat_id) if chat_id and any(r["message_id"] for r in rows) else set()
-        rows = [r for r in rows if not r["message_id"] or r["message_id"] in vis]
+        pos = getattr(vis, "pos", {})
+        if head and head not in pos:
+            # built on a head no longer on the path: the next prompt is built again from this path, with all of it
+            upto, made = len(pos), float("inf")
+        else:
+            upto = pos.get(head, -1)
+
+        def news(r):
+            if not r["message_id"]:
+                return not (r["story_id"] and r["id"] <= seen)
+            if r["message_id"] not in vis:
+                return False
+            return not (head and made is not None and r["created"] <= made and pos.get(r["message_id"], len(pos)) <= upto)
+        rows = [r for r in rows if news(r)]
         latest = {}
         for r in rows:  # "Story book · Section: ..." / "Card X · field: ...": one line per section or field
             head = r["text"].split(":", 1)[0]
@@ -151,8 +196,10 @@ class Stories:
         return sorted(latest.values(), key=lambda r: r["id"])
 
     def clear_pending(self, story_id, chat_id):
-        self.store.x("DELETE FROM pending_changes WHERE (story_id = ? AND story_id IS NOT NULL) OR chat_id = ?",
-                     (story_id, chat_id))
+        """A new epoch of this chat: its prompt now holds its chat-wide changes, so they go. Story-wide notes stay for
+        the story's other chats (this chat's frozen prompt records how far it has them, see pending_list), and a
+        turn's change stays for the branches where it is still news."""
+        self.store.x("DELETE FROM pending_changes WHERE chat_id = ? AND story_id IS NULL AND message_id IS NULL", (chat_id,))
 
 
 STORIES = Stories(STORE, CARDS)

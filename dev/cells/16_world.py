@@ -8,8 +8,11 @@ class World:
     MONTHS = {m: i + 1 for i, m in enumerate(
         "januari februari maret april mei juni juli agustus september oktober november desember".split())}
 
+    MAX_ADVANCE = 10 * 525600  # minutes one time event may move the clock (ten years): a typo must not break the story
+
     def __init__(self, store, cards, stories):
         self.store, self.cards, self.stories = store, cards, stories
+        self._skipped = set()  # ids of recorded events that cannot be replayed (logged once)
 
     # ---------- helpers ----------
 
@@ -44,8 +47,38 @@ class World:
 
     def _events(self, chat_id, path_ids):
         on_path = set(path_ids)
-        rows = self.store.q("SELECT * FROM status_events WHERE chat_id = ? ORDER BY id", (chat_id,))
-        return [r for r in rows if r["message_id"] is None or r["message_id"] in on_path]
+        rows = [r for r in self.store.q("SELECT * FROM status_events WHERE chat_id = ? ORDER BY id", (chat_id,))
+                if r["message_id"] is None or r["message_id"] in on_path]
+        # In path order, not row order: a late event written for an old message (compaction notes on its cutoff) must
+        # not take the player back to where they were then, or return an item they gave away since.
+        return self.store.replay_order(rows, list(path_ids))
+
+    @staticmethod
+    def _num(v):
+        """A number from what a model wrote (5, "5", "+5", "2,5"); None when it is not one."""
+        if isinstance(v, bool):
+            return None
+        if isinstance(v, (int, float)):
+            x = float(v)
+        else:
+            m = re.fullmatch(r"\s*([+-]?\d+(?:[.,]\d+)?)\s*", v) if isinstance(v, str) else None
+            if not m:
+                return None
+            x = float(m.group(1).replace(",", "."))
+        return x if math.isfinite(x) else None
+
+    def _skip(self, e, err):
+        """A recorded event that cannot be replayed (a word where a stat now needs a number, a date out of range) is
+        left out, so one bad value never breaks every prompt of the story. Logged once per event."""
+        if e.get("id") in self._skipped:
+            return
+        self._skipped.add(e.get("id"))
+        try:
+            self.store.side_log("status_skipped", {"event": e.get("id"), "subject": e.get("subject"), "field": e.get("field"),
+                                                   "value": e.get("value"), "error": f"{type(err).__name__}: {err}"[:300]},
+                                e.get("chat_id"), e.get("message_id"))
+        except Exception:
+            pass
 
     def _story_cards(self, chat_id):
         chat = self.store.chat(chat_id)
@@ -104,34 +137,43 @@ class World:
             return v
 
         for e in self._events(chat_id, path_ids):
-            val = json.loads(e["value"])
-            if e["subject"] == "world" and e["field"] == "time":
-                if e["op"] == "set":
-                    t = self.parse_time(str(val))
-                    mins = (t - now).total_seconds() / 60 if t else 0
-                    now = t or now
+            try:
+                val = json.loads(e["value"])
+                if e["subject"] == "world" and e["field"] == "time":
+                    if e["op"] == "set":
+                        t = self.parse_time(str(val))
+                        mins = (t - now).total_seconds() / 60 if t else 0
+                        now = t or now
+                    else:
+                        mins = self._num(val)
+                        if mins is None:
+                            raise ValueError(f"not a number of minutes: {val!r}")
+                        mins = min(max(mins, 0.0), self.MAX_ADVANCE)  # the clock never runs back
+                        now = now + timedelta(minutes=mins)
+                    for k, d in defs.items():
+                        if d["rate"] and mins > 0:
+                            stats[k] = clamp(k, stats[k] + d["rate"] * mins / 60)
+                elif e["subject"] == "player" and e["field"] in defs:
+                    x = self._num(val)
+                    if x is None:  # e.g. written as text before the card had this stat
+                        raise ValueError(f"stat {e['field']} needs a number, not {val!r}")
+                    before = stats[e["field"]]
+                    stats[e["field"]] = clamp(e["field"], x if e["op"] == "set" else before + x)
+                    changes[e["field"]] = {"delta": stats[e["field"]] - before, "reason": e["reason"], "message_id": e["message_id"]}
                 else:
-                    mins = float(val)
-                    now = now + timedelta(minutes=mins)
-                for k, d in defs.items():
-                    if d["rate"] and mins > 0:
-                        stats[k] = clamp(k, stats[k] + d["rate"] * mins / 60)
-            elif e["subject"] == "player" and e["field"] in defs:
-                before = stats[e["field"]]
-                stats[e["field"]] = clamp(e["field"], float(val) if e["op"] == "set" else before + float(val))
-                changes[e["field"]] = {"delta": stats[e["field"]] - before, "reason": e["reason"], "message_id": e["message_id"]}
-            else:
-                cur = status.setdefault(e["subject"], {})
-                seen_at.setdefault(e["subject"], {})[e["field"]] = now
-                items = val if isinstance(val, list) else [val]
-                old = cur.get(e["field"])
-                old = old if isinstance(old, list) else ([] if old in (None, "") else [old])
-                if e["op"] == "add":  # a list field that does not exist yet starts as a list
-                    cur[e["field"]] = old + [x for x in items if x not in old]
-                elif e["op"] == "remove":
-                    cur[e["field"]] = [x for x in old if x not in items]
-                else:
-                    cur[e["field"]] = val
+                    cur = status.setdefault(e["subject"], {})
+                    seen_at.setdefault(e["subject"], {})[e["field"]] = now
+                    items = val if isinstance(val, list) else [val]
+                    old = cur.get(e["field"])
+                    old = old if isinstance(old, list) else ([] if old in (None, "") else [old])
+                    if e["op"] == "add":  # a list field that does not exist yet starts as a list
+                        cur[e["field"]] = old + [x for x in items if x not in old]
+                    elif e["op"] == "remove":
+                        cur[e["field"]] = [x for x in old if x not in items]
+                    else:
+                        cur[e["field"]] = val
+            except (ValueError, TypeError, OverflowError, KeyError) as err:
+                self._skip(e, err)
         turn = 0
         if path_ids:
             ids = ",".join(str(i) for i in path_ids[-5000:])

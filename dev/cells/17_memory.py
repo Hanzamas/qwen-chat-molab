@@ -15,6 +15,7 @@ class Embedder:
         self.dim = None      # size of the vectors the running model returns
         self._model = None
         self.backfilling = False
+        self._dropped = set()  # keys dropped (row edited or deleted) while their text was queued or being embedded
         try:
             import numpy
             self.np = numpy
@@ -39,6 +40,7 @@ class Embedder:
         with self.qlock:
             self.queue = []
             self.pending = {}
+            self._dropped = set()
             self.gen += 1
         self.cache.clear()
         self.qcache.clear()
@@ -83,6 +85,7 @@ class Embedder:
             return
         key = (kind, ref_id)
         with self.qlock:
+            self._dropped.discard(key)
             if key in self.pending:
                 self.pending[key] = text  # already queued or being embedded: the newest text is embedded once
                 return
@@ -93,6 +96,16 @@ class Embedder:
                 self.working = True
                 self.worker = threading.Thread(target=self._work, daemon=True)
                 self.worker.start()
+
+    def drop(self, kind, ref_id):
+        """A row whose text changed or that is gone: its old vector goes, and text of it still queued (or being
+        embedded right now) never lands. An edit enqueues the new text after this."""
+        key = (kind, ref_id)
+        with self.qlock:
+            if self.pending.pop(key, None) is not None:
+                self._dropped.add(key)
+        self.store.x("DELETE FROM vectors WHERE kind = ? AND ref_id = ?", (kind, ref_id))
+        self.cache.pop(kind, None)
 
     def _settle(self, batch):
         """After a batch, done or failed (call with qlock): keys whose text changed meanwhile go back in the queue;
@@ -138,10 +151,17 @@ class Embedder:
                     self.queue += [k for k, _ in batch if k in self.pending]
             if stale:
                 continue
-            rows = [(k[0], k[1], arr.shape[1], arr[i].astype(self.np.float16).tobytes()) for i, (k, _) in enumerate(batch)]
+            with self.qlock:
+                alive = {k for k, _ in batch if k in self.pending}
+            rows = [(k[0], k[1], arr.shape[1], arr[i].astype(self.np.float16).tobytes()) for i, (k, _) in enumerate(batch)
+                    if k in alive]
             self.store.many("INSERT OR REPLACE INTO vectors (kind, ref_id, dim, v) VALUES (?, ?, ?, ?)", rows)
             with self.qlock:
+                gone = [k for k, _ in batch if k in self._dropped]  # dropped while this batch was being written
+                self._dropped.difference_update(k for k, _ in batch)
                 self._settle(batch)
+            for k in gone:
+                self.store.x("DELETE FROM vectors WHERE kind = ? AND ref_id = ?", k)
             for kind in {k[0] for k, _ in batch}:
                 self.cache.pop(kind, None)
 
@@ -267,48 +287,72 @@ class Memory:
 
     BRANCHED = ("story", "chat")  # user and card memories are about the real user / the character everywhere
 
-    def _visible(self, row, ctx):
-        """A story/chat memory made by a message counts only where that message is on the path; a forget made by a
-        turn hides it only on that turn's branch (several branches can each forget it). Memories made outside a chat
-        count everywhere."""
-        if row.get("scope") not in self.BRANCHED or "visible" not in ctx:
-            return True
-        vis = ctx["visible"]
-        if row.get("message_id") and row["message_id"] not in vis:
-            return False
-        if not row.get("forgotten_at"):  # set while any branch has forgotten it
-            return True
-        hides = self.store.q("SELECT message_id FROM memory_log WHERE memory_id = ? AND action = 'hide' AND undone = 0",
-                             (row["id"],))
-        return not any(h["message_id"] in vis for h in hides)
-
     def _resolve(self, rows, ctx):
-        """Visible rows, with updates made on other branches undone."""
-        rows = [dict(r) for r in rows if self._visible(r, ctx)]
-        vis = ctx.get("visible")
-        if not rows or vis is None:
+        """The rows that count in this chat, with the text they have here.
+        - A story/chat memory a turn made counts only where that turn is on the chat's path, and a turn's update or
+          forget only on that turn's branch (several branches can each forget it).
+        - A user/card memory counts in every chat, but what a turn did to it (save, update, forget) counts only while
+          that turn is on its own chat's active path: a rollback, regenerate or swipe takes it back everywhere.
+        - Memories made outside a chat and edits from the Memory panel (no message) count everywhere, for good."""
+        rows = [dict(r) for r in rows]
+        if not rows:
             return rows
+        vis = ctx.get("visible")
         ids = [r["id"] for r in rows]
         logs = {}
         for i in range(0, len(ids), 500):
             part = ids[i:i + 500]
             for lg in self.store.q(f"SELECT memory_id, action, before, after, message_id FROM memory_log WHERE action IN "
-                                   f"('save', 'update') AND undone = 0 AND memory_id IN ({','.join('?' * len(part))}) ORDER BY id",
-                                   part):
+                                   f"('save', 'update', 'hide') AND undone = 0 AND memory_id IN ({','.join('?' * len(part))}) "
+                                   f"ORDER BY id", part):
                 logs.setdefault(lg["memory_id"], []).append(lg)
+        turns = set()
         for r in rows:
-            # replay in order: the saved text, then each update this branch can see
-            seq = logs.get(r["id"], [])
-            if not any(lg["action"] == "update" for lg in seq):
+            if r.get("scope") not in self.BRANCHED:
+                turns.add(r.get("message_id"))
+                turns.update(lg["message_id"] for lg in logs.get(r["id"], []))
+        live = self.store.live_ids(turns)
+        out = []
+        for r in rows:
+            branched = r.get("scope") in self.BRANCHED
+            if branched and vis is None:
+                out.append(r)  # no chat to judge branches by (Memory panel outside a chat): as stored
                 continue
-            text = next((lg["after"] for lg in seq if lg["action"] == "save"), None)
-            if text is None:
-                text = next(lg["before"] for lg in seq if lg["action"] == "update")
-            for lg in seq:
-                if lg["action"] == "update" and (not lg["message_id"] or lg["message_id"] in vis):
-                    text = lg["after"]
-            r["text"] = text
-        return rows
+
+            def counts(mid):
+                return not mid or (mid in vis if branched else mid in live)
+            if r.get("message_id") and not counts(r["message_id"]):
+                continue
+            seq = logs.get(r["id"], [])
+            if any(lg["action"] == "hide" and counts(lg["message_id"]) for lg in seq):
+                continue
+            ups = [lg for lg in seq if lg["action"] == "update"]
+            if ups:  # replay in order: the saved text, then each update that counts here
+                text = next((lg["after"] for lg in seq if lg["action"] == "save"), None)
+                if text is None:
+                    text = ups[0]["before"]
+                for lg in ups:
+                    if counts(lg["message_id"]):
+                        text = lg["after"]
+                r["text"] = text
+            out.append(r)
+        return out
+
+    def _visible(self, row, ctx):
+        return bool(self._resolve([row], ctx))
+
+    def where(self, row, ctx):
+        """For the Memory panel: '' when the memory counts here, 'other' when the turn that made it is not on the path
+        (another branch, or a reply that was rolled back), 'forgotten' when a forget hides it here."""
+        if self._visible(row, ctx):
+            return ""
+        mid = row.get("message_id")
+        if mid:
+            if row.get("scope") in self.BRANCHED and mid not in (ctx.get("visible") or ()):
+                return "other"
+            if row.get("scope") not in self.BRANCHED and not self.store.live_ids([mid]):
+                return "other"
+        return "forgotten"
 
     def _scope_sql(self, ctx):
         conds, args = ["m.scope = 'user'"], []
@@ -372,11 +416,13 @@ class Memory:
         return {"updated": mid}
 
     def forget(self, mid, ctx, message_id=None):
-        """From a turn (message_id) a story/chat memory is only hidden on that branch; from the UI it is deleted."""
+        """From a turn (message_id) a memory is hidden, tied to that turn: a story/chat memory on that branch only, a
+        user/card memory everywhere while the turn is on its chat's active path (a rollback brings it back). From the
+        Memory panel (no message) it is deleted for good."""
         row = self.store.one("SELECT * FROM memories WHERE id = ?", (mid,))
         if not row or (message_id and not self._visible(row, ctx)):
             return {"error": f"memory #{mid} does not exist"}
-        if message_id and row["scope"] in self.BRANCHED:
+        if message_id:
             self.store.x("UPDATE memories SET forgotten_at = ? WHERE id = ?", (message_id, mid))
             self.store.x("INSERT INTO memory_log (memory_id, action, before, chat_id, created, message_id) "
                          "VALUES (?, 'hide', ?, ?, ?, ?)", (mid, json.dumps(row), ctx.get("chat_id"), time.time(), message_id))
@@ -452,13 +498,14 @@ class Memory:
                 for r in rows]
 
     def frozen(self, ctx, limit_chars=8000):
-        """Memories of scope user + the story's cards, shortened, for the frozen prompt."""
+        """Memories of scope user + the story's cards, shortened, for the frozen prompt: the text they have now (the
+        same that recall shows), without the ones a rolled-back turn made or forgot."""
         args = []
-        sql = "SELECT id, scope, text FROM memories WHERE kind = 'fact' AND (scope = 'user'"
+        sql = "SELECT * FROM memories WHERE kind = 'fact' AND (scope = 'user'"
         if ctx.get("card_ids"):
             sql += f" OR (scope = 'card' AND card_id IN ({','.join('?' * len(ctx['card_ids']))}))"
             args += ctx["card_ids"]
-        rows = self.store.q(sql + ") ORDER BY id DESC LIMIT 60", args)
+        rows = self._resolve(self.store.q(sql + ") ORDER BY id DESC LIMIT 200", args), ctx)[:60]
         lines = [f"- (#{r['id']}) {r['text'][:400]}" for r in reversed(rows)]
         return "\n".join(lines)[:limit_chars], [r["id"] for r in rows]
 
@@ -476,12 +523,16 @@ class Memory:
                                                                                if world_card_id else ""), args)}
             vec = [i for i, s in self.emb.search("fact", query, limit=20, allowed=set(pool)) if s > 0.4]
             rows.update({i: pool[i] for i in vec})
+        # a fact a turn saved counts only while that turn is on its chat's active path (a rollback takes it back)
+        live = self.store.live_ids(r.get("message_id") for r in rows.values())
+        rows = {i: r for i, r in rows.items() if not r.get("message_id") or r["message_id"] in live}
         ranked = self.rrf([r["id"] for r in fts], vec)
         return [{k: rows[i][k] for k in ("id", "claim", "source_url", "source_title", "status", "confidence")}
                 for i in ranked if i in rows][:limit]
 
     def fact_save(self, claim, source_url="", source_title="", world_card_id=None, confidence=0.8,
-                  status="terverifikasi", tags=""):
+                  status="terverifikasi", tags="", message_id=None):
+        """message_id: the turn that found it; the fact then counts only while that turn is on its chat's path."""
         claim = (claim or "").strip()
         if not claim:
             return {"error": "empty claim"}
@@ -491,9 +542,10 @@ class Memory:
                              (source_url or c["source_url"], source_title or c["source_title"], time.time(), confidence,
                               status, c["id"]))
                 return {"updated": c["id"]}
-        fid = self.store.x("INSERT INTO facts (world_card_id, claim, source_url, source_title, checked, confidence, status, tags) "
-                           "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                           (world_card_id, claim, source_url, source_title, time.time(), confidence, status, tags))
+        fid = self.store.x("INSERT INTO facts (world_card_id, claim, source_url, source_title, checked, confidence, status, tags, "
+                           "message_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                           (world_card_id, claim, source_url, source_title, time.time(), confidence, status, tags,
+                            message_id or None))
         self.emb.enqueue("fact", fid, claim)
         return {"saved": fid}
 
@@ -639,8 +691,10 @@ class Knowledge:
         return sorted(rows, key=score, reverse=True)[:limit]
 
     def forget(self, kid, chat_id=None, message_id=None):
+        """From a turn: forgotten on the branches through that message. Each branch keeps its own forget in the list
+        (a reroll that forgets it too must not undo the first branch's forget). Without a message: deleted."""
         if message_id:
-            self.store.x("UPDATE knowledge SET forgotten_at = ? WHERE id = ?", (message_id, kid))
+            self.hide(kid, message_id)
         else:
             self.store.x("DELETE FROM knowledge WHERE id = ?", (kid,))
             self.store.x("DELETE FROM vectors WHERE kind = 'know' AND ref_id = ?", (kid,))
@@ -665,3 +719,4 @@ class Knowledge:
 KNOW = Knowledge(STORE)
 EMB = Embedder(STORE, SERVERS)
 MEM = Memory(STORE, CARDS, STORIES, EMB)
+CARDS.vectors = EMB  # lore vectors follow lore edits (the cards cell comes before the embedder)

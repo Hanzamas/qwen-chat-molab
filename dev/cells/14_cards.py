@@ -13,7 +13,17 @@ class Cards:
     def __init__(self, store):
         self.store = store
         self.on_change = None  # set by the chat app: called with a card id (None = some lore/timeline entry)
+        self.vectors = None    # the embedder (set by the memory cell): lore vectors follow lore edits
         self.ensure_defaults()
+        # A Load or a Restore brings a database that may lack the default schemas and cards (or older versions of
+        # them): add them again, as at startup. A hook of an older Cards object (this cell ran again) is replaced.
+        store.import_hooks[:] = [h for h in store.import_hooks
+                                 if type(getattr(h, "__self__", None)).__name__ != "Cards"]
+        store.import_hooks.append(self._after_import)
+
+    def _after_import(self, ok):
+        if ok:
+            self.ensure_defaults()
 
     def _changed(self, card_id):
         if self.on_change:
@@ -367,15 +377,25 @@ class Cards:
         if entry_id:
             self.store.x("UPDATE lore_entries SET title = ?, text = ?, keys = ?, kind = ?, core = ?, known_to = ?, updated = ? "
                          "WHERE id = ?", (title, text, keys, kind, int(core), known_to, time.time(), entry_id))
+            self._drop_vector(entry_id)  # the old vector would keep matching the old text (backfill skips rows with one)
         else:
             entry_id = self.store.x("INSERT INTO lore_entries (card_id, kind, title, keys, text, core, known_to, updated) "
                                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (card_id, kind, title, keys, text, int(core), known_to,
                                                                         time.time()))
+        if self.vectors is not None:
+            self.vectors.enqueue("lore", entry_id, f"{title}: {text}")  # same text as the backfill embeds
         self._changed(card_id)
         return entry_id
 
+    def _drop_vector(self, entry_id):
+        if self.vectors is not None:
+            self.vectors.drop("lore", entry_id)
+        else:
+            self.store.x("DELETE FROM vectors WHERE kind = 'lore' AND ref_id = ?", (entry_id,))
+
     def lore_delete(self, entry_id):
         self.store.x("DELETE FROM lore_entries WHERE id = ?", (entry_id,))
+        self._drop_vector(entry_id)  # lore ids are reused: a new entry must not inherit this one's vector
         self._changed(None)
 
     def timeline(self, card_id):
@@ -385,7 +405,15 @@ class Cards:
         if entry_id:
             self.store.x("UPDATE timeline SET at = ?, title = ?, text = ? WHERE id = ?", (at, title, text, entry_id))
         else:
-            entry_id = self.store.x("INSERT INTO timeline (card_id, at, title, text) VALUES (?, ?, ?, ?)", (card_id, at, title, text))
+            # Chats remember a fired entry as world event kind 'timeline:<id>': an id must never come back, or a new
+            # entry that got a deleted entry's id would count as fired already. Fired keys are the floor for databases
+            # made before the high-water mark was kept.
+            with self.store.lock:
+                fired = self.store.conn.execute(
+                    "SELECT MAX(CAST(substr(kind, 10) AS INTEGER)) FROM world_events WHERE kind LIKE 'timeline:%'").fetchone()[0]
+                entry_id = self.store._next_id("timeline", floor=fired or 0)
+                self.store.x("INSERT INTO timeline (id, card_id, at, title, text) VALUES (?, ?, ?, ?, ?)",
+                             (entry_id, card_id, at, title, text))
         self._changed(card_id)
         return entry_id
 

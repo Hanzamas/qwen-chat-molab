@@ -140,15 +140,31 @@ class Prompt:
 
     # ---------- frozen system prompt ----------
 
+    # Share of the context window the frozen prompt may take, the chronicle not counted (compaction keeps that to its
+    # own share). Above it the parts that can grow without end are cut, lowest priority first, and the Story tab warns.
+    FROZEN_SHARE = 0.35
+    CARD_LIMITS = (6000, 3000, 1500)  # characters per card: the normal limit, then shorter steps when over budget
+    SYSTEM_MIN = 2000                 # the manual system prompt keeps at least this much
+
     def system_text(self, chat_id):
         chat = self.store.chat(chat_id)
-        snap = self.store.one("SELECT text FROM snapshots WHERE chat_id = ? AND epoch = ?", (chat_id, chat["epoch"]))
-        if snap is None:
-            text = self.build_snapshot(chat_id)
-            self.store.x("INSERT OR REPLACE INTO snapshots (chat_id, epoch, text, created) VALUES (?, ?, ?, ?)",
-                         (chat_id, chat["epoch"], text, time.time()))
-            return text
-        return snap["text"]
+        snap = self.store.one("SELECT text, head_id FROM snapshots WHERE chat_id = ? AND epoch = ?", (chat_id, chat["epoch"]))
+        if snap is not None and (not snap["head_id"] or snap["head_id"] in self.store.visible_ids(chat_id)):
+            return snap["text"]
+        # None yet, or built on a branch that is no longer active (a swipe or regenerate after compaction): its story
+        # book, chronicle and pinned moments belong to that branch. Built again from the active path, same epoch.
+        return self._freeze(chat_id, chat)
+
+    def _freeze(self, chat_id, chat):
+        head = chat.get("head_id")
+        trimmed = []
+        text = self.build_snapshot(chat_id, trimmed=trimmed)
+        # story-wide pending notes the pinned card versions already hold (see Stories.pending_list)
+        seen = self.stories.pending_baked(chat.get("story_id")) if chat.get("story_id") else 0
+        self.store.x("INSERT OR REPLACE INTO snapshots (chat_id, epoch, text, created, head_id, trimmed, pending_seen) "
+                     "VALUES (?, ?, ?, ?, ?, ?, ?)", (chat_id, chat["epoch"], text, time.time(), head,
+                                                      json.dumps(trimmed) if trimmed else "", seen))
+        return text
 
     def new_epoch(self, chat_id):
         """Rebuild the frozen prompt (after compaction or 'apply now'). The only point where the cache restarts."""
@@ -157,6 +173,7 @@ class Prompt:
             self.stories.refresh_versions(chat["story_id"])
             self.stories.clear_pending(chat["story_id"], chat_id)
         self.store.x("UPDATE chats SET epoch = epoch + 1 WHERE id = ?", (chat_id,))
+        self.store.x("DELETE FROM snapshots WHERE chat_id = ? AND epoch < ?", (chat_id, chat["epoch"] + 1))  # never read again
         return self.system_text(chat_id)
 
     def summaries_on_path(self, chat_id, path_ids):
@@ -166,56 +183,147 @@ class Prompt:
         rows.sort(key=lambda s: (0 if s["level"] == "era" else 1, pos[s["node_id"]]))
         return rows
 
-    def build_snapshot(self, chat_id):
+    def _budget_chars(self):
+        try:
+            maxc = int(self.llm.max_context() or 0)
+        except Exception:
+            maxc = 0
+        return int(maxc * self.FROZEN_SHARE * 3)  # about 3 characters per token, as LLM.estimate counts
+
+    def build_snapshot(self, chat_id, trimmed=None):
+        """The frozen system prompt. trimmed: a list that receives what the size budget left out (shown as a warning)."""
         c = self.ctx(chat_id)
         chat, kind = c["chat"], c["kind"]
+        rp = kind in ("rp", "group")
         path_ids = self.store.path_ids(chat_id)
         sums = self.summaries_on_path(chat_id, path_ids)
         last_node = max((path_ids.index(s["node_id"]) for s in sums if s["level"] == "chunk"), default=-1)
-        parts = []
+        head = []
         if kind == "studio":
-            parts.append(STUDIO_SYSTEM)
-        elif kind in ("rp", "group"):
-            parts.append(self.voice_block(c))
+            head.append(STUDIO_SYSTEM)
+        elif rp:
+            head.append(self.voice_block(c))
             checker = (self.gm(c).get("state_check") or "ya") == "ya" and os.environ.get("QCHAT_STATE_CHECK", "1") != "0"
-            parts.append(BASE_RP.format(format_rule=FORMAT_GAME if self.gm(c).get("format") == "game" else "",
-                                        record_rule=RECORD_CHECKER if checker else RECORD_SELF))
-            cards = c["cards"]
-            card_parts = [self.cards.render(cards[r]) for r in ("style", "gm", "persona", "world", "scenario") if cards.get(r)]
+            head.append(BASE_RP.format(format_rule=FORMAT_GAME if self.gm(c).get("format") == "game" else "",
+                                       record_rule=RECORD_CHECKER if checker else RECORD_SELF))
+        else:
+            head.append(BASE_CHAT.format(date=time.strftime("%Y-%m-%d")))
+        cards = c["cards"]
+        card_list, extra, lore = [], [], []
+        if rp:
             full = self.frozen_full(c)
-            card_parts += [self.cards.render(ch) for ch in cards["character"] if ch["name"] in full]
+            card_list = [cards[r] for r in ("style", "gm", "persona", "world", "scenario") if cards.get(r)]
+            card_list += [ch for ch in cards["character"] if ch["name"] in full]
             rest = [ch for ch in cards["character"] if ch["name"] not in full]
             if rest:
-                card_parts.append("## Other characters (their full card goes into the system note when they appear or are "
-                                  "named; card_read reads it)\n" + "\n".join(self.roster_line(ch) for ch in rest))
+                extra.append("## Other characters (their full card goes into the system note when they appear or are "
+                             "named; card_read reads it)\n" + "\n".join(self.roster_line(ch) for ch in rest))
             known = self.common_knowledge(cards)
             if known:
-                card_parts.append(known)
+                extra.append(known)
             lore = self.mem.lore_core(c["mem"]["card_ids"])
-            if lore:
-                card_parts.append("## Core lore\n" + "\n".join(f"- {e['title']}: {e['text'][:800]}" for e in lore))
-            parts.append("# Cards\n\n" + "\n\n".join(p for p in card_parts if p))
-        else:
-            parts.append(BASE_CHAT.format(date=time.strftime("%Y-%m-%d")))
-        if chat.get("system", "").strip():
-            parts.append("# Additional instructions\n" + chat["system"].strip())
+        system = (chat.get("system") or "").strip()
         frozen, _ids = self.mem.frozen(c["mem"])
-        if frozen:
-            parts.append("# Memory (frozen when this epoch began)\n" + frozen)
+        mem_lines = frozen.split("\n") if frozen else []
+        canon = ""
         if c["story"]:
             canon = self.stories.canon_text(c["story"]["id"], visible=self.store.visible_ids(chat_id), chat_id=chat_id)
-            if canon:
-                parts.append("# Story book\n" + canon)
+        pinned = []
         if last_node >= 0:
-            pinned = [m for m in self.store.path(chat_id, ids=path_ids[:last_node + 1]) if m["pinned"]]
-            if pinned:
-                parts.append("# Pinned moments (copied exactly)\n" + "\n\n".join(
-                    f"[#{path_ids.index(m['id']) + 1} {m['role']}] {m['content']}" for m in pinned))
-        if sums:
-            parts.append("# Chronicle (summaries of the parts of the story already compacted; the originals can be read "
-                         "with history_read)\n\n" + "\n\n".join(s["text"] for s in sums))
+            pinned = [f"[#{path_ids.index(m['id']) + 1} {m['role']}] {m['content']}"
+                      for m in self.store.path(chat_id, ids=path_ids[:last_node + 1]) if m["pinned"]]
         persona = ((c.get("cards") or {}).get("persona") or {}).get("name") or "you"
-        return TXT.macros("\n\n".join(parts), user=persona)
+        # What the size budget may cut (see _fit); the full values when the prompt fits.
+        cut = {"card_limit": self.CARD_LIMITS[0], "lore_limit": 800, "lore_n": len(lore), "mem_n": len(mem_lines),
+               "pinned_from": 0, "canon": len(canon), "system": len(system)}
+        renders = {}
+
+        def card_text(i, limit):
+            if (i, limit) not in renders:
+                renders[(i, limit)] = self.cards.render(card_list[i], limit=limit)
+            return renders[(i, limit)]
+
+        def assemble(chronicle=True):
+            parts = list(head)
+            if rp:
+                card_parts = [card_text(i, cut["card_limit"]) for i in range(len(card_list))] + extra
+                kept = lore[:cut["lore_n"]]
+                if kept:
+                    card_parts.append("## Core lore\n" + "\n".join(f"- {e['title']}: {e['text'][:cut['lore_limit']]}"
+                                                                   for e in kept))
+                parts.append("# Cards\n\n" + "\n\n".join(p for p in card_parts if p))
+            if system[:cut["system"]]:
+                parts.append("# Additional instructions\n" + system[:cut["system"]])
+            mem = mem_lines[len(mem_lines) - cut["mem_n"]:]
+            if mem:
+                parts.append("# Memory (frozen when this epoch began)\n" + "\n".join(mem))
+            if canon[:cut["canon"]]:
+                parts.append("# Story book\n" + canon[:cut["canon"]])
+            if pinned[cut["pinned_from"]:]:
+                parts.append("# Pinned moments (copied exactly)\n" + "\n\n".join(pinned[cut["pinned_from"]:]))
+            if sums and chronicle:
+                parts.append("# Chronicle (summaries of the parts of the story already compacted; the originals can be read "
+                             "with history_read)\n\n" + "\n\n".join(s["text"] for s in sums))
+            return TXT.macros("\n\n".join(parts), user=persona)
+
+        notes = self._fit(assemble, cut, self._budget_chars(), mem_lines, pinned, lore, card_list)
+        if trimmed is not None:
+            trimmed.extend(notes)
+        return assemble()
+
+    def _fit(self, assemble, cut, budget, mem_lines, pinned, lore, card_list):
+        """Cut the frozen prompt down to the budget (characters, the chronicle not counted), always in the same order:
+        frozen memories (oldest first; recall still brings them in when they matter), pinned moments (oldest first),
+        core lore (shortened, then the last entries), the story book (its end), cards (shorter), the manual system
+        prompt (its end, down to SYSTEM_MIN). Returns what was left out, for the warning."""
+        if not budget:
+            return []
+        size = len(assemble(chronicle=False))
+        if size <= budget:
+            return []
+        notes = []
+        n = cut["mem_n"]
+        while cut["mem_n"] and size > budget:
+            size -= len(mem_lines[len(mem_lines) - cut["mem_n"]]) + 1
+            cut["mem_n"] -= 1
+        size = len(assemble(chronicle=False))
+        if cut["mem_n"] < n:
+            notes.append(f"{n - cut['mem_n']} of {n} frozen memories (recall still finds them)")
+        n = len(pinned)
+        while cut["pinned_from"] < n and size > budget:
+            size -= len(pinned[cut["pinned_from"]]) + 2
+            cut["pinned_from"] += 1
+        size = len(assemble(chronicle=False))
+        if cut["pinned_from"]:
+            notes.append(f"the {cut['pinned_from']} oldest of {n} pinned moments")
+        if lore and size > budget:
+            cut["lore_limit"] = 300
+            size = len(assemble(chronicle=False))
+            n = len(lore)
+            while cut["lore_n"] and size > budget:
+                cut["lore_n"] -= 1
+                size -= len(lore[cut["lore_n"]]["title"]) + min(len(lore[cut["lore_n"]]["text"]), 300) + 5
+            size = len(assemble(chronicle=False))
+            notes.append("core lore shortened to 300 characters per entry" + (
+                f", {n - cut['lore_n']} of {n} entries left out" if cut["lore_n"] < n else ""))
+        if cut["canon"] and size > budget:
+            full = cut["canon"]
+            cut["canon"] = max(0, full - (size - budget))
+            size = len(assemble(chronicle=False))
+            notes.append(f"the story book after {cut['canon']} of {full} characters")
+        for limit in self.CARD_LIMITS[1:]:
+            if not card_list or size <= budget:
+                break
+            cut["card_limit"] = limit
+            size = len(assemble(chronicle=False))
+        if cut["card_limit"] != self.CARD_LIMITS[0]:
+            notes.append(f"cards shortened to {cut['card_limit']} characters each")
+        if cut["system"] > self.SYSTEM_MIN and size > budget:
+            full = cut["system"]
+            cut["system"] = max(self.SYSTEM_MIN, full - (size - budget))
+            size = len(assemble(chronicle=False))
+            notes.append(f"the manual system prompt after {cut['system']} of {full} characters")
+        return notes
 
     def frozen_memory_ids(self, chat_id):
         snap = self.system_text(chat_id)
@@ -376,7 +484,8 @@ class Prompt:
 
     def conflicts(self, c):
         """Text in the story's cards, the manual system prompt or the author's note that fights the language block:
-        [(where, what)]. Indonesian-narration requests count only when the narration language is not Indonesian."""
+        [(where, what)]. Indonesian-narration requests count only when the narration language is not Indonesian.
+        Also what the size budget cut from the current frozen prompt (the Story tab shows this list)."""
         narr = (self.narration_lang(c) or "English").lower()
         places = [(f"{self.cards.schema(r).get('label', r)} card", (c["cards"].get(r) or {}).get("data") or {})
                   for r in ("style", "gm", "persona", "world", "scenario")]
@@ -396,6 +505,16 @@ class Prompt:
                     continue
                 if pat.search(text):
                     out.append((where, what))
+        chat = c.get("chat") or {}
+        snap = self.store.one("SELECT trimmed FROM snapshots WHERE chat_id = ? AND epoch = ?",
+                              (chat["id"], chat.get("epoch", 0))) if chat.get("id") else None
+        try:
+            cut = json.loads((snap or {}).get("trimmed") or "[]")
+        except ValueError:
+            cut = []
+        for what in cut:
+            out.append(("frozen system prompt", f"longer than {int(self.FROZEN_SHARE * 100)}% of the context window, so "
+                                                f"this was left out: {what}"))
         return out
 
     def narration_lang(self, c):
