@@ -5640,12 +5640,41 @@ def _(CFG, SERVERS, Sys, json, threading, time, urllib):
     import socket as _socket
 
 
+    class _Lane:
+        """Context manager behind LLM.lane(): restores the thread's previous priority on exit."""
+
+        def __init__(self, local, n):
+            self.local, self.n = local, n
+
+        def __enter__(self):
+            self.prev = getattr(self.local, "p", 0)
+            self.local.p = self.n
+            return self
+
+        def __exit__(self, *exc):
+            self.local.p = self.prev
+            return False
+
+
     class LLM:
         """OpenAI-compatible client for the running server (vLLM, or llama.cpp behind the proxy)."""
+
+        # Request priorities (lower runs first when the server schedules by priority): the story reply and its checks,
+        # what the reader is waiting for (word order, writing help, an asked translation), and background work.
+        STORY, ASKED, BACKGROUND = 0, 1, 5
 
         def __init__(self, servers):
             self.servers = servers
             self._ctx_cache = {}
+            self._local = threading.local()
+
+        def lane(self, n):
+            """with LLM_CLIENT.lane(LLM.BACKGROUND): requests made by this thread inside the block carry priority n."""
+            return _Lane(self._local, n)
+
+        def priority(self):
+            """The priority of requests made by the current thread (STORY unless a lane says otherwise)."""
+            return getattr(self._local, "p", self.STORY)
 
         def _hdr(self):
             return {"Content-Type": "application/json", "Authorization": f"Bearer {CFG.API_KEY}"}
