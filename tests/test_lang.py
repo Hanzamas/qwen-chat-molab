@@ -47,8 +47,8 @@ def test_note_forces_english_and_the_level(engine, nb):
     S.add_message(chat, S.chat(chat)["head_id"], "user", "Aku duduk.")
     msgs, used = nb["PROMPT"].build(chat)
     note = msgs[-1]["content"]
-    assert "narasi wajib bahasa English" in note and "SELALU diterjemahkan ke English" in note
-    assert "B1 (55/100)" in note and "8-15 kata" in note and used["lang"]["band"] == "B1"
+    assert "the narration must be in English" in note and "ALWAYS translated into English" in note
+    assert "B1 (55/100)" in note and "8-15 words" in note and used["lang"]["band"] == "B1"
     assert engine.panels(chat)["lang"] == {"label": "German", "band": "B1", "value": 55}
 
 
@@ -60,11 +60,11 @@ def test_short_untranslated_german_is_flagged_and_reinforced(engine, nb, fake):
     flags = {f["kind"] for f in engine.display(chat)["items"][-1]["flags"]}
     assert {"lang_short", "lang_untranslated"} <= flags
     fix = nb["STORE"].chat(chat)["settings"]["lang_fix"]
-    assert fix["left"] == 3 and "terjemahkan SETIAP kalimat" in fix["text"]
+    assert fix["left"] == 3 and "translate EVERY sentence" in fix["text"]
     n = len(fake["log"])
     engine.send(chat, "I listen.")
     wait_idle(engine)
-    assert "terjemahkan SETIAP kalimat" in json.dumps(fake["log"][n], ensure_ascii=False)
+    assert "translate EVERY sentence" in json.dumps(fake["log"][n], ensure_ascii=False)
 
 
 def test_level_grows_from_play(engine, nb, fake):

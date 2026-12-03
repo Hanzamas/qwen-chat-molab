@@ -158,8 +158,8 @@ def test_prefix_stability(engine, nb, fake):
     n = len(side) - 1
     assert main["messages"][0] == side[0]
     assert main["messages"][1:n - 1] == side[1:n - 1]
-    assert "Catatan sistem" in json.dumps(main["messages"][-1])
-    assert "Catatan sistem" not in json.dumps(main["messages"][1:-1])
+    assert "System note" in json.dumps(main["messages"][-1])
+    assert "System note" not in json.dumps(main["messages"][1:-1])
 
 
 def test_game_format_choices_and_time_skip(engine, nb):
@@ -207,9 +207,9 @@ def test_compaction_and_epoch(engine, nb, fake):
     assert not errors, errors
     s = nb["STORE"]
     sums = s.q("SELECT * FROM summaries WHERE chat_id = ?", (chat,))
-    assert sums and "## Inti" in sums[0]["text"]
+    assert sums and "## Core" in sums[0]["text"]
     assert s.chat(chat)["epoch"] >= 1
-    assert "Kronik" in nb["PROMPT"].system_text(chat)
+    assert "Chronicle" in nb["PROMPT"].system_text(chat)
     assert s.q("SELECT * FROM memories WHERE kind = 'summary_core'")
     assert s.q("SELECT * FROM memories WHERE text = 'Lotte suka teh.'")
     assert any(i["kind"] == "summary" for i in eng.display(chat)["items"])
@@ -242,7 +242,7 @@ def test_export_and_misc(engine, nb):
     assert nb["WORLD"].state(new, nb["STORE"].path_ids(new))["time_text"] == \
         nb["WORLD"].state(chat, nb["STORE"].path_ids(chat))["time_text"]
     hist = nb["PROMPT"].history(new, nb["STORE"].path(new))
-    assert any("Adegan terakhir" in m["content"] for m in hist)
+    assert any("Last scene" in m["content"] for m in hist)
     eng.slash(chat, "impersonate", "")
     wait_idle(eng)
     assert eng.events.of("compose")[-1].startswith("Aku")
@@ -250,7 +250,7 @@ def test_export_and_misc(engine, nb):
     wait_idle(eng)
     assert eng.events.of("learn")[-1]["translation"] == "Hari ini dingin."
     pv = eng.prompt_view(chat)
-    assert pv["tokens"] > 0 and "Kartu" in pv["system"]
+    assert pv["tokens"] > 0 and "# Cards" in pv["system"]
     eng.delete_msg(chat, nb["STORE"].chat(chat)["head_id"])
     assert eng.display(chat)["items"][-1]["kind"] == "user"
 
@@ -287,7 +287,7 @@ def test_group_chat_note(engine, nb, fake):
     engine.send(chat, "@Ben halo semua")
     wait_idle(engine)
     main = next(b for b in reversed(fake["log"]) if "halo semua" in json.dumps(b["messages"][-1], ensure_ascii=False))
-    assert "yang bereaksi/bicara: Ben" in json.dumps(main["messages"][-1], ensure_ascii=False)
+    assert "Who reacts/speaks this turn: Ben" in json.dumps(main["messages"][-1], ensure_ascii=False)
 
 
 def test_hybrid_recall_with_embedder(nb, monkeypatch):

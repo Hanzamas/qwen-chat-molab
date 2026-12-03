@@ -1,30 +1,30 @@
-SUMMARY_INSTRUCTION = """Ringkas HANYA pesan {a} sampai {b} di atas untuk dirimu sendiri di masa depan. Bagian sebelumnya sudah ada
-di Kronik. Tulis rinci, sekitar {words} kata. Jangan menambah apa pun yang tidak ada di percakapan.
+SUMMARY_INSTRUCTION = """Summarize ONLY messages {a} to {b} above, for your future self. The earlier parts are already in the
+Chronicle. Write in detail, about {words} words. Add nothing that is not in the conversation.
 
-Format wajib:
-## Inti
-(maksimal 200 kata: hal terpenting dari rentang ini)
-## Tujuan dan preferensi
-## Tokoh dan status
-## Kronologi
-(urut, sebut nomor pesan dan jam dunia kalau ada)
-## Fakta, angka, nama
-## Kutipan penting
-(dialog penting disalin persis, termasuk bahasa aslinya)
-## Belum selesai
+Required format:
+## Core
+(at most 200 words: the most important things in this range)
+## Goals and preferences
+## Characters and status
+## Chronology
+(in order; give message numbers and world time where known)
+## Facts, numbers, names
+## Key quotes
+(important dialogue copied exactly, in its original language)
+## Unfinished
 
-Penanda pesan pengguna di rentang ini (nomor: awal pesan):
+Markers of the user messages in this range (number: start of the message):
 {anchors}"""
 
-FLUSH_INSTRUCTION = """Pesan {a} sampai {b} akan dipadatkan menjadi ringkasan. Sebelum itu, simpan yang masih perlu diingat:
-perbarui buku cerita (canon_set), simpan atau perbarui memory penting (memory_save / memory_update, lingkup yang tepat), catat
-status tokoh yang belum tercatat (status_update), dan catat siapa tahu apa yang belum tercatat: apa yang disaksikan, diceritakan,
-atau disalahpahami tiap tokoh (knowledge_add / tell), serta janji, utang, misteri, dan janji temu yang masih terbuka
-(thread_open; thread_close untuk yang sudah selesai). Panggil tool yang perlu, lalu jawab "selesai". Jangan menulis cerita."""
+FLUSH_INSTRUCTION = """Messages {a} to {b} will be compacted into a summary. Before that, save what still needs remembering:
+update the story book (canon_set), save or update important memories (memory_save / memory_update, with the right scope), record
+character status not recorded yet (status_update), and record who knows what that is not recorded yet: what each character
+witnessed, was told, or misunderstood (knowledge_add / tell), plus promises, debts, mysteries, and appointments that are still
+open (thread_open; thread_close for those already resolved). Call the tools you need, then answer "done". Do not write story."""
 
-ERA_INSTRUCTION = """Padatkan ringkasan-ringkasan kronik lama berikut menjadi SATU ringkasan era, sekitar sepertiga panjangnya.
-Pertahankan format (## Inti, ## Tujuan dan preferensi, ## Tokoh dan status, ## Kronologi, ## Fakta, angka, nama,
-## Kutipan penting, ## Belum selesai). Jangan menambah apa pun.
+ERA_INSTRUCTION = """Condense the following old chronicle summaries into ONE era summary, about a third of their length.
+Keep the format (## Core, ## Goals and preferences, ## Characters and status, ## Chronology, ## Facts, numbers, names,
+## Key quotes, ## Unfinished). Add nothing.
 
 {texts}"""
 
@@ -161,10 +161,10 @@ class Compactor:
             text = self.entity_check(chat_id, path[a:b + 1], text)
             core = self.core_of(text)
             self.store.x("INSERT INTO summaries (chat_id, node_id, from_id, level, text, core, created) VALUES (?, ?, ?, 'chunk', ?, ?, ?)",
-                         (chat_id, ids[b], ids[a], f"[Pesan {a + 1}–{b + 1}]\n{text}", core, time.time()))
+                         (chat_id, ids[b], ids[a], f"[Messages {a + 1}–{b + 1}]\n{text}", core, time.time()))
             if core:
                 mctx = self.mem.ctx_of(chat_id)
-                self.mem.save(f"[Inti {chat['title']}, pesan {a + 1}–{b + 1}] {core}",
+                self.mem.save(f"[Core of {chat['title']}, messages {a + 1}–{b + 1}] {core}",
                               "story" if mctx.get("story_id") else "chat", mctx, kind="summary_core", message_id=ids[b])
             done_any = True
             self._partial = True
@@ -194,7 +194,7 @@ class Compactor:
 
     def flush(self, chat_id, path, toolbox, a, b, on_delta=None):
         narr = self.prompt.narration_lang(self.prompt.ctx(chat_id))
-        msgs = self.prompt.side(chat_id, FLUSH_INSTRUCTION.format(a=a, b=b) + (f"\nTulis isi catatan dalam bahasa {narr}." if narr else ""),
+        msgs = self.prompt.side(chat_id, FLUSH_INSTRUCTION.format(a=a, b=b) + (f"\nWrite the notes in {narr}." if narr else ""),
                                 path=path)
         c = self.prompt.ctx(chat_id)
         head = path[-1]["id"] if path else None
@@ -227,7 +227,7 @@ class Compactor:
         instr = SUMMARY_INSTRUCTION.format(a=a + 1, b=b + 1, words=int(budget * 0.55), anchors=anchors[:6000])
         narr = self.prompt.narration_lang(self.prompt.ctx(chat_id))
         if narr:
-            instr += f"\nTulis ringkasan dalam bahasa {narr}; kutipan dialog tetap persis dalam bahasa aslinya."
+            instr += f"\nWrite the summary in {narr}; dialogue quotes stay exactly as written, in their original language."
         c = self.prompt.ctx(chat_id)
         maxc = self.llm.max_context() or 0
         # Same prefix as the chat (cache hits). If history + the answer would not fit, only the piece goes in.
@@ -255,12 +255,14 @@ class Compactor:
             self.last_error = (f"empty answer (finish={acc['finish']}, thinking {len(acc['reasoning'])} characters, "
                                f"max_tokens {max_tokens}, prompt ≈{used} tokens)")
         if text and acc["finish"] == "length":
-            text += "\n\n(Ringkasan ini terpotong karena batas token; detail akhir potongan ada di summary_read/history_read.)"
+            text += ("\n\n(This summary was cut off by the token limit; the last details of this piece are in "
+                     "summary_read/history_read.)")
         return text
 
     @staticmethod
     def core_of(text):
-        m = re.search(r"##\s*Inti\s*\n(.*?)(?=\n##\s|\Z)", text, re.S)
+        """The core section of a summary: '## Core', or '## Inti' in summaries written before the prompts were English."""
+        m = re.search(r"##\s*(?:Core|Inti)\s*\n(.*?)(?=\n##\s|\Z)", text, re.S)
         return m.group(1).strip()[:2000] if m else ""
 
     def entity_check(self, chat_id, msgs, summary):
@@ -275,7 +277,7 @@ class Compactor:
                     counts[w] = counts.get(w, 0) + 1
         missing = [w for w, n in sorted(counts.items(), key=lambda kv: -kv[1]) if n >= 2 and w.lower() not in have][:30]
         if missing:
-            summary += "\n## Nama lain yang muncul\n" + ", ".join(missing)
+            summary += "\n## Other names that appear\n" + ", ".join(missing)
         return summary
 
     def condense(self, chat_id, ids, maxc, tools, phase):

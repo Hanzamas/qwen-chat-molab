@@ -15,7 +15,7 @@ def test_studio_tools(engine, nb):
                                                          "value": ["Hm.", "Nein!"]}))
     assert C.get(cid)["data"]["speech_samples"] == ["Hm.", "Nein!"] and C.get(cid)["version"] == 2
     res, failed, _ = T.call(chat, None, "lore_add", json.dumps({"title": "Kiez", "text": "lingkungan"}))
-    assert failed and "kartu dunia" in res  # no world yet
+    assert failed and "world card" in res  # no world yet
     T.call(chat, None, "card_draft_update", json.dumps({"type": "world", "field": "name", "value": "Berlin"}))
     res, failed, _ = T.call(chat, None, "lore_add", json.dumps({"title": "Kiez", "text": "lingkungan", "keys": "kiez"}))
     assert not failed, res
@@ -70,7 +70,7 @@ def test_fact_check_flow_and_lookup(engine, nb, fake, monkeypatch):
     wait_idle(engine)
     mid = nb["STORE"].chat(chat)["head_id"]
     fake["script"] += [{"content": json.dumps({"claims": ["Serangan Somme dimulai 3 Juli 1916"]})},
-                       {"content": json.dumps({"verdict": "salah", "correction": "Dimulai 1 Juli 1916.",
+                       {"content": json.dumps({"verdict": "false", "correction": "Dimulai 1 Juli 1916.",
                                                "fact": "Pertempuran Somme dimulai 1 Juli 1916."})}]
     warnings = engine._fact_check(chat, mid, True)
     assert warnings and warnings[0]["correction"] == "Dimulai 1 Juli 1916."
@@ -92,7 +92,7 @@ def test_strict_fact_mode_rewrites(engine, nb, fake, monkeypatch):
     wait_idle(engine, 60)
     last = engine.display(chat)["items"][-1]
     assert "1 Juli 1916" in last["content"] and last["swipe"] == [2, 2], last
-    rewrite = next(b for b in reversed(fake["log"]) if "pagi berkabut" not in json.dumps(b) and "Koreksi fakta" in json.dumps(b["messages"][-1]))
+    rewrite = next(b for b in reversed(fake["log"]) if "pagi berkabut" not in json.dumps(b) and "Fact corrections" in json.dumps(b["messages"][-1]))
     assert rewrite
     assert any(t.get("kind") == "warn" for t in engine.events.of("toast"))
 
@@ -104,7 +104,7 @@ def test_turn_note_and_side_logs(engine, nb):
     user = next(i for i in engine.display(chat)["items"] if i["kind"] == "user")
     assert user["has_note"]
     note = nb["STORE"].msg(user["id"])["meta"]["ephemeral"]
-    assert "Jam dunia" in note
+    assert "World time" in note
     engine.slash(chat, "impersonate", "")
     wait_idle(engine)
     assert nb["STORE"].side_logs(chat, "impersonate")[0]["data"]["draft"].startswith("Aku")
@@ -204,7 +204,7 @@ def test_identical_tool_calls_are_not_repeated_forever(engine, nb, fake):
     engine.send(chat, "Cari.")
     wait_idle(engine, 60)
     tools = [m for m in nb["STORE"].path(chat) if m["role"] == "tool"][-3:]
-    assert "sudah dilakukan 2 kali" in tools[-1]["content"] and "sudah dilakukan" not in tools[0]["content"]
+    assert "already made 2 times" in tools[-1]["content"] and "already made" not in tools[0]["content"]
     assert engine.display(chat)["items"][-1]["content"].startswith("Jawab")
 
 
@@ -300,7 +300,7 @@ def test_studio_card_changes_reach_the_widget(engine, nb):
         gm = C.save(None, "gm", {"name": "GM uji"})
         res, failed, _ = T.call(chat, None, "card_draft_update", json.dumps({"type": "character", "card_id": gm,
                                                                            "field": "name", "value": "Otto"}))
-        assert failed and "bertipe gm" in res and C.get(gm)["name"] == "GM uji"
+        assert failed and "is of type gm" in res and C.get(gm)["name"] == "GM uji"
         lib = C.save(None, "character", {"name": "Frau Brunner"})
         T.call(chat, None, "card_draft_update", json.dumps({"type": "character", "card_id": lib, "field": "age", "value": "70"}))
         drafts = nb["STORE"].chat(chat)["settings"]["studio"]["drafts"]["character"]
@@ -371,7 +371,7 @@ def test_scenario_card_from_studio_is_readable(engine, nb):
     assert C.get(style)["data"]["pov"] == "orang ketiga"  # matched to the option, so the form shows it
     out, _, _ = T.call(chat, None, "card_draft_update", json.dumps({"type": "style", "card_id": style, "field": "pov",
                                                                   "value": "campuran"}))
-    assert "Pilihan" in json.loads(out)["note"] and C.get(style)["data"]["pov"] == "campuran"
+    assert "Options" in json.loads(out)["note"] and C.get(style)["data"]["pov"] == "campuran"
     put("start_stats", [{"key": "lapar", "nilai": 42}], sid)
     card = C.get(sid)
     assert card["data"]["start_stats"] == [["lapar", "42"]]
@@ -394,7 +394,7 @@ def test_compaction_progress_and_clean_cancel(engine, nb, fake):
     # progress lines while the model writes
     seen = []
     text = comp.summarize(chat, path, 0, len(path) - 1, 4096, 0, tools, comp.progress(seen.append, "Summarizing…", 4096))
-    assert text and "## Inti" in text
+    assert text and "## Core" in text
     cb = comp.progress(seen.append, "Summarizing…", 4096)
     cb({"reasoning": "x" * 700, "content": "y" * 3500})
     assert seen[-1] == "Summarizing… thinking ≈200 · writing ≈1,000 / 4,096 tokens"
@@ -460,7 +460,7 @@ def test_turn_note_is_kept_in_tool_rounds(engine, nb, fake):
     reqs = [b for b in fake["log"][n0:] if any(m.get("role") == "tool" for m in b["messages"])]
     assert reqs, "no request after the tool call"
     user = [m for m in reqs[0]["messages"] if m["role"] == "user"][-1]
-    assert "Catatan sistem untuk giliran ini" in json.dumps(user, ensure_ascii=False)
+    assert "System note for this turn" in json.dumps(user, ensure_ascii=False)
 
 
 def test_turn_writes_under_its_own_head(engine, nb, fake):
@@ -693,9 +693,9 @@ def test_character_memory_tell_and_presence(engine, nb, fake):
     W.status_update(chat, head, "Lotte Braun", {"location": "Kamar Lotte"})
     path = S.path(chat)
     note, _ = P.ephemeral(chat, path, "Aku membuka kulkas.")
-    assert "Tokoh di adegan, Otto Kranz" in note and "Tokoh di adegan, Lotte Braun" not in note
+    assert "Character in the scene, Otto Kranz" in note and "Character in the scene, Lotte Braun" not in note
     assert "KELIRU" in note and "menaikkan sewa" in note
-    assert "Ingatan tokoh pemain (Raka)" in note
+    assert "Memories of the player character (Raka)" in note
     # another branch knows none of it
     S.set_head(chat, path[0]["id"])
     assert not K.of(chat, "Otto Kranz")
@@ -707,7 +707,7 @@ def test_secret_lore_is_labelled(engine, nb):
     world = nb["STORIES"].cards_of(S.chat(chat)["story_id"])["world"]["id"]
     C.lore_save(world, "Identitas Lotte", "Lotte sebenarnya agen", "agen", "rahasia", known_to="Lotte, Otto")
     note, _ = P.ephemeral(chat, S.path(chat), "Apa kamu agen?")
-    assert "RAHASIA, hanya diketahui: Lotte, Otto" in note
+    assert "SECRET, known only to: Lotte, Otto" in note
 
 
 def test_state_check_fills_in_what_the_model_forgot(engine, nb, fake, monkeypatch):
@@ -767,7 +767,7 @@ def test_continuity_check_flags_and_strict_rewrites(engine, nb, fake):
     K.add(chat, head, ["Lotte Braun"], "Raka suka kopi hitam")
     W.roll(chat, head, "membuka pintu macet", 0.3)
     data, _ = engine.continuity_data(chat, head)
-    assert "Lotte Braun: lokasi Dapur" in data and "Raka suka kopi hitam" in data
+    assert "Lotte Braun: location Dapur" in data and "Raka suka kopi hitam" in data
     # background mode only queues the job
     engine.continuity_jobs.clear()
     fake["script"].append({"content": "Lotte bilang kamu dulu tinggal di Wina."})
@@ -808,13 +808,13 @@ def test_story_threads_with_deadlines(engine, nb, fake):
     T.call(chat, head, "thread_open", json.dumps({"kind": "utang", "title": "Utang 20 euro ke Otto"}))
     note, _ = P.ephemeral(chat, S.path(chat), "Aku menunggu.")
     # the due meeting is shown; the unrelated debt only as a count
-    assert "Benang cerita yang mendesak atau terkait adegan" in note and "Bertemu Lotte di Odeonsplatz" in note
-    assert "Lotte Braun" in note and "Utang 20 euro" not in note and "+1 benang terbuka lain" in note
+    assert "Story threads that are pressing or tied to the scene" in note and "Bertemu Lotte di Odeonsplatz" in note
+    assert "Lotte Braun" in note and "Utang 20 euro" not in note and "+1 other open thread(s)" in note
     nb["WORLD"].advance(chat, head, 120, "uji")
     rows = TH.list(chat, now=nb["WORLD"].state(chat, S.path_ids(chat))["time"])
     assert rows[0]["id"] == tid and rows[0]["overdue"]
     note, _ = P.ephemeral(chat, S.path(chat), "Aku menunggu.")
-    assert "LEWAT TENGGAT" in note
+    assert "OVERDUE" in note
     res, failed, _ = T.call(chat, head, "thread_close", json.dumps({"id": tid, "status": "gagal", "note": "tidak datang"}))
     assert not failed
     assert all(r["id"] != tid for r in TH.list(chat))
@@ -824,7 +824,7 @@ def test_story_threads_with_deadlines(engine, nb, fake):
     t0 = nb["WORLD"].state(chat, S.path_ids(chat))["time"]
     engine._tick(chat, t0, 240, "uji")
     sent = json.dumps(fake["log"][n0]["messages"][-1], ensure_ascii=False)
-    assert "Makan malam dengan Otto" in sent and "lewat tenggat" in sent
+    assert "Makan malam dengan Otto" in sent and "went overdue" in sent
     # another branch does not have these threads
     S.set_head(chat, S.path(chat)[0]["id"])
     assert all(r["id"] not in (tid, tid2) for r in TH.list(chat, include_closed=True))
@@ -842,15 +842,15 @@ def test_dice_from_skill_and_condition(engine, nb):
     p, _ = T.roll_odds(chat, "Lotte", "Berbohong", "mudah")
     assert abs(p - 0.9) < 1e-9
     p, why = T.roll_odds(chat, "player", "Panjat tebing", "sedang")
-    assert abs(p - 0.4) < 1e-9 and "tidak terlatih" in why[0]
+    assert abs(p - 0.4) < 1e-9 and "untrained" in why[0]
     head = S.chat(chat)["head_id"]
     W.status_update(chat, head, "player", {"injuries": {"add": "pergelangan terkilir"}, "energi": {"set": 10}})
     p, why = T.roll_odds(chat, "player", "Memasak", "sedang")
-    assert abs(p - (0.8 - 0.05 - 0.15)) < 1e-9 and any("luka" in w for w in why)
+    assert abs(p - (0.8 - 0.05 - 0.15)) < 1e-9 and any("injuries" in w for w in why)
     W.status_update(chat, head, "Lotte Braun", {"keadaan": "pingsan"})
     assert T.roll_odds(chat, "Lotte", "Berbohong")[0] == 0.0
     res, failed, _ = T.call(chat, head, "roll", json.dumps({"event": "membujuk", "skill": "Bahasa Jerman", "difficulty": "sedang"}))
-    assert not failed and "peluang" in json.loads(res)["result"]
+    assert not failed and "chance" in json.loads(res)["result"]
 
 
 def test_schedule_travel_and_healing(engine, nb, fake, monkeypatch):
@@ -868,7 +868,7 @@ def test_schedule_travel_and_healing(engine, nb, fake, monkeypatch):
     where = W.with_schedule(st, nb["STORIES"].cards_of(sid))
     assert where["Lotte Braun"]["location"] == "Dapur" and where["Lotte Braun"]["location_from"] == "jadwal"
     note, _ = P.ephemeral(chat, S.path(chat), "Halo.")
-    assert "Tokoh di adegan, Lotte Braun" in note and "Waktu tempuh dari Dapur: Stasiun 25 menit" in note
+    assert "Character in the scene, Lotte Braun" in note and "Travel times from Dapur: Stasiun 25 minutes" in note
     # a sighting is newer than the schedule
     W.status_update(chat, head, "Lotte Braun", {"location": "Balkon"})
     st = W.state(chat, S.path_ids(chat))
@@ -897,11 +897,11 @@ def test_relationships_and_card_proposals(engine, nb, fake):
     T.call(chat, head, "relationship", json.dumps({"a": "Lotte", "b": "Raka", "delta": 15, "reason": "ditolong saat jatuh"}))
     sc = nb["RELATIONS"].scores(chat)[("Lotte Braun", "player")]
     assert sc["score"] == 27 and sc["last"] == "ditolong saat jatuh"
-    assert engine.panels(chat)["relations"][0]["word"] == "dekat"
+    assert engine.panels(chat)["relations"][0]["word"] == "close"
     nb["WORLD"].status_update(chat, head, "player", {"location": "Dapur"})
     nb["WORLD"].status_update(chat, head, "Lotte Braun", {"location": "Dapur"})
     note, _ = P.ephemeral(chat, S.path(chat), "Halo.")
-    assert "ke pemain dekat (baru: ditolong saat jatuh)" in note and "+27" not in note
+    assert "toward the player: close (new: ditolong saat jatuh)" in note and "+27" not in note
     fake["script"].append({"content": json.dumps({"proposals": [
         {"card": "Lotte", "field": "relations", "value": [["Raka", "teman dekat", "sejak insiden tangga"]], "reason": "makin akrab"},
         {"card": "Nobody", "field": "age", "value": "30"}]})})
@@ -997,7 +997,7 @@ def test_story_search_and_new_embeddings(engine, nb, monkeypatch):
     EMB.cache.clear()
     res, failed, _ = T.call(chat, head, "story_search", json.dumps({"query": "coffee"}))
     types = {r["type"] for r in json.loads(res)["results"]}
-    assert not failed and "ingatan" in types, res
+    assert not failed and "knowledge" in types, res
     assert K.relevant(chat, "Lotte Braun", "coffee")[0]["id"] == kid  # found by meaning (coffee ~ kopi)
 
 
@@ -1032,7 +1032,7 @@ def test_group_one_character_per_reply(engine, nb, fake):
     bots = [m for m in path if m["role"] == "assistant"][-2:]
     assert bots[0]["content"].startswith("**Lotte Braun**") and bots[1]["content"].startswith("**Otto Kranz**")
     assert bots[1]["parent_id"] == bots[0]["id"]  # Otto answers after Lotte
-    second = [b for b in fake["log"][n0:] if "Giliran ini hanya Otto Kranz" in json.dumps(b["messages"], ensure_ascii=False)]
+    second = [b for b in fake["log"][n0:] if "This turn only Otto Kranz" in json.dumps(b["messages"], ensure_ascii=False)]
     assert second, "the second speaker's instruction did not reach the model"
     # a chosen speaker goes first
     S.chat_settings(chat, speaker="Otto Kranz")

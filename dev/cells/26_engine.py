@@ -1,98 +1,102 @@
-FAME_SUGGEST = """Tentukan pamor tiap tokoh di bawah di lingkungan ceritanya (misalnya kampus): seberapa dikenal orang banyak.
-Tingkat: "bintang" (semua orang kenal; paling banyak 5 orang dari {n} tokoh cerita ini), "terkenal" (dikenal luas; paling
-banyak 10), "dikenal di lingkungannya" (dikenal di kelas, jurusan, atau kelompoknya), "biasa".
-Dasarkan pada peran, jabatan, prestasi, penampilan, dan sifat di kartu; jangan mengarang hal yang tidak ada di kartu.
-Jawab HANYA JSON: {{"items": [{{"name": "nama persis seperti di kartu", "fame": "bintang|terkenal|dikenal di lingkungannya|biasa",
-"fame_for": "dikenal karena apa, maksimal 12 kata", "reason": "alasan singkat"}}]}}
+FAME_SUGGEST = """Decide the fame (pamor) of each character below within their story's surroundings (a campus, for example):
+how widely people know them.
+Levels: "bintang" (everyone knows them; at most 5 of the {n} characters in this story), "terkenal" (widely known; at most
+10), "dikenal di lingkungannya" (known in their class, department, or group), "biasa" (ordinary).
+Base it on the role, position, achievements, appearance, and traits on the card; do not invent anything that is not on the card.
+Answer ONLY JSON: {{"items": [{{"name": "the name exactly as on the card", "fame": "bintang|terkenal|dikenal di lingkungannya|biasa",
+"fame_for": "what they are known for, at most 12 words", "reason": "short reason"}}]}}
 
 {cards}"""
 
-CHOICES_INSTRUCTION = """Buat pilihan aksi untuk pemain berdasarkan situasi di akhir jawaban terakhir. Jawab HANYA JSON:
+CHOICES_INSTRUCTION = """Make action choices for the player based on the situation at the end of the last answer. Answer ONLY JSON:
 {{"problems": [{{"question": "...", "options": ["...", "..."]}}]}}
-Aturan: {np} masalah, tiap masalah {no} pilihan. Setiap pertanyaan {ns} kalimat panjang yang menjelaskan situasi dan
-ketegangannya dengan detail konkret. Setiap pilihan {ns} kalimat panjang berisi tindakan dan niat atau caranya, tanpa
-membocorkan hasilnya. Kategori pilihan harus beragam: sosial, fisik/aksi, berisiko, memakai barang atau kemampuan, dan yang
-memajukan agenda tokoh lain. Spesifik ke situasi saat ini; jangan generik. Bahasa: {lang}. Tulis setiap pilihan sebagai
-pesan pemain sendiri, orang pertama ("Aku ...").
-Jangan mengulang atau meniru pilihan-pilihan ini:
+Rules: {np} problems, {no} options per problem. Each question is {ns} long sentences that explain the situation and its
+tension with concrete detail. Each option is {ns} long sentences with an action and its intent or manner, without giving
+away the outcome. The kinds of options must vary: social, physical/action, risky, using an item or ability, and one that
+moves another character's agenda forward. Specific to the current situation; nothing generic. Language: {lang}. Write each
+option as the player's own message, in the first person ("I ...").
+Do not repeat or imitate these options:
 {recent}"""
 
-TICK_INSTRUCTION = """Waktu dunia maju {span} (dari {t0} ke {t1}). {why}
-Tentukan apa yang dilakukan tokoh lain di luar layar selama itu dan kejadian dunia yang masuk akal (0-4 kejadian,
-sesuai kartu GM; peristiwa garis waktu yang jatuh tempo wajib terjadi). Untuk setiap kejadian panggil world_event dengan
-known_to yang tepat ('player' hanya kalau pemain bisa mengetahuinya). Catat perubahan lokasi/rencana tokoh dengan
-status_update; luka ringan membaik atau sembuh dan suasana hati mereda seiring waktu (status_update, injuries
-{{"remove": ...}}). Tokoh yang berada di tempat yang sama bisa saling bercerita atau bergosip: catat dengan tell (isinya bisa
-melenceng atau bohong; truthful=false). Jangan menulis narasi. Setelah selesai jawab "selesai"."""
+TICK_INSTRUCTION = """World time moves forward {span} (from {t0} to {t1}). {why}
+Decide what other characters do off-screen during that time and which world events make sense (0-4 events, according to
+the GM card; timeline events that fall due must happen). For each event call world_event with the right known_to ('player'
+only if the player could know about it). Record changes in characters' location/plans with status_update; minor injuries
+improve or heal and moods settle over time (status_update, injuries {{"remove": ...}}). Characters in the same place can
+tell each other things or gossip: record it with tell (what they say can be off or a lie; truthful=false). Do not write
+narration. When you are finished, answer "done"."""
 
-STATE_CHECK = """Pemeriksa keadaan. Baca narasi jawaban terakhir. Catat HANYA yang terjadi di narasi tetapi belum tercatat
-di giliran ini:
-- waktu yang berlalu (world_advance), kalau belum dicatat atau jelas kurang;
-- perubahan status pemain dan tokoh: makan/minum/tidur (statistik), luka, barang berpindah tangan, lokasi, pakaian,
-  keadaan (status_update);
-- apa yang disaksikan atau didengar tokoh yang hadir, termasuk tokoh pemain (knowledge_add), dan apa yang diceritakan
-  antar tokoh (tell);
-- janji, janji temu, utang, atau misteri baru (thread_open), dan benang yang selesai (thread_close);
-- mood, rencana, atau kegiatan tokoh yang sudah berubah atau mereda dibanding status tercatat (status_update);
-- perubahan perasaan antar tokoh atau terhadap pemain karena kejadian di narasi (relationship).
-Pakai hanya tool yang disebut di atas.
-Sudah tercatat di giliran ini:
+STATE_CHECK = """State checker. Read the narration of the last answer. Record ONLY what happens in the narration but is not
+recorded yet in this turn:
+- the time that passed (world_advance), if it is not recorded yet or clearly too little;
+- changes in the status of the player and the characters: eating/drinking/sleeping (stats), injuries, items changing hands,
+  location, outfit, condition (keadaan) (status_update);
+- what the characters present witnessed or heard, the player character included (knowledge_add), and what characters told
+  each other (tell);
+- new promises, appointments, debts, or mysteries (thread_open), and threads that are resolved (thread_close);
+- moods, plans, or activities of characters that have changed or settled compared with the recorded status (status_update);
+- changes in how characters feel about each other or about the player because of events in the narration (relationship).
+Use only the tools named above.
+Already recorded in this turn:
 {done}
-Keadaan tercatat sekarang (jangan dicatat ulang; benang yang sudah ada jangan dibuka lagi):
+The state recorded now (do not record it again; do not open threads that already exist):
 {now}
-Jangan mengulang yang sudah tercatat dan jangan menebak hal yang tidak ada di narasi. Kalau tidak ada yang perlu dicatat,
-jawab "selesai" tanpa memanggil tool."""
+Do not repeat what is already recorded and do not guess things that are not in the narration. If nothing needs recording,
+answer "done" without calling a tool."""
 
-CONTINUITY_CHECK = """Cek kontinuitas jawaban terakhir terhadap data di bawah. Tandai HANYA pertentangan yang jelas:
-- pengetahuan: tokoh mengatakan atau memakai hal yang tidak ada di kartunya, ingatannya, atau pengetahuan umum
-  tempatnya (dan tidak ia saksikan di jawaban ini);
-- lokasi: tokoh muncul atau bicara di tempat pemain padahal sedang di tempat lain dan tidak diceritakan datang;
-- keadaan: tokoh yang mati, pergi, pingsan, atau ditahan bertindak seolah tidak;
-- dadu: narasi tidak mengikuti hasil dadu giliran ini;
-- suara: gaya bicara tokoh jauh dari contoh ucapannya.
-Jangan menandai hal yang masuk akal atau tidak pasti. Jawab HANYA JSON:
-{{"issues": [{{"kind": "pengetahuan|lokasi|keadaan|dadu|suara", "who": "nama", "text": "apa yang salah", "fix": "seharusnya"}}]}}
+CONTINUITY_CHECK = """Check the continuity of the last answer against the data below. Flag ONLY clear contradictions:
+- knowledge: a character says or uses something that is not on their card, in their memories, or in the common knowledge
+  of their place (and that they did not witness in this answer);
+- location: a character appears or speaks where the player is while they are somewhere else, and their arrival is not told;
+- state: a character who is dead, gone, unconscious, or held acts as if they were not;
+- dice: the narration does not follow this turn's dice results;
+- voice: a character's way of speaking is far from their example lines.
+Do not flag things that are plausible or uncertain. Answer ONLY JSON:
+{{"issues": [{{"kind": "knowledge|location|state|dice|voice", "who": "name", "text": "what is wrong", "fix": "what it should be"}}]}}
 
 {data}"""
 
-CARD_PROPOSALS = """Bandingkan kartu tokoh di system prompt dengan perkembangan cerita sejauh ini. Usulkan perubahan kartu
-untuk hal yang sudah benar-benar berubah dan menetap: hubungan, sifat yang bergeser, penampilan, tujuan, rahasia yang sudah
-terbongkar, umur. Bukan keadaan sesaat (itu status). Maksimal 6 usulan. Jawab HANYA JSON:
-{{"proposals": [{{"card": "nama tokoh", "field": "kunci field di skema", "value": "isi baru lengkap", "reason": "kenapa"}}]}}
-Skema kartu tokoh: {fields}"""
+CARD_PROPOSALS = """Compare the character cards in the system prompt with how the story has developed so far. Propose card
+changes for things that have really changed and settled: relationships, shifted traits, appearance, goals, secrets that have
+come out, age. Not momentary states (those are status). At most 6 proposals. Answer ONLY JSON:
+{{"proposals": [{{"card": "character name", "field": "field key in the schema", "value": "the complete new content", "reason": "why"}}]}}
+Character card schema: {fields}"""
 
-NEXT_SPEAKER = """Siapa tokoh yang paling wajar bereaksi berikutnya terhadap giliran ini, sesuai agenda, posisi, dan apa yang
-ia tahu? Pilihan: {names}. Sudah bereaksi di giliran ini: {spoken}. Kalau sebaiknya giliran kembali ke pemain, jawab null.
-Jawab HANYA JSON: {{"next": "nama" atau null}}"""
+NEXT_SPEAKER = """Which character would most naturally react next to this turn, given their agenda, position, and what they
+know? Options: {names}. Already reacted in this turn: {spoken}. If the turn should go back to the player, answer null.
+Answer ONLY JSON: {{"next": "name" or null}}"""
 
-FACTCHECK_CLAIMS = """Periksa jawaban terakhir. Daftarkan klaim fakta {kind} yang spesifik di dalamnya (tanggal, angka, nama
-satuan, senjata, pangkat, tempat, prosedur), bukan hal fiksi cerita. Maksimal 6. Jawab HANYA JSON: {{"claims": ["..."]}}"""
+FACTCHECK_CLAIMS = """Check the last answer. List the specific factual claims {kind} in it (dates, numbers, names of
+units, weapons, ranks, places, procedures), not the story's fiction. At most 6. Answer ONLY JSON: {{"claims": ["..."]}}"""
 
-FACTCHECK_VERIFY = """Klaim: "{claim}"
-Sumber ({source}):
+FACTCHECK_VERIFY = """Claim: "{claim}"
+Source ({source}):
 {text}
 
-Apakah klaim itu benar menurut sumber? Jawab HANYA JSON:
-{{"verdict": "benar" | "salah" | "tidak pasti", "correction": "koreksi singkat kalau salah", "fact": "fakta yang benar, satu kalimat"}}"""
+Is the claim true according to the source? Answer ONLY JSON:
+{{"verdict": "true" | "false" | "uncertain", "correction": "short correction if false", "fact": "the correct fact, one sentence"}}"""
 
 LEARN_INSTRUCTION = """Explain the sentence below for a learner of {lang}. Write everything in English. Answer ONLY JSON:
 {{"translation": "English translation", "grammar": ["short grammar point in English", "..."],
 "vocab": [{{"term": "...", "translation": "English", "note": "short note in English"}}]}}
 Sentence: {text}"""
 
-RECALL_QUESTIONS = """Dari potongan percakapan berikut, buat {n} pertanyaan tentang detail spesifik (nama, angka, kejadian, ucapan)
-beserta jawabannya. Jawab HANYA JSON: {{"qa": [{{"q": "...", "a": "..."}}]}}
+RECALL_QUESTIONS = """From the conversation excerpts below, write {n} questions about specific details (names, numbers, events,
+lines) with their answers. Answer ONLY JSON: {{"qa": [{{"q": "...", "a": "..."}}]}}
 
 {text}"""
 
-RECALL_ANSWER = """Uji ingatan (jangan pakai tool, jawab dari yang kamu ingat saja). Jawab setiap pertanyaan singkat; kalau tidak
-tahu tulis "tidak tahu". Jawab HANYA JSON: {{"answers": ["...", "..."]}}
+RECALL_ANSWER = """Memory test (do not use tools; answer only from what you remember). Answer each question briefly; if you do
+not know, write "don't know". Answer ONLY JSON: {{"answers": ["...", "..."]}}
 {questions}"""
 
 
-TIME_SKIP_NOTE = ("Pemain melompati waktu {label}. Ceritakan transisi singkat (1-3 paragraf): apa yang wajar dilakukan pemain "
-                  "selama itu dan apa yang berubah, lalu berhenti di situasi baru. Waktu sudah dimajukan sistem; jangan "
-                  "panggil world_advance lagi.")
+TIME_SKIP_NOTE = ("The player skips time: {label}. Narrate a short transition (1-3 paragraphs): what the player would "
+                  "plausibly do during that time and what changes, then stop at the new situation. The system has already "
+                  "moved the time forward; do not call world_advance again.")
+
+AFK_NOTE = ("The player is away (AFK). Characters in the same scene as the player stay where they are and wait, unless the "
+            "time is very long.")
 
 
 class AnyEvent:
@@ -280,7 +284,7 @@ class Engine(EngineView):
                 opening = greet[min(greeting_index, len(greet) - 1)]
         if opening:
             persona = self.cards.get(card_ids["persona"]) if card_ids.get("persona") else None
-            opening = TXT.macros(opening, char=(first_char or {}).get("name", ""), user=(persona or {}).get("name") or "kamu")
+            opening = TXT.macros(opening, char=(first_char or {}).get("name", ""), user=(persona or {}).get("name") or "you")
             self.store.add_message(chat_id, None, "assistant", opening, meta={"opening": True})
         self.emit("chats")
         return chat_id
@@ -301,10 +305,10 @@ class Engine(EngineView):
         recap = []
         for m in path[start:]:
             if m["role"] in ("user", "assistant") and m["content"].strip():
-                recap.append(("Pemain" if m["role"] == "user" else "Narator") + ": " + m["content"])
-        intro = ("Adegan terakhir dari chat sebelumnya:\n\n" + "\n\n".join(recap))[:60000]
+                recap.append(("Player" if m["role"] == "user" else "Narrator") + ": " + m["content"])
+        intro = ("Last scene from the previous chat:\n\n" + "\n\n".join(recap))[:60000]
         # The chronicle hangs on a root node; the recap follows it, so the recap stays in the history.
-        root = self.store.add_message(new, None, "assistant", f"(Lanjutan dari chat \"{old['title']}\".)",
+        root = self.store.add_message(new, None, "assistant", f"(Continued from the chat \"{old['title']}\".)",
                                       meta={"carry_over": True})
         self.store.x("UPDATE summaries SET node_id = ?, from_id = ? WHERE chat_id = ? AND node_id = 0", (root, root, new))
         self.store.add_message(new, root, "assistant", intro, meta={"carry_over": True})
@@ -444,11 +448,10 @@ class Engine(EngineView):
             t0 = self.world.state(chat_id, ids)["time"]
             before = self.world.last_event_id(chat_id)
             self.world.advance(chat_id, uid, minutes, "AFK")
-        self._tick(chat_id, t0, minutes, "Pemain sedang tidak ada (AFK). Tokoh yang sedang satu adegan dengan pemain tetap di "
-                                         "tempat dan menunggu, kecuali waktunya sangat lama.", head=uid, stop=self.stop)
+        self._tick(chat_id, t0, minutes, AFK_NOTE, head=uid, stop=self.stop)
         self._offscreen_done(chat_id, t0 + timedelta(minutes=minutes))
         self._away_notice(chat_id, before, minutes)
-        return [f"Pemain baru kembali setelah {World.fmt_span(minutes)} waktu dunia berlalu. Kejadian selama itu ada di atas."]
+        return [f"The player is back after {World.fmt_span(minutes)} of world time. What happened meanwhile is above."]
 
     def _away_notice(self, chat_id, before_id, minutes):
         events = self.world.events_after(chat_id, before_id)
@@ -507,14 +510,14 @@ class Engine(EngineView):
             extra.append(self._group_note(chat_id, c))
         avoid = c["settings"].get("avoid") or []
         if avoid and not turn["ooc"]:
-            extra.append("Hindari frasa yang sudah berulang ini: " + "; ".join(f'"{p}"' for p in avoid[:8]))
+            extra.append("Avoid these phrases that keep coming back: " + "; ".join(f'"{p}"' for p in avoid[:8]))
         fix = c["settings"].get("lang_fix") or {}
         if fix.get("text") and not turn["ooc"]:
             extra.append(fix["text"])
         openers = c["settings"].get("openers") or []
         if openers and not turn["ooc"]:
-            extra.append("Variasikan pembuka balasan. Balasan terakhir dimulai dengan pola yang sama seperti sebelumnya ("
-                         + ", ".join(f'"{o["text"]}…"' for o in openers[-3:]) + "). Mulai giliran ini dengan cara lain.")
+            extra.append("Vary how replies open. The last replies started with the same pattern as before ("
+                         + ", ".join(f'"{o["text"]}…"' for o in openers[-3:]) + "). Start this turn a different way.")
         error, state = None, None
         seen_calls, fails_in_row = {}, 0
         garbled, prev_round = None, None
@@ -640,7 +643,7 @@ class Engine(EngineView):
                     name, args = tc["function"]["name"], tc["function"]["arguments"]
                     if self.stop.is_set():
                         # every tool call needs a result, or the next request has an unanswered call
-                        res, failed, media = json.dumps({"error": "dibatalkan (Stop)"}), True, []
+                        res, failed, media = json.dumps({"error": "cancelled (Stop)"}), True, []
                     else:
                         key = (name, re.sub(r"\s+", "", args or ""))
                         seen_calls[key] = seen_calls.get(key, 0) + 1
@@ -648,8 +651,9 @@ class Engine(EngineView):
                         live["tools"].append(entry)
                         self.emit("live", live)
                         if seen_calls[key] > 2:
-                            res, failed, media = json.dumps({"error": "Panggilan ini sudah dilakukan 2 kali dengan argumen yang "
-                                                                      "sama. Jangan diulang; pakai hasil sebelumnya dan lanjutkan."}), True, []
+                            res, failed, media = json.dumps({"error": "This call was already made 2 times with the same "
+                                                                      "arguments. Do not repeat it; use the earlier result and "
+                                                                      "go on."}), True, []
                         else:
                             res, failed, media = self.tools.call(chat_id, state["mid"], name, args, allowed=allowed)
                         entry.update(result=res[:4000], running=False, error=failed)
@@ -680,11 +684,11 @@ class Engine(EngineView):
                 self.emit("live", {})
                 self.emit("toast", {"text": f"The reply broke ({label}); it was set aside and is being written again.",
                                     "kind": "warn"})
-                note = ("Balasan sebelumnya rusak (" + {"runaway": "teks berputar mengulang",
-                                                        "leak": "pemanggilan alat tertulis sebagai teks",
-                                                        "tools": "terlalu banyak pemanggilan alat"}[garbled]
-                        + "). Tulis narasi biasa. Jangan pernah menulis pemanggilan alat atau hasil alat sebagai teks; panggil "
-                          "alat hanya lewat fungsi, dan hanya yang benar-benar perlu.")
+                note = ("The previous reply broke (" + {"runaway": "text looping and repeating itself",
+                                                        "leak": "tool calls written as text",
+                                                        "tools": "too many tool calls"}[garbled]
+                        + "). Write normal narration. Never write tool calls or tool results as text; call tools only "
+                          "through functions, and only the ones really needed.")
                 return self._turn(chat_id, extra=extra_in, pending_estimate=pending_estimate, length_override=length_override,
                                   group_note=group_note, also=also_in + [note], seg_after=seg_after, speaker=speaker,
                                   no_time=no_time, safe=True)
@@ -778,13 +782,13 @@ class Engine(EngineView):
         speaker = c["settings"].get("speaker")
         if speaker:
             self.store.chat_settings(chat_id, speaker=None)
-            return f"Giliran ini yang bereaksi/bicara: {speaker}. Tandai bagian tiap tokoh dengan **Nama** di awal paragraf."
+            return f"Who reacts/speaks this turn: {speaker}. Mark each character's part with **Name** at the start of the paragraph."
         if c["settings"].get("group_mode") == "single":
             names = [ch["name"] for ch in c["cards"]["character"]]
-            return (f"Mode satu tokoh: tulis balasan hanya sebagai SATU tokoh yang paling wajar bereaksi sekarang "
-                    f"({', '.join(names)}), awali dengan **Nama**.")
-        return ("Mode narator GM: beberapa tokoh boleh bereaksi dalam satu balasan sesuai agenda dan pengetahuan masing-masing. "
-                "Tandai bagian tiap tokoh dengan **Nama** di awal paragraf.")
+            return (f"Single-character mode: write the reply as only ONE character, the one who would most naturally react "
+                    f"now ({', '.join(names)}); start with **Name**.")
+        return ("GM narrator mode: several characters may react in one reply, each according to their own agenda and knowledge. "
+                "Mark each character's part with **Name** at the start of the paragraph.")
 
     # ---------- after the turn ----------
 
@@ -865,9 +869,9 @@ class Engine(EngineView):
                 add = max(1, tgt["paragraphs"] - paras)
                 self.emit("live", {"active": True, "content": m["content"], "phase": "Adding paragraphs…", "reasoning": "",
                                    "tools": [], "chat_id": chat_id})
-                instr = (f"Lanjutkan narasi tepat dari akhir jawaban terakhir dengan {add} paragraf lagi "
-                         f"({tgt['sent_lo']}-{tgt['sent_hi']} kalimat per paragraf). Jangan mengulang isi yang sudah ada, jangan "
-                         f"menulis ucapan atau keputusan pemain, jangan menulis pengantar. Langsung paragraf berikutnya.")
+                instr = (f"Continue the narration exactly from the end of the last answer with {add} more paragraph(s) "
+                         f"({tgt['sent_lo']}-{tgt['sent_hi']} sentences per paragraph). Do not repeat what is already there, do "
+                         f"not write the player's speech or decisions, do not write a lead-in. Go straight to the next paragraph.")
                 acc = self.llm.complete(self.prompt.side(chat_id, instr), kwargs=self.prompt.kwargs(c),
                                         sampling=self.prompt.sampling(c), max_tokens=self._default_max_tokens(c),
                                         tools=self.tools.specs(c), stop=self.stop)
@@ -925,11 +929,12 @@ class Engine(EngineView):
             self.store.chat_settings(chat_id, lang_fail=0)
         if wrong_lang:
             flags.append({"kind": "language", "text": f"Narration seems to be in {dom}, not {expected}."})
-            fixes.append(f"Narasi giliran sebelumnya tidak dalam bahasa {narr}. Tulis narasi dalam bahasa {narr}.")
+            fixes.append(f"The previous turn's narration was not in {narr}. Write the narration in {narr}.")
             counted = sum(1 for x in TXT.words(full) if any(x in s for s in TXT.STOP.values()))
             if counted >= 15 and lang_fails < 2:  # two rewrites in a row did not help: flag only, save the time
-                rewrite_lang = (f"Jawaban sebelumnya tidak ditulis dalam bahasa {narr}. Tulis ulang giliran ini: narasi dalam "
-                                f"bahasa {narr}; ucapan tokoh dalam bahasa asing tetap dalam bahasanya, dengan terjemahan {narr}.")
+                rewrite_lang = (f"The previous answer was not written in {narr}. Write this turn again: the narration in "
+                                f"{narr}; characters' lines in a foreign language stay in that language, with a {narr} "
+                                f"translation.")
         lv = used.get("lang")
         if lv:
             lines_ = TXT.dialogue_lines(full, lv["code"])
@@ -937,12 +942,12 @@ class Engine(EngineView):
                 avg = sum(n for n, _ in lines_) / len(lines_)
                 flags.append({"kind": "lang_short", "text": f"{lv['label']} dialogue too short for {lv['band']} "
                                                             f"(average {avg:.0f} words, target {lv['lo']}-{lv['hi']})."})
-                fixes.append(f"Ucapan {lv['label']} giliran sebelumnya terlalu pendek untuk tingkat {lv['band']}: kalimatnya "
-                             f"harus {lv['lo']}-{lv['hi']} kata.")
+                fixes.append(f"The previous turn's {lv['label']} lines were too short for level {lv['band']}: their "
+                             f"sentences must be {lv['lo']}-{lv['hi']} words.")
             missing = sum(1 for _, tr in lines_ if not tr)
             if missing:
                 flags.append({"kind": "lang_untranslated", "text": f"{missing} {lv['label']} sentence(s) without a translation."})
-                fixes.append(f"Ada kalimat {lv['label']} tanpa terjemahan di giliran sebelumnya: terjemahkan SETIAP kalimat.")
+                fixes.append(f"The previous turn had {lv['label']} sentences without a translation: translate EVERY sentence.")
             self._lang_points(chat_id, mid, c, lv)
         prev_fix = (self.store.chat(chat_id) or {}).get("settings", {}).get("lang_fix") or {}
         if fixes:
@@ -990,7 +995,7 @@ class Engine(EngineView):
             self.emit("live", {})
             if warnings and not self.stop.is_set():
                 # Strict mode: write the turn again with the corrections; the wrong version stays as a sibling.
-                note = "Koreksi fakta untuk giliran ini (jawaban sebelumnya salah):\n" + "\n".join(
+                note = "Fact corrections for this turn (the previous answer was wrong):\n" + "\n".join(
                     f"- {w['claim']} -> {w['correction']} ({w['source']})" for w in warnings)
                 self.emit("toast", {"text": f"{len(warnings)} wrong fact(s); the reply was rewritten. Swipe to see the old version.",
                                     "kind": "warn"})
@@ -1006,7 +1011,7 @@ class Engine(EngineView):
             issues = self._continuity_check(chat_id, mid, True, stop=self.stop)
             self.emit("live", {})
             if issues and not self.stop.is_set():
-                note = "Koreksi kontinuitas untuk giliran ini (jawaban sebelumnya keliru):\n" + "\n".join(
+                note = "Continuity corrections for this turn (the previous answer got these wrong):\n" + "\n".join(
                     f"- {i.get('who', '')}: {i.get('text', '')} -> {i.get('fix', '')}" for i in issues)
                 self.emit("toast", {"text": f"{len(issues)} continuity issue(s); the reply was rewritten. Swipe to see the old version.",
                                     "kind": "warn"})
@@ -1027,8 +1032,8 @@ class Engine(EngineView):
         a, b = self._turn_start(path, mid)
         dice = [d for x in path[a:b + 1] for d in self.world.dice_for([x["id"]]).get(x["id"], [])]
         if dice:
-            note += "\nHasil dadu giliran ini tetap berlaku (jangan roll lagi):\n" + "\n".join(
-                f"- {d['event']}: {'BERHASIL' if d['success'] else 'GAGAL'}" for d in dice)
+            note += "\nThis turn's dice results still stand (do not roll again):\n" + "\n".join(
+                f"- {d['event']}: {'SUCCESS' if d['success'] else 'FAILURE'}" for d in dice)
         also = [note] + ([self._speaker_note(speaker)] if speaker else [])
         self.store.set_head(chat_id, start)
         self._rewriting = True
@@ -1055,22 +1060,22 @@ class Engine(EngineView):
         tools = self.tools.specs(c)  # the chat's full list: same prompt prefix as the turn (cache); names limits what runs
         kw = self.prompt.side_kwargs(c)
         st = self.world.state(chat_id, ids)
-        now = [f"Jam {st['time_text']}"]
+        now = [f"Time {st['time_text']}"]
         if st["stats"]:
-            now.append("Statistik pemain: " + ", ".join(f"{s['label']} {s['value']:g}" for s in st["stats"]))
+            now.append("Player stats: " + ", ".join(f"{s['label']} {s['value']:g}" for s in st["stats"]))
         if st["status"]:
             now.append("Status: " + json.dumps(st["status"], ensure_ascii=False)[:3000])
         threads = THREADS.list(chat_id, now=st["time"])
         if threads:
-            now.append("Benang terbuka:\n" + "\n".join(THREADS.line(r) for r in threads[:12]))
-        instr = STATE_CHECK.format(done="\n".join(done_lines) or "- (belum ada)", now="\n".join(now))
+            now.append("Open threads:\n" + "\n".join(THREADS.line(r) for r in threads[:12]))
+        instr = STATE_CHECK.format(done="\n".join(done_lines) or "- (nothing yet)", now="\n".join(now))
         if self.prompt.narration_lang(c):
-            instr += f"\nTulis isi catatan dalam bahasa {self.prompt.narration_lang(c)}."
+            instr += f"\nWrite the notes in {self.prompt.narration_lang(c)}."
         if unmet:
-            instr += (f"\nPertemuan pertama dengan pemain mungkin terjadi di giliran ini: {', '.join(unmet)}. Untuk tiap tokoh yang "
-                      "benar-benar bertemu atau berinteraksi dengan pemain di narasi, catat knowledge_add kind 'kenalan' (who: tokoh "
-                      "itu): apakah ia tahu nama pemain, kesan pertamanya, dan bagaimana mereka bertemu (atau 'sudah kenal "
-                      "sebelumnya' kalau memang begitu). Catat relationship kalau ada perasaan awal.")
+            instr += (f"\nA first meeting with the player may happen in this turn: {', '.join(unmet)}. For each character who "
+                      "really meets or interacts with the player in the narration, record knowledge_add kind 'kenalan' (who: "
+                      "that character): whether they know the player's name, their first impression, and how they met (or "
+                      "'already knew each other' if that is the case). Record relationship if there is a first feeling.")
         msgs = self.prompt.side(chat_id, instr, path=path)
         recorded = []
         for _ in range(3):
@@ -1178,7 +1183,7 @@ class Engine(EngineView):
         if not m or not m["content"].strip():
             return
         path = self.store.path(chat_id, head=mid)
-        acc = self.llm.complete(self.prompt.side(chat_id, FACTCHECK_CLAIMS.format(kind="dunia nyata" if real else "tentang dunia cerita"),
+        acc = self.llm.complete(self.prompt.side(chat_id, FACTCHECK_CLAIMS.format(kind="about the real world" if real else "about the story world"),
                                                  path=path),
                                 kwargs=self.prompt.side_kwargs(c), sampling={"temperature": 0.3},
                                 max_tokens=3000 + self.prompt.think_budget(c), tools=self.tools.specs(c), stop=stop)
@@ -1204,7 +1209,7 @@ class Engine(EngineView):
                 page = json.loads(WEB.wiki_read(top["title"], top["lang"], 8000))
                 source, text = page.get("url", top["url"]), page.get("text", "")
             else:
-                source = "lore dan buku cerita"
+                source = "lore and story book"
                 text = self.stories.canon_text(c["story"]["id"], visible=self.store.visible_ids(chat_id), chat_id=chat_id) if c["story"] else ""
                 text += "\n" + "\n".join(f"{e['title']}: {e['text']}" for e in self.mem.lore_triggered(c["mem"]["card_ids"], claim))
             if not text.strip():
@@ -1214,9 +1219,12 @@ class Engine(EngineView):
                                   kwargs=self.prompt.side_kwargs(c), sampling={"temperature": 0.2},
                                   max_tokens=2000 + self.prompt.think_budget(c), tools=self.tools.specs(c), stop=stop)
             verdict = self._json(v["content"]) or {}
-            if verdict.get("verdict") == "salah":
+            said = verdict.get("verdict")
+            said = ("true" if said else "false") if isinstance(said, bool) else str(said or "").strip().lower()
+            # "true"/"false" from the English prompt; "benar"/"salah" from a model still answering the old one
+            if said in ("false", "salah"):
                 warnings.append({"claim": claim, "correction": verdict.get("correction", ""), "source": source})
-            if real and verdict.get("fact") and verdict.get("verdict") in ("benar", "salah"):
+            if real and verdict.get("fact") and said in ("true", "false", "benar", "salah"):
                 self.mem.fact_save(verdict["fact"], source, "", world["id"] if world else None, 0.8)
         self.store.side_log("fact_check", {"claims": data.get("claims") or [], "warnings": warnings}, chat_id, mid)
         m = self.store.msg(mid)
@@ -1282,7 +1290,7 @@ class Engine(EngineView):
             sid = (self.store.chat(chat_id) or {}).get("story_id")
             card = self.cards.get(p["card_id"])
             if sid and card:
-                self.stories.pending(sid, chat_id, f"Kartu {card['name']} · {p['field']}: {json.loads(p['value'])}"[:600])
+                self.stories.pending(sid, chat_id, f"Card {card['name']} · {p['field']}: {json.loads(p['value'])}"[:600])
         self.store.x("UPDATE card_proposals SET status = ? WHERE id = ?", ("diterima" if accept else "ditolak", p["id"]))
         return True
 
@@ -1299,29 +1307,29 @@ class Engine(EngineView):
         status = self.world.with_schedule(st, c["cards"])
         here = (status.get("player") or {}).get("location") or "?"
         low = full.lower()
-        lines = [f"Lokasi pemain: {here}"]
+        lines = [f"Player location: {here}"]
         for ch in c["cards"]["character"]:
             s = status.get(ch["name"]) or {}
             names = [ch["name"]] + list(ch["data"].get("aliases") or [])
             named = any(n and n.lower() in low for n in names)
-            guess = " (perkiraan jadwal)" if s.get("location_from") == "jadwal" else ""
-            lines.append(f"- {ch['name']}: lokasi {s.get('location') or '?'}{guess}, keadaan {s.get('keadaan') or 'hidup'}"
-                         + ("" if named else " (tidak disebut di jawaban ini)"))
+            guess = " (estimated from the schedule)" if s.get("location_from") == "jadwal" else ""
+            lines.append(f"- {ch['name']}: location {s.get('location') or '?'}{guess}, condition {s.get('keadaan') or 'hidup'}"
+                         + ("" if named else " (not mentioned in this answer)"))
             if named:
                 core = self.cards.render(ch, mode="all", limit=1500)
                 if core:
-                    lines.append("  kartu (yang ia tahu sendiri):\n  " + core.replace("\n", "\n  "))
+                    lines.append("  card (what they know themselves):\n  " + core.replace("\n", "\n  "))
                 heads = KNOW.relevant(chat_id, ch["name"], full, limit=12)
                 if heads:
-                    lines.append("  ingatan:\n" + "\n".join("  " + KNOW.line(r) for r in heads))
+                    lines.append("  memories:\n" + "\n".join("  " + KNOW.line(r) for r in heads))
                 samples = ch["data"].get("speech_samples") or []
                 if samples:
-                    lines.append("  contoh ucapan: " + " / ".join(f'"{x}"' for x in samples[:5]))
+                    lines.append("  example lines: " + " / ".join(f'"{x}"' for x in samples[:5]))
         start, end = self._turn_start(path, mid)
         dice = [d for i in ids[start:end + 1] for d in self.world.dice_for([i]).get(i, [])]
         if dice:
-            lines.append("Hasil dadu giliran ini:\n" + "\n".join(
-                f"- {d['event']}: {'BERHASIL' if d['success'] else 'GAGAL'} ({d['odds']:.0%})" for d in dice))
+            lines.append("This turn's dice results:\n" + "\n".join(
+                f"- {d['event']}: {'SUCCESS' if d['success'] else 'FAILURE'} ({d['odds']:.0%})" for d in dice))
         return "\n".join(lines), full
 
     def _continuity_check(self, chat_id, mid, announce=False, stop=None):
@@ -1428,8 +1436,8 @@ class Engine(EngineView):
 
     @staticmethod
     def _speaker_note(who):
-        return (f"Giliran ini hanya {who} yang bicara dan bertindak, 1-3 paragraf. Awali dengan **{who}**. Jangan menulis "
-                f"tokoh lain atau tindakan pemain.")
+        return (f"This turn only {who} speaks and acts, 1-3 paragraphs. Start with **{who}**. Do not write other "
+                f"characters or the player's actions.")
 
     def _speakers(self, chat_id, c):
         """Characters who can speak now: not dead, gone, held, or unconscious; those in the scene when anyone is."""
@@ -1549,8 +1557,8 @@ class Engine(EngineView):
         self.store.set_head(chat_id, mid)
         live = {"active": True, "content": m["content"], "reasoning": "", "tools": [], "phase": "Continuing…", "chat_id": chat_id}
         self.emit("live", live)
-        instr = ("Lanjutkan jawaban terakhirmu tepat dari kata terakhir, tanpa mengulang dan tanpa pengantar. "
-                 "Jangan menulis ucapan atau keputusan pemain.")
+        instr = ("Continue your last answer exactly from its last word, without repeating and without a lead-in. "
+                 "Do not write the player's speech or decisions.")
         base = m["content"].rstrip()
 
         def on_delta(acc):
@@ -1614,13 +1622,13 @@ class Engine(EngineView):
 
     def _time_skip(self, chat_id, label, minutes):
         chat = self.store.chat(chat_id)
-        uid = self.store.add_message(chat_id, chat["head_id"], "user", f"(Lompat waktu: {label})", meta={"time_skip": label,
+        uid = self.store.add_message(chat_id, chat["head_id"], "user", f"(Time skip: {label})", meta={"time_skip": label,
                                                                                                          "typed": f"Time skip {label}"})
         ids = self.store.path_ids(chat_id)
         t0 = self.world.state(chat_id, ids)["time"]
         self.world.advance(chat_id, uid, minutes, f"lompat {label}")
         self.emit("history", chat_id)
-        self._tick(chat_id, t0, minutes, f"Pemain melompati waktu {label} dan menjalani rutinitas yang wajar.", head=uid)
+        self._tick(chat_id, t0, minutes, f"The player skips time ({label}) and goes about a normal routine.", head=uid)
         self._offscreen_done(chat_id, t0 + timedelta(minutes=minutes))
         self._turn(chat_id)  # the time skip note comes from the user message (a reroll gets it too)
 
@@ -1640,7 +1648,7 @@ class Engine(EngineView):
                 part = chars[i:i + 10]
                 self.emit("status", f"Drafting fame suggestions {min(i + 10, len(chars))}/{len(chars)}…")
                 text = "\n\n".join(self.prompt.cards.render(ch, mode="all", limit=900) for ch in part)
-                msgs = [{"role": "system", "content": "Kamu membantu menyusun cerita. Jawab hanya JSON."},
+                msgs = [{"role": "system", "content": "You help put a story together. Answer only JSON."},
                         {"role": "user", "content": FAME_SUGGEST.format(n=len(chars), cards=text)}]
                 try:
                     acc = self.llm.complete(msgs, kwargs=kw, sampling={"temperature": 0.3},
@@ -1699,8 +1707,9 @@ class Engine(EngineView):
         stop = stop or self.stop
         self.emit("status", "The off-screen world moves…")
         try:
-            self._tick(chat_id, sync, minutes, "Waktu itu berlalu selama adegan pemain. Gerakkan hanya tokoh dan pihak yang TIDAK "
-                                               "sedang satu adegan dengan pemain; tokoh di adegan pemain jangan diubah.", stop=stop)
+            self._tick(chat_id, sync, minutes, "That time passed during the player's scene. Move only the characters and parties "
+                                               "who are NOT in the same scene as the player; do not change the characters in the "
+                                               "player's scene.", stop=stop)
         finally:
             self.emit("status", "")
         if not stop.is_set():
@@ -1713,17 +1722,17 @@ class Engine(EngineView):
         tools = self.tools.specs(c)  # the chat's full list: same prompt prefix as the turns (cache); allowed limits what runs
         t1 = t0 + timedelta(minutes=minutes)
         instr = TICK_INSTRUCTION.format(span=World.fmt_span(minutes), t0=World.fmt_time(t0), t1=World.fmt_time(t1), why=why)
-        instr += "\nPakai hanya world_event, status_update, tell, knowledge_add, roll, thread_open, dan thread_close."
+        instr += "\nUse only world_event, status_update, tell, knowledge_add, roll, thread_open, and thread_close."
         if self.prompt.narration_lang(c):
-            instr += f" Tulis teks kejadian dan catatan dalam bahasa {self.prompt.narration_lang(c)}."
+            instr += f" Write event texts and notes in {self.prompt.narration_lang(c)}."
         top = [ch["name"] for ch in c["cards"]["character"] if self.prompt.fame(ch) in TOP_FAME]
         if top:
-            instr += ("\nTokoh paling dikenal: " + ", ".join(top[:15]) + ". Agenda mereka didahulukan, dan mereka sering jadi "
-                      "bahan obrolan atau gosip tokoh lain (tell).")
+            instr += ("\nBest-known characters: " + ", ".join(top[:15]) + ". Their agendas come first, and other characters "
+                      "often talk or gossip about them (tell).")
         due = [r for r in THREADS.list(chat_id, now=t1) if r["overdue"]]
         if due:
-            instr += ("\nBenang cerita yang lewat tenggat selama itu (tentukan akibatnya dengan world_event; thread_close kalau "
-                      "sudah berakhir):\n" + "\n".join(THREADS.line(r) for r in due[:8]))
+            instr += ("\nStory threads that went overdue during that time (decide the consequences with world_event; "
+                      "thread_close when they are over):\n" + "\n".join(THREADS.line(r) for r in due[:8]))
         msgs = self.prompt.side(chat_id, instr)
         head = head or self.store.chat(chat_id)["head_id"]
         for _ in range(3):
@@ -1841,9 +1850,7 @@ class Engine(EngineView):
                     self.world.advance(chat_id, head, minutes, "AFK")
                     self.store.chat_settings(chat_id, world_sync=time.time())
                 self.emit("status", "The world moves on…")
-                self._tick(chat_id, t0, minutes, "Pemain sedang tidak ada (AFK). Tokoh yang sedang satu adegan dengan pemain "
-                                                 "tetap di tempat dan menunggu, kecuali waktunya sangat lama.",
-                           head=head, stop=self.bg_cancel)
+                self._tick(chat_id, t0, minutes, AFK_NOTE, head=head, stop=self.bg_cancel)
                 self._offscreen_done(chat_id, t0 + timedelta(minutes=minutes))
                 self._away_notice(chat_id, before, minutes)
                 self.emit("status", "")
@@ -1855,10 +1862,10 @@ class Engine(EngineView):
 
     def _impersonate(self, chat_id, hint):
         c = self.prompt.ctx(chat_id)
-        persona = (c["cards"].get("persona") or {}).get("name") or "pemain"
-        instr = (f"Tulis draf pesan berikutnya untuk pemain ({persona}) dengan gaya yang sama seperti pesan-pesan pemain sebelumnya. "
-                 f"Satu sampai tiga kalimat, sudut pandang pemain, tanpa narasi tokoh lain. {('Arah: ' + hint) if hint else ''} "
-                 f"Tulis drafnya saja.")
+        persona = (c["cards"].get("persona") or {}).get("name")
+        instr = (f"Write a draft of the next message for the player{f' ({persona})' if persona else ''}, in the same style as "
+                 f"the player's earlier messages. One to three sentences, from the player's point of view, with no narration "
+                 f"of other characters. {('Direction: ' + hint) if hint else ''} Write only the draft.")
         acc = self.llm.complete(self.prompt.side(chat_id, instr), kwargs=self.prompt.kwargs(c), sampling=self.prompt.sampling(c),
                                 max_tokens=6000, tools=self.tools.specs(c), stop=self.stop)
         draft = (acc["content"] or "").strip()
@@ -1870,9 +1877,10 @@ class Engine(EngineView):
         c = self.prompt.ctx(chat_id)
         allowed = {"canon_set", "status_update", "memory_save", "memory_update"}
         tools = [t for t in self.tools.specs(c) if t["function"]["name"] in allowed] + TOOL_CARD_EDIT
-        msgs = self.prompt.side(chat_id, f"Permintaan perubahan dari pemain (di luar cerita): {request}\n"
-                                         f"Kalau yang berubah adalah sifat tetap tokoh/dunia/gaya, pakai card_update (kartu). Kalau yang "
-                                         f"berubah keadaan cerita, pakai canon_set / status_update / memory_save. Jawab singkat apa yang diubah.")
+        msgs = self.prompt.side(chat_id, f"Change request from the player (outside the story): {request}\n"
+                                         f"If what changes is a lasting trait of a character, the world, or the style, use "
+                                         f"card_update (cards). If what changes is the state of the story, use canon_set / "
+                                         f"status_update / memory_save. Answer briefly with what was changed.")
         head = self.store.chat(chat_id)["head_id"]
         names = {t["function"]["name"] for t in tools}
         answered = False
@@ -1912,10 +1920,10 @@ class Engine(EngineView):
         f = next((x for x in self.cards.visible_fields(card) if x["key"] == field), {"label": field, "type": "text"})
         c = self.prompt.ctx(chat_id)
         shape = "array" if f["type"] in ("list", "tags", "table") else "string"
-        instr = (f"Beri 3 alternatif yang jelas berbeda untuk field '{f['label']}' ({f['type']}) di kartu #{card_id} "
-                 f"({card['name']}), konsisten dengan kartu lain. Nilai sekarang: "
+        instr = (f"Give 3 clearly different alternatives for the field '{f['label']}' ({f['type']}) on card #{card_id} "
+                 f"({card['name']}), consistent with the other cards. Current value: "
                  f"{json.dumps(card['data'].get(field), ensure_ascii=False)}\n"
-                 f'Jawab HANYA JSON: {{"options": [<{shape}>, <{shape}>, <{shape}>]}}')
+                 f'Answer ONLY JSON: {{"options": [<{shape}>, <{shape}>, <{shape}>]}}')
         acc = self.llm.complete(self.prompt.side(chat_id, instr), kwargs=self.prompt.kwargs(c),
                                 sampling={**self.prompt.sampling(c), "temperature": 1.1}, max_tokens=12000,
                                 tools=self.tools.specs(c), stop=self.stop)

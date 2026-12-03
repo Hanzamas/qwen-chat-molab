@@ -50,42 +50,42 @@ def _reply(body):
     text = _last_text(msgs)
     last_role = msgs[-1]["role"]
     user_texts = " ".join(_last_text([m]) for m in msgs if m["role"] == "user")
-    if "Buat pilihan aksi" in text:
+    if "Make action choices" in text:
         return {"content": json.dumps({"problems": [
             {"question": "Lotte menatapmu dari ambang pintu sambil menunggu jawaban yang jujur tentang alasanmu datang.",
              "options": ["Kamu bilang terus terang bahwa kamu kesepian dan ingin ngobrol sebentar sebelum tidur.",
                          "Kamu mengalihkan pembicaraan ke buku di rak dan bertanya buku mana yang paling dia sukai.",
                          "Kamu menawarkan membuat teh di dapur supaya suasananya tidak canggung."]}]})}
-    if "Ringkas HANYA" in text:
-        return {"content": "## Inti\nLotte dan pemain ngobrol di kamar WG.\n## Kronologi\n- Pesan awal: Lotte membuka jendela.\n"
-                           "## Kutipan penting\n\"Es ist kalt heute.\""}
-    if "Padatkan ringkasan" in text:
-        return {"content": "## Inti\nEra pertama di WG."}
-    if "akan dipadatkan menjadi ringkasan" in text:
+    if "Summarize ONLY" in text:
+        return {"content": "## Core\nLotte dan pemain ngobrol di kamar WG.\n## Chronology\n- Pesan awal: Lotte membuka jendela.\n"
+                           "## Key quotes\n\"Es ist kalt heute.\""}
+    if "Condense the following old chronicle summaries" in text:
+        return {"content": "## Core\nEra pertama di WG."}
+    if "will be compacted into a summary" in text:
         if last_role == "tool":
-            return {"content": "selesai"}
+            return {"content": "done"}
         return {"tool_calls": [{"name": "memory_save", "arguments": json.dumps({"text": "Lotte suka teh.", "scope": "story"})}]}
-    if "Daftarkan klaim fakta" in text:
+    if "List the specific factual claims" in text:
         return {"content": json.dumps({"claims": []})}
-    if "Waktu dunia maju" in text:
+    if "World time moves forward" in text:
         if last_role == "tool":
-            return {"content": "selesai"}
+            return {"content": "done"}
         return {"tool_calls": [{"name": "world_event", "arguments": json.dumps(
             {"text": "Frau Brunner pulang membawa belanjaan.", "known_to": ["player"], "public": True})}]}
-    if "Lanjutkan narasi" in text:
+    if "Continue the narration" in text:
         return {"content": "Paragraf tambahan satu dimulai. Kalimat kedua.\n\nParagraf tambahan dua dimulai. Kalimat kedua."}
-    if "Lanjutkan jawaban terakhirmu" in text:
+    if "Continue your last answer" in text:
         return {"content": "lalu dia tertawa kecil."}
-    if "buat" in text.lower() and "pertanyaan tentang detail" in text:
+    if "questions about specific details" in text:
         return {"content": json.dumps({"qa": [{"q": "Siapa yang membuka jendela?", "a": "Lotte"}]})}
-    if "Uji ingatan" in text:
+    if "Memory test" in text:
         return {"content": json.dumps({"answers": ["Lotte"]})}
-    if "Jelaskan kalimat" in text or "Explain the sentence below" in text:
+    if "Explain the sentence below" in text:
         return {"content": json.dumps({"translation": "Hari ini dingin.", "grammar": ["es ist = itu adalah"],
                                        "vocab": [{"term": "kalt", "translation": "dingin", "note": "adjektiva"}]})}
-    if "draf pesan berikutnya" in text:
+    if "draft of the next message" in text:
         return {"content": "Aku mengangguk pelan dan duduk di kursi meja."}
-    if "Permintaan perubahan dari pemain" in text:
+    if "Change request from the player" in text:
         if last_role == "tool":
             return {"content": "Buku cerita diperbarui."}
         return {"tool_calls": [{"name": "canon_set", "arguments": json.dumps({"section": "Catatan", "text": "Sersan lebih tua."})}]}

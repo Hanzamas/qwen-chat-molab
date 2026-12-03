@@ -40,7 +40,7 @@ def test_runaway_reply_is_rolled_back_and_written_again(engine, nb, fake):
     bot = engine.display(chat)["items"][-1]
     assert bot["content"].startswith("Lena berjalan mendekat") and bot["swipe"] == [2, 2]
     assert any("set aside" in t["text"] for t in engine.events.of("toast"))
-    retry = next(b for b in fake["log"][n:] if "Balasan sebelumnya rusak" in json.dumps(b, ensure_ascii=False))
+    retry = next(b for b in fake["log"][n:] if "The previous reply broke" in json.dumps(b, ensure_ascii=False))
     assert retry["temperature"] <= 0.7 and retry["frequency_penalty"] == 0.4
     assert S.side_logs(chat, "garbled")[0]["data"]["why"] == "runaway"
 

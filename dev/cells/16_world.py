@@ -38,8 +38,8 @@ class World:
 
     @staticmethod
     def fmt_time(dt):
-        days = ["Sen", "Sel", "Rab", "Kam", "Jum", "Sab", "Min"]
-        months = ["Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des"]
+        days = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+        months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
         return f"{days[dt.weekday()]} {dt.day} {months[dt.month - 1]} {dt.year} {dt.strftime('%H:%M')}"
 
     def _events(self, chat_id, path_ids):
@@ -154,7 +154,7 @@ class World:
         _, cards = self._story_cards(chat_id)
         defs = {d["key"] for d in self.stat_defs(cards)}
         if not isinstance(changes, dict):
-            raise ValueError("changes harus objek {field: nilai}")
+            raise ValueError("changes must be an object {field: value}")
         # Check everything first: a retry after an error must not apply the first half twice.
         planned = []
         for field, v in changes.items():
@@ -213,10 +213,10 @@ class World:
             lo, hi = float(pick[1]), float(pick[2])
         except (TypeError, ValueError):
             lo, hi = 10.0, 20.0
-        kinds = [x.strip() for x in str(pick[3] or "cerah").split(",") if x.strip()] or ["cerah"]
+        kinds = [x.strip() for x in str(pick[3] or "clear").split(",") if x.strip()] or ["clear"]
         a = round(rng.uniform(lo, (lo + hi) / 2))
         b = round(rng.uniform((lo + hi) / 2, hi))
-        return {"text": f"{rng.choice(kinds)}, {a}° s/d {b}°C"}
+        return {"text": f"{rng.choice(kinds)}, {a}° to {b}°C"}
 
     def due_timeline(self, chat_id, cards, now, path_ids):
         world = cards.get("world")
@@ -349,11 +349,11 @@ class Threads:
     def open(self, chat_id, message_id, kind, title, text="", who="", due="", opened_at=""):
         title = (title or "").strip()
         if not title:
-            raise ValueError("judul kosong")
+            raise ValueError("empty title")
         kind = kind if kind in self.KINDS else "lain"
         due_dt = TXT.parse_datetime(due) if due else None
         if due and not due_dt:
-            raise ValueError("tenggat harus YYYY-MM-DD HH:MM")
+            raise ValueError("due must be YYYY-MM-DD HH:MM")
         chat = self.store.chat(chat_id) or {}
         who = ", ".join(who) if isinstance(who, list) else str(who or "")
         for r in self.list(chat_id):  # already open on this branch: the same thread, not a new one
@@ -398,7 +398,7 @@ class Threads:
     def line(r):
         bits = [r["who"]] if r["who"] else []
         if r["due"]:
-            bits.append("tenggat " + r["due"] + (" (LEWAT TENGGAT)" if r["overdue"] else " (sebentar lagi)" if r["due_soon"] else ""))
+            bits.append("due " + r["due"] + (" (OVERDUE)" if r["overdue"] else " (soon)" if r["due_soon"] else ""))
         return f"- #{r['id']} [{r['kind']}] {r['title']}{' (' + '; '.join(bits) + ')' if bits else ''}" + (
             f": {r['text'][:200]}" if r["text"] else "")
 
@@ -440,10 +440,10 @@ class Relations:
 
     @staticmethod
     def word(score):
-        for limit, w in ((-60, "benci"), (-25, "tidak suka"), (-5, "dingin"), (5, "netral"), (25, "ramah"), (60, "dekat")):
+        for limit, w in ((-60, "hate"), (-25, "dislike"), (-5, "cold"), (5, "neutral"), (25, "friendly"), (60, "close")):
             if score < limit:
                 return w
-        return "sangat dekat"
+        return "very close"
 
 
 class Lang:
@@ -457,11 +457,11 @@ class Lang:
     LABEL = {"de": "German", "fr": "French", "es": "Spanish", "nl": "Dutch", "it": "Italian", "ja": "Japanese",
              "en": "English"}
     # (up to this value, band, words per line from-to, what the lines may hold)
-    BANDS = [(20, "A1", 3, 6, "kata sehari-hari, kalimat present sederhana"),
-             (40, "A2", 5, 10, "Perfekt, tanya-jawab sederhana"),
-             (60, "B1", 8, 15, "kalimat majemuk (weil, dass, wenn), sedikit idiom"),
-             (80, "B2", 12, 25, "tempo normal, idiom, dialek ringan"),
-             (100, "C1", 15, 40, "seperti penutur asli, boleh slang")]
+    BANDS = [(20, "A1", 3, 6, "everyday words, simple present-tense sentences"),
+             (40, "A2", 5, 10, "Perfekt, simple questions and answers"),
+             (60, "B1", 8, 15, "compound sentences (weil, dass, wenn), a few idioms"),
+             (80, "B2", 12, 25, "normal speed, idioms, light dialect"),
+             (100, "C1", 15, 40, "like a native speaker, slang allowed")]
     DEFAULT_BASE = 40
     XP_FIELD = "_lang_xp"
     WEEK_XP = 3

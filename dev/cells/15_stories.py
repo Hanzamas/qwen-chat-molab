@@ -91,7 +91,7 @@ class Stories:
             else:
                 s["data"]["canon"].pop(section, None)
             self._save_data(story_id, s["data"])
-        self.pending(story_id, chat_id, f"Buku cerita · {section}: {text.strip() or '(dihapus)'}",
+        self.pending(story_id, chat_id, f"Story book · {section}: {text.strip() or '(removed)'}",
                      message_id=message_id, chat_only=bool(chat_wide or message_id))
 
     def canon(self, story_id, visible=None, chat_id=None):
@@ -118,7 +118,7 @@ class Stories:
         parts = [f"### {k}\n{v}" for k, v in self.canon(story_id, visible, chat_id).items()]
         nf = s["data"]["never_forget"]
         if nf:
-            parts.append("### Jangan pernah lupa\n" + "\n".join(f"- {x}" for x in nf))
+            parts.append("### Never forget\n" + "\n".join(f"- {x}" for x in nf))
         return "\n\n".join(parts)[:limit]
 
     def never_forget(self, story_id, items):
@@ -132,14 +132,21 @@ class Stories:
         self.store.x("INSERT INTO pending_changes (story_id, chat_id, text, created, message_id) VALUES (?, ?, ?, ?, ?)",
                      (None if chat_only else story_id, chat_id, text[:2000], time.time(), message_id))
 
+    # Prefixes of pending lines written before the prompts were in English, read as the English ones.
+    PENDING_OLD = (("Buku cerita · ", "Story book · "), ("Kartu ", "Card "))
+
     def pending_list(self, story_id, chat_id):
         rows = self.store.q("SELECT id, text, message_id FROM pending_changes WHERE (story_id = ? AND story_id IS NOT NULL) "
                             "OR chat_id = ? ORDER BY id", (story_id, chat_id))
         vis = self.store.visible_ids(chat_id) if chat_id and any(r["message_id"] for r in rows) else set()
         rows = [r for r in rows if not r["message_id"] or r["message_id"] in vis]
         latest = {}
-        for r in rows:  # "Buku cerita · Bagian: ..." / "Kartu X · field: ...": one line per section or field
-            key = r["text"].split(":", 1)[0] if " · " in r["text"].split(":", 1)[0] else f"#{r['id']}"
+        for r in rows:  # "Story book · Section: ..." / "Card X · field: ...": one line per section or field
+            head = r["text"].split(":", 1)[0]
+            for old, new in self.PENDING_OLD:
+                if head.startswith(old) and " · " in head:
+                    head = new + head[len(old):]
+            key = head if " · " in head else f"#{r['id']}"
             latest[key] = r
         return sorted(latest.values(), key=lambda r: r["id"])
 

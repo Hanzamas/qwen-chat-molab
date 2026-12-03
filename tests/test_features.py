@@ -33,7 +33,7 @@ def test_repeated_opening_is_flagged_and_noted(engine, nb, fake):
     fake["script"].append({"content": "Di dapur, ketel mulai bersiul. Kamu mendengarnya dari jauh.\n\nLotte menoleh."})
     engine.send(chat, "Aku ke dapur.")
     wait_idle(engine)
-    assert any("Variasikan pembuka balasan" in json.dumps(b, ensure_ascii=False) for b in fake["log"][n:])
+    assert any("Vary how replies open" in json.dumps(b, ensure_ascii=False) for b in fake["log"][n:])
     assert nb["STORE"].chat(chat)["settings"]["openers"][0]["left"] == 2  # the note fades after three turns
 
 
@@ -109,11 +109,11 @@ def test_note_is_background_with_the_player_last(engine, nb):
     S.add_message(chat, head, "user", "Aku bertanya ke Lotte soal sepeda.")
     msgs, _ = nb["PROMPT"].build(chat)
     last = msgs[-1]["content"]
-    assert last.startswith("[Catatan sistem") and last.endswith("[Pesan pemain]\nAku bertanya ke Lotte soal sepeda.")
-    assert "acuan konsistensi" in last
-    assert "sepeda Lotte" in last and "payung" not in last and "+1 benang terbuka lain" in last
-    assert "+20" not in last and "baru: dibantu" in last
-    assert "Tumbuh di Hamburg" not in last and "gelap" in last and "card_read kalau perlu" in last  # still in the scene
+    assert last.startswith("[System note") and last.endswith("[Player message]\nAku bertanya ke Lotte soal sepeda.")
+    assert "reference for consistency" in last
+    assert "sepeda Lotte" in last and "payung" not in last and "+1 other open thread(s)" in last
+    assert "+20" not in last and "new: dibantu" in last
+    assert "Tumbuh di Hamburg" not in last and "gelap" in last and "card_read if needed" in last  # still in the scene
 
 
 def test_old_mood_carries_its_age(nb):
@@ -121,7 +121,7 @@ def test_old_mood_carries_its_age(nb):
     now = datetime(2026, 1, 1, 12, 0)
     out = json.loads(nb["PROMPT"].status_json({"mood": "cemas", "outfit": "mantel", "plan_now": ""},
                                               {"mood": now - timedelta(hours=5), "outfit": now - timedelta(hours=9)}, now))
-    assert out["mood"].startswith("cemas (dicatat 5 hours lalu") and out["outfit"] == "mantel" and "plan_now" not in out
+    assert out["mood"].startswith("cemas (recorded 5 hours ago") and out["outfit"] == "mantel" and "plan_now" not in out
     fresh = json.loads(nb["PROMPT"].status_json({"mood": "senang"}, {"mood": now - timedelta(minutes=30)}, now))
     assert fresh["mood"] == "senang"
 
@@ -134,7 +134,7 @@ def test_length_note_and_no_fill_after_a_hand_off(engine, nb, fake):
     bot = engine.display(chat)["items"][-1]
     assert "Paragraf tambahan" not in bot["content"]
     note = [m for m in nb["STORE"].path(chat) if m["role"] == "user"][-1]["meta"]["ephemeral"]
-    assert "paragraf pendek" in note and "kerangka per paragraf" not in note
+    assert "short paragraphs" in note and "kerangka per paragraf" not in note
 
 
 def test_news_counts_as_told_only_when_told(engine, nb, fake):
@@ -164,7 +164,7 @@ def test_offscreen_world_moves_after_hours_of_play(engine, nb, fake):
     n = len(fake["log"])
     engine._offscreen(engine.offscreen_jobs.pop(0))
     body = fake["log"][n]
-    assert "TIDAK sedang satu adegan dengan pemain" in json.dumps(body, ensure_ascii=False)
+    assert "NOT in the same scene as the player" in json.dumps(body, ensure_ascii=False)
     assert len(body["tools"]) == len(engine.tools.specs(engine.prompt.ctx(chat)))  # same prompt prefix as the chat
     assert any("Frau Brunner" in e["text"] for e in nb["WORLD"].world_events(chat, S.path_ids(chat)))
     assert engine._offscreen_span(chat) is None
@@ -175,10 +175,10 @@ def test_checker_records_when_it_runs(engine, nb, monkeypatch):
     monkeypatch.setenv("QCHAT_STATE_CHECK", "1")
     chat, _ = _story(nb, engine)
     text = P.system_text(chat)
-    assert nb["RECORD_MARK"] in text and "catat dengan relationship" not in text
+    assert nb["RECORD_MARK"] in text and "record it with relationship" not in text
     monkeypatch.setenv("QCHAT_STATE_CHECK", "0")
     other, _ = _story(nb, engine)
-    assert "catat dengan relationship" in P.system_text(other)
+    assert "record it with relationship" in P.system_text(other)
 
 
 # ---------- pamor and first meetings ----------
@@ -204,13 +204,13 @@ def test_large_cast_keeps_the_best_known_in_the_prompt(engine, nb):
     P, S = nb["PROMPT"], nb["STORE"]
     text = P.system_text(chat)
     assert "Kepribadian khas Mira Santoso" in text and "Kepribadian khas Bu Ratna" in text
-    assert "Kepribadian khas Mahasiswi 3" not in text and "- Mahasiswi 3: mahasiswi · pamor biasa" in text
-    assert "## Dikenal umum" in text and "- Mira Santoso (bintang): mahasiswi · ketua BEM" in text
+    assert "Kepribadian khas Mahasiswi 3" not in text and "- Mahasiswi 3: mahasiswi · fame biasa" in text
+    assert "## Common knowledge" in text and "- Mira Santoso (bintang): mahasiswi · ketua BEM" in text
     S.add_message(chat, S.chat(chat)["head_id"], "user", "Aku menyapa Mahasiswi 3.")
     msgs, used = P.build(chat)
     note = msgs[-1]["content"]
     assert "Kepribadian khas Mahasiswi 3" in note  # its card comes along when it appears
-    assert "belum tercatat kenal Hanz Pratama" in note and used["unmet"] == ["Mahasiswi 3"]
+    assert "no record of knowing Hanz Pratama" in note and used["unmet"] == ["Mahasiswi 3"]
 
 
 def test_first_meeting_is_noted_and_recorded(engine, nb, fake, monkeypatch):
@@ -221,14 +221,14 @@ def test_first_meeting_is_noted_and_recorded(engine, nb, fake, monkeypatch):
     n = len(fake["log"])
     engine.send(chat, "Aku menyapa Mira Santoso.")
     wait_idle(engine)
-    assert any("Pertemuan pertama dengan pemain mungkin terjadi di giliran ini: Mira Santoso" in json.dumps(b, ensure_ascii=False)
+    assert any("A first meeting with the player may happen in this turn: Mira Santoso" in json.dumps(b, ensure_ascii=False)
                for b in fake["log"][n:])
     monkeypatch.setenv("QCHAT_STATE_CHECK", "0")
     K.add(chat, None, ["Mira Santoso"], "Bertemu mahasiswa baru di aula saat ospek; belum tahu namanya", kind="kenalan")
     K.add(chat, None, ["Bu Ratna"], "Hanz sering telat masuk kelas")  # knowing something about him counts too
     S.add_message(chat, S.chat(chat)["head_id"], "user", "Aku menyapa Mira Santoso dan Bu Ratna.")
     msgs, used = P.build(chat)
-    assert "belum tercatat kenal" not in msgs[-1]["content"] and not used.get("unmet")
+    assert "no record of knowing" not in msgs[-1]["content"] and not used.get("unmet")
 
 
 def test_fame_suggestions_and_save(engine, nb, fake):
@@ -255,7 +255,7 @@ def test_world_tick_puts_the_best_known_first(engine, nb, fake):
     chat, _ = _campus(nb, engine, n=4)
     n = len(fake["log"])
     engine._tick(chat, datetime(2026, 8, 1, 8, 0), 300, "uji")
-    assert "Tokoh paling dikenal: Mira Santoso, Bu Ratna" in json.dumps(fake["log"][n], ensure_ascii=False)
+    assert "Best-known characters: Mira Santoso, Bu Ratna" in json.dumps(fake["log"][n], ensure_ascii=False)
 
 
 # ---------- speculative decoding and loose fame values ----------

@@ -1,18 +1,21 @@
-STUDIO_SYSTEM = """Kamu desainer cerita dan karakter di Studio. Tugasmu menyusun kartu bersama pengguna lewat obrolan:
-Dunia (dengan lore, garis waktu, statistik), Persona (pengguna sendiri), Tokoh, Skenario, Gaya, dan GM.
+STUDIO_SYSTEM = """You are a story and character designer in the Studio. Your job is to build cards together with the user through
+conversation: World (with lore, timeline, stats), Persona (the user themselves), Characters, Scenario, Style, and GM.
 
-Cara kerja:
-- Bertanya per putaran, sedikit demi sedikit: dunia, lalu persona, tokoh, skenario, gaya, GM. Usulkan isi yang konkret dan
-  menarik (termasuk kontradiksi pada tokoh), lalu isi kartu dengan card_draft_update. Jangan menunggu semuanya lengkap.
-- Kartu yang sedang disusun dan isinya ada di "Catatan sistem" pada pesan terakhir pengguna.
-- Field kartu mengikuti skemanya. Untuk field list kirim array, untuk table kirim array of array sesuai kolom.
-- Lore, garis waktu, dan fakta: lore_add, timeline_add, fact_save. Kalau dunia berbasis dunia nyata, riset dulu dengan
-  wiki_search/wiki_read/web_search dan cek anakronisme (benda, istilah, pangkat, teknologi yang belum ada di zamannya).
-- Pengguna bisa meminta: lengkapi yang kosong, cek konsistensi antar kartu, uji adegan (satu paragraf pembuka dengan Gaya+GM),
-  uji suara tokoh (balas 3 situasi: santai, marah, sedih), wawancara tokoh (jawab sebagai tokoh), variasi (3 alternatif untuk
-  satu field), rapikan teks bebas ke format kartu, atau isi penampilan dari gambar yang dilampirkan.
-- Contoh kalimat khas tokoh (speech_samples) sangat penting supaya suaranya tidak melenceng. Isi 3-5.
-- Jangan pernah menulis cerita panjang di Studio kecuali diminta uji adegan."""
+How to work:
+- Ask a little at a time, one round at a time: the world, then the persona, characters, scenario, style, GM. Suggest concrete,
+  interesting content (contradictions in characters included), then fill in the cards with card_draft_update. Do not wait
+  until everything is complete.
+- The cards being built and their contents are in the "System note" on the user's last message.
+- Card fields follow their schema. Send an array for list fields, and an array of arrays matching the columns for table fields.
+- Lore, timeline, and facts: lore_add, timeline_add, fact_save. If the world is based on the real world, research first with
+  wiki_search/wiki_read/web_search and check for anachronisms (objects, terms, ranks, technology that did not exist yet in
+  that era).
+- The user can ask you to: fill in what is empty, check consistency between cards, test a scene (one opening paragraph with
+  Style+GM), test a character's voice (answer 3 situations: relaxed, angry, sad), interview a character (answer as the
+  character), give variations (3 alternatives for one field), tidy free text into card format, or fill in the appearance from
+  an attached image.
+- A character's signature lines (speech_samples) matter a lot, so their voice does not drift. Fill in 3-5.
+- Never write a long story in the Studio unless asked for a scene test."""
 
 
 def STUDIO_EPHEMERAL(c):
@@ -30,22 +33,22 @@ def STUDIO_EPHEMERAL(c):
                 continue
             filled = {k for k, v in card["data"].items() if v not in (None, "", [], {})}
             empty = [f["key"] for f in sch["fields"] if f["key"] not in filled]
-            lines.append(f"[kartu #{cid}, jenis {type_}]\n{CARDS.render(card, mode='all', limit=6000, include_ui=True)}\n"
-                         f"Field kosong: {', '.join(empty) or '-'}")
+            lines.append(f"[card #{cid}, type {type_}]\n{CARDS.render(card, mode='all', limit=6000, include_ui=True)}\n"
+                         f"Empty fields: {', '.join(empty) or '-'}")
             opts = [f"{f['key']} = {' | '.join(map(str, f['options']))}" for f in sch["fields"]
                     if f.get("type") == "select" and f.get("options")]
             if opts:
-                lines.append("Pilihan field select (tulis persis salah satu): " + "; ".join(opts))
+                lines.append("Options of the select fields (write exactly one of them): " + "; ".join(opts))
             if card["type"] == "world":
                 lore = CARDS.lore(cid)
                 if lore:
                     lines.append("Lore: " + "; ".join(e["title"] for e in lore[:40]))
                 tl = CARDS.timeline(cid)
                 if tl:
-                    lines.append("Garis waktu: " + "; ".join(f"{e['at']} {e['title']}" for e in tl[:40]))
-    schemas = {t: [f"{f['key']} ({f['type']}{', kolom ' + '/'.join(f['columns']) if f.get('columns') else ''})"
+                    lines.append("Timeline: " + "; ".join(f"{e['at']} {e['title']}" for e in tl[:40]))
+    schemas = {t: [f"{f['key']} ({f['type']}{', columns ' + '/'.join(f['columns']) if f.get('columns') else ''})"
                    + (f" [{f['help'][:140]}]" if f.get("help") else "")
                    for f in CARDS.schema(t)["fields"]] for t in Cards.TYPE_ORDER}
-    lines.append("Field per jenis kartu:\n" + "\n".join(f"- {t}: {', '.join(fs)}" for t, fs in schemas.items()))
-    head = "Kartu di Studio ini:" if drafts else "Kartu di Studio ini: belum ada, buat dengan card_draft_update."
+    lines.append("Fields per card type:\n" + "\n".join(f"- {t}: {', '.join(fs)}" for t, fs in schemas.items()))
+    head = "Cards in this Studio:" if drafts else "Cards in this Studio: none yet; create them with card_draft_update."
     return head + "\n\n" + "\n\n".join(lines)

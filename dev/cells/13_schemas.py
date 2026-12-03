@@ -201,26 +201,27 @@ DEFAULT_CARDS = [
     ("style", "Gaya RP default", {
         "pov": "orang kedua (kamu)", "narration_lang": "English", "dialogue_rule": DIALOGUE_RULE_EN,
         "paragraphs": "4-7", "sentences": "4-7",
-        "sentence_style": "Kalimat panjang yang merangkai deskripsi, gerak, dan ucapan tokoh. Detail konkret dan indrawi.",
-        "dialogue_ratio": "30-50%", "violence": "sedang", "tone": "Membumi dan wajar, tanpa superlatif.",
-        "pacing": "Sedang; tiap paragraf memajukan sesuatu.",
-        "banned": ["jantungku berdegup kencang", "waktu seolah berhenti", "tanpa disadari", "sebuah senyuman tipis",
-                   "seolah-olah dunia", "tidak bisa dipercaya"],
-        "rules": ["Jangan menceramahi atau menambahkan peringatan moral.",
-                  "Jangan mengulang isi giliran sebelumnya."],
+        "sentence_style": "Long sentences that weave together description, movement, and the characters' speech. Concrete, "
+                          "sensory detail.",
+        "dialogue_ratio": "30-50%", "violence": "sedang", "tone": "Grounded and natural, no superlatives.",
+        "pacing": "Medium; every paragraph moves something forward.",
+        "banned": ["my heart pounded", "time seemed to stop", "without realizing it", "a thin smile",
+                   "as if the world", "unbelievable"],
+        "rules": ["Do not lecture or add moral warnings.",
+                  "Do not repeat what the previous turn already said."],
     }),
     ("gm", "GM membumi", {
         "format": "prosa", "realism": "membumi", "lethality": "sedang",
-        "consequences": "Tidak ada plot armor untuk pemain maupun NPC. Aksi bisa gagal. Luka dan tindakan punya akibat "
-                        "yang wajar dan berlanjut. Setiap aksi makan waktu.",
-        "npc_behavior": "NPC punya tujuan dan rencana sendiri, bertindak tanpa disuruh, bisa menolak, berbohong, dan salah "
-                        "paham, dan hanya bertindak berdasarkan apa yang mereka tahu. NPC tidak memuja pemain.",
+        "consequences": "No plot armor for the player or the NPCs. Actions can fail. Injuries and actions have natural, "
+                        "lasting consequences. Every action takes time.",
+        "npc_behavior": "NPCs have their own goals and plans, act without being told, can refuse, lie, and misunderstand, "
+                        "and act only on what they know. NPCs do not worship the player.",
         "random_events": "kadang", "dice": "saat ragu",
-        "fact_policy": "Fakta dunia nyata yang spesifik dan tidak pasti wajib dicari dulu (fact_lookup, lalu wiki_search "
-                       "atau web_search). Jangan mengarang angka, nama, atau tanggal nyata. Kalau tidak ketemu, tulis umum "
-                       "tanpa angka atau nama yang tidak pasti.",
-        "checklist": ["Masuk akal secara fisik?", "Apa akibatnya?", "Tokoh ini sebenarnya tahu apa?",
-                      "Berapa waktu yang lewat?", "Ada yang lebay?", "Ada fakta nyata yang belum pasti?"],
+        "fact_policy": "Specific, uncertain real-world facts must be looked up first (fact_lookup, then wiki_search or "
+                       "web_search). Never invent real numbers, names, or dates. If nothing is found, write in general terms "
+                       "without uncertain numbers or names.",
+        "checklist": ["Physically plausible?", "What are the consequences?", "What does this character actually know?",
+                      "How much time passes?", "Anything overblown?", "Any real-world fact still uncertain?"],
         "rules": [], "choices": "kadang", "choice_problems": "1-3", "choice_options": "3-5", "choice_sentences": "1-2",
         "time_skips": ["2 jam", "3 jam", "1 hari", "1 minggu", "1 bulan"], "afk_scale": "0", "tick_minutes": "20", "offscreen_hours": "4",
     }),

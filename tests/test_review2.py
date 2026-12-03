@@ -182,7 +182,7 @@ def test_ooc_answer_stays_out_of_the_story(engine, nb, fake):
     assert bot["role"] == "assistant" and bot["ooc"]
     sent = fake["log"][n0]["messages"][-1]["content"]
     text = sent if isinstance(sent, str) else json.dumps(sent)
-    assert "OOC" in text and "Panjang giliran ini" not in text
+    assert "OOC" in text and "Length of this turn" not in text
     assert len(fake["log"]) == n0 + 1  # no length fill, choices or checks after it
 
 
@@ -230,6 +230,37 @@ def test_pending_keeps_the_newest_change_per_section(engine, nb):
     ST.canon_set(sid, "Cuaca", "Cerah", chat, chat_wide=True)
     texts = [p["text"] for p in ST.pending_list(sid, chat)]
     assert any("Cerah" in t for t in texts) and not any("Hujan" in t for t in texts)
+
+
+def test_texts_stored_before_the_english_prompts_still_read(engine, nb):
+    S, P, ST = nb["STORE"], nb["PROMPT"], nb["STORIES"]
+    # summaries: the core section under the old heading and the new one
+    core_of = nb["Compactor"].core_of
+    assert core_of("[Pesan 1–9]\n## Inti\nLama.\n## Kronologi\n- x") == "Lama."
+    assert core_of("[Messages 1–9]\n## Core\nBaru.\n## Chronology\n- x") == "Baru."
+    # the previous turn's stored note says who was in the scene, in either language
+    def path(note):
+        return [{"role": "user", "meta": {"ephemeral": note}}, {"role": "assistant"}, {"role": "user"}]
+    assert P._present_before(path("Tokoh di adegan, Lotte Braun:\nstatus {}")) == {"Lotte Braun"}
+    assert P._present_before(path("Character in the scene, Otto Kranz:\nstatus {}")) == {"Otto Kranz"}
+    # pending changes: an old line and a new one for the same field or section count as one
+    chat, _ = _story(nb, engine)
+    sid = S.chat(chat)["story_id"]
+    ST.pending(sid, chat, "Kartu Lotte Braun · age: 23")
+    ST.pending(sid, chat, "Card Lotte Braun · age: 24")
+    ST.pending(sid, chat, "Buku cerita · Dapur: lama", chat_only=True)
+    ST.pending(sid, chat, "Story book · Dapur: baru", chat_only=True)
+    texts = [p["text"] for p in ST.pending_list(sid, chat)]
+    assert "Card Lotte Braun · age: 24" in texts and "Kartu Lotte Braun · age: 23" not in texts
+    assert "Story book · Dapur: baru" in texts and "Buku cerita · Dapur: lama" not in texts
+    # a frozen prompt of an older epoch that left the records to the checker, in Indonesian
+    S.add_message(chat, S.chat(chat)["head_id"], "user", "Halo.")
+    P.system_text(chat)
+    note, _ = P.ephemeral(chat, S.path(chat), "Halo.")
+    assert "filled in by the checker after the turn" in note
+    S.x("UPDATE snapshots SET text = ? WHERE chat_id = ?", ("- Benang cerita " + nb["RECORD_MARK_OLD"] + " dari narasimu.", chat))
+    note, _ = P.ephemeral(chat, S.path(chat), "Halo.")
+    assert "recorded by the checker from your narration" in note
 
 
 def test_saving_a_card_without_a_name_keeps_it(nb):

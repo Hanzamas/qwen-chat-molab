@@ -328,7 +328,7 @@ class Memory:
     def save(self, text, scope, ctx, kind="fact", card_id=None, message_id=None, importance=0.5):
         text = (text or "").strip()
         if not text:
-            return {"error": "teks kosong"}
+            return {"error": "empty text"}
         scope = scope if scope in self.SCOPES else ("story" if ctx.get("story_id") else "user")
         if scope == "story" and not ctx.get("story_id"):
             scope = "user"
@@ -337,7 +337,7 @@ class Memory:
         for c in cand:
             j = TXT.jaccard(text, c["text"])
             if j >= 0.8:
-                return {"duplicate_of": c["id"], "note": "Sudah ada memory yang hampir sama; tidak disimpan ulang."}
+                return {"duplicate_of": c["id"], "note": "A nearly identical memory already exists; not saved again."}
             if j >= 0.45:
                 similar.append({"id": c["id"], "text": c["text"][:300]})
         now = time.time()
@@ -357,13 +357,13 @@ class Memory:
         out = {"saved": mid, "scope": scope}
         if similar:
             out["similar"] = similar
-            out["note"] = "Ada memory mirip. Kalau yang lama sudah tidak berlaku, pakai memory_update atau memory_forget."
+            out["note"] = "Similar memories exist. If an old one no longer holds, use memory_update or memory_forget."
         return out
 
     def update(self, mid, text, ctx, message_id=None):
         row = self.store.one("SELECT * FROM memories WHERE id = ?", (mid,))
         if not row or not self._visible(row, ctx):
-            return {"error": f"memory #{mid} tidak ada"}
+            return {"error": f"memory #{mid} does not exist"}
         before = self._resolve([row], ctx)[0]["text"]
         self.store.x("UPDATE memories SET text = ?, updated = ? WHERE id = ?", (text.strip(), time.time(), mid))
         self.store.x("INSERT INTO memory_log (memory_id, action, before, after, chat_id, created, message_id) "
@@ -375,7 +375,7 @@ class Memory:
         """From a turn (message_id) a story/chat memory is only hidden on that branch; from the UI it is deleted."""
         row = self.store.one("SELECT * FROM memories WHERE id = ?", (mid,))
         if not row or (message_id and not self._visible(row, ctx)):
-            return {"error": f"memory #{mid} tidak ada"}
+            return {"error": f"memory #{mid} does not exist"}
         if message_id and row["scope"] in self.BRANCHED:
             self.store.x("UPDATE memories SET forgotten_at = ? WHERE id = ?", (message_id, mid))
             self.store.x("INSERT INTO memory_log (memory_id, action, before, chat_id, created, message_id) "
@@ -484,7 +484,7 @@ class Memory:
                   status="terverifikasi", tags=""):
         claim = (claim or "").strip()
         if not claim:
-            return {"error": "klaim kosong"}
+            return {"error": "empty claim"}
         for c in self.fact_lookup(claim, world_card_id, limit=5):
             if TXT.jaccard(claim, c["claim"]) >= 0.85:
                 self.store.x("UPDATE facts SET source_url = ?, source_title = ?, checked = ?, confidence = ?, status = ? WHERE id = ?",
@@ -576,7 +576,7 @@ class Knowledge:
             importance=0.5, world_time=""):
         text = (text or "").strip()
         if not text:
-            raise ValueError("teks kosong")
+            raise ValueError("empty text")
         kind = kind if kind in self.KINDS else "fakta"
         source = source if source in self.SOURCES else "lihat sendiri"
         truth = truth if truth in self.TRUTH else "benar"
@@ -658,7 +658,7 @@ class Knowledge:
         tags = [r["kind"]] if r["kind"] != "fakta" else []
         if r["truth"] != "benar":
             tags.append(r["truth"].upper())
-        src = r["source"] + (f" dari {r['source_who']}" if r["source_who"] else "")
+        src = r["source"] + (f" from {r['source_who']}" if r["source_who"] else "")
         return f"- {r['text']} ({src}{'; ' + ', '.join(tags) if tags else ''})"
 
 

@@ -108,17 +108,17 @@ class ToolBox:
         """Run one tool. Returns (result text, failed, media list). allowed: names offered to the model;
         a tool it was not offered is refused even if it exists."""
         if allowed is not None and name not in allowed:
-            return json.dumps({"error": f"tool {name} tidak tersedia di sini"}), True, []
+            return json.dumps({"error": f"tool {name} is not available here"}), True, []
         try:
             args = json.loads(raw_args or "{}")
             if not isinstance(args, dict):
                 raise ValueError
         except ValueError:
-            return json.dumps({"error": f"argumen bukan objek JSON: {str(raw_args)[:200]}"}), True, []
+            return json.dumps({"error": f"the arguments are not a JSON object: {str(raw_args)[:200]}"}), True, []
         try:
             fn = getattr(self, "t_" + name, None)
             if fn is None:
-                return json.dumps({"error": f"tool tidak dikenal: {name}"}), True, []
+                return json.dumps({"error": f"unknown tool: {name}"}), True, []
             if "chat_id" in args:
                 args["src_chat"] = args.pop("chat_id")
             if "from" in args:
@@ -137,7 +137,7 @@ class ToolBox:
             text = res if isinstance(res, str) else json.dumps(res, ensure_ascii=False)
             return text[:30000], '"error"' in text[:200], media
         except TypeError as e:
-            return json.dumps({"error": f"argumen salah: {e}"}), True, []
+            return json.dumps({"error": f"wrong arguments: {e}"}), True, []
         except Exception as e:
             return json.dumps({"error": f"{type(e).__name__}: {str(e)[:300]}"}), True, []
 
@@ -178,7 +178,7 @@ class ToolBox:
 
     def t_fact_lookup(self, chat_id, mid, query):
         rows = self.mem.fact_lookup(query, self._world_id(chat_id))
-        return {"results": rows} if rows else {"results": [], "note": "Belum ada di buku fakta. Cari dengan wiki_search/web_search."}
+        return {"results": rows} if rows else {"results": [], "note": "Not in the fact book yet. Search with wiki_search/web_search."}
 
     def t_fact_save(self, chat_id, mid, claim, source_url="", source_title="", confidence=0.8, status="terverifikasi"):
         return self.mem.fact_save(claim, source_url, source_title, self._world_id(chat_id), confidence, status)
@@ -188,14 +188,14 @@ class ToolBox:
     def t_memory_search(self, chat_id, mid, query, limit=8):
         rows = self.mem.search(query, self.mem.ctx_of(chat_id), limit=int(limit), kinds=("fact", "summary_core"))
         if not rows:
-            return {"results": [], "note": "Tidak ada yang cocok."}
+            return {"results": [], "note": "Nothing matches."}
         return {"results": [{"id": r["id"], "scope": r["scope"], "text": r["text"]} for r in rows]}
 
     def t_memory_save(self, chat_id, mid, text, scope="", card="", importance=0.5):
         ctx = self.mem.ctx_of(chat_id)
         card_id = self.cards.find("character", card) if card else None
         if scope == "card" and not card_id:
-            return {"error": "scope card butuh nama tokoh yang ada di kartu (field card)."}
+            return {"error": "scope card needs the name of a character who has a card (field card)."}
         return self.mem.save(text, scope or ("story" if ctx.get("story_id") else "user"), ctx, card_id=card_id,
                              message_id=mid, importance=importance)
 
@@ -239,7 +239,7 @@ class ToolBox:
             if r["chat_id"] not in paths:
                 paths[r["chat_id"]] = {m: i + 1 for i, m in enumerate(self.store.path_ids(r["chat_id"]))}
             r["position"] = paths[r["chat_id"]].get(r["id"])
-            r["note"] = "" if r["position"] else "di cabang lain"
+            r["note"] = "" if r["position"] else "on another branch"
         return {"results": rows}
 
     def t_history_read(self, chat_id, mid, to, start=1, src_chat=None):
@@ -254,14 +254,14 @@ class ToolBox:
             budget -= len(item["content"])
             out.append(item)
             if budget <= 0:
-                out.append({"note": "dipotong; baca rentang yang lebih kecil"})
+                out.append({"note": "cut off; read a smaller range"})
                 break
         return {"chat_id": src, "messages": out}
 
     def t_summary_read(self, chat_id, mid, src_chat=None):
         src = int(src_chat or chat_id)
         rows = self.store.q("SELECT level, text FROM summaries WHERE chat_id = ? ORDER BY id", (src,))
-        return {"chat_id": src, "summaries": rows} if rows else {"chat_id": src, "summaries": [], "note": "belum ada ringkasan"}
+        return {"chat_id": src, "summaries": rows} if rows else {"chat_id": src, "summaries": [], "note": "no summaries yet"}
 
     # ---------- world ----------
 
@@ -297,30 +297,30 @@ class ToolBox:
                 if holder == "player" and cards else None
             if lv and Lang.is_skill(skill, lv["code"]):  # the language level grows in play: the dice use the grown one
                 base, hit = lv["value"] / 100, [f"{lv['label']} {lv['band']}"]
-            why.append(f"{hit[0]} {base:.0%}" if hit else f"{skill}: tidak terlatih 40%")
+            why.append(f"{hit[0]} {base:.0%}" if hit else f"{skill}: untrained 40%")
             mod = self.DIFFICULTY.get(difficulty or "sedang", 0.0)
             if mod:
-                why.append(f"{difficulty} {mod:+.0%}")
+                why.append(f"difficulty {difficulty} {mod:+.0%}")
             p = base + mod
         else:
             try:
                 p = float(odds) if odds is not None else 0.5
             except (TypeError, ValueError):
                 p = 0.5
-            why.append(f"peluang dasar {p:.0%}")
+            why.append(f"base chance {p:.0%}")
         st = self.world.state(chat_id, self.store.path_ids(chat_id))
         status = st["status"].get(holder) or {}
         keadaan = str(status.get("keadaan") or "").lower()
         if keadaan in ("pingsan", "mati"):
-            return 0.0, why + [f"{keadaan}: tidak bisa"]
+            return 0.0, why + [f"{keadaan}: cannot act"]
         if keadaan == "terluka parah":
             p -= 0.2
-            why.append("terluka parah -20%")
+            why.append("condition terluka parah -20%")
         injuries = status.get("injuries") or []
         if isinstance(injuries, list) and injuries:
             cut = min(0.2, 0.05 * len(injuries))
             p -= cut
-            why.append(f"{len(injuries)} luka -{cut:.0%}")
+            why.append(f"injuries ({len(injuries)}) -{cut:.0%}")
         if holder == "player":
             for s in st["stats"]:
                 key, v = s["key"].lower(), s["value"]
@@ -329,10 +329,10 @@ class ToolBox:
                 if any(k in key for k in ("energi", "energy", "stamina")) and share < 0.4:
                     cut = 0.15 if share < 0.2 else 0.05
                     p -= cut
-                    why.append(f"{s['label']} rendah -{cut:.0%}")
+                    why.append(f"{s['label']} low -{cut:.0%}")
                 if any(k in key for k in ("lapar", "haus", "hunger", "thirst", "lelah", "capek")) and share > 0.8:
                     p -= 0.05
-                    why.append(f"{s['label']} tinggi -5%")
+                    why.append(f"{s['label']} high -5%")
         return min(max(p, 0.03), 0.97), why
 
     def t_roll(self, chat_id, mid, event, odds=None, skill="", difficulty="sedang", who="player"):
@@ -342,8 +342,8 @@ class ToolBox:
         if skill and (self._holder(chat_id, who) or "player") == "player" and Lang.is_skill(skill, Lang.code(cards)):
             Lang.gain(self.world, chat_id, mid, self.world.state(chat_id, self.store.path_ids(chat_id)),
                       2 if r["success"] else 0.5, "roll bahasa")
-        verdict = "BERHASIL" if r["success"] else "GAGAL"
-        return {**r, "why": why, "result": f"{verdict} (peluang {r['odds']:.0%}: {', '.join(why)}). Hasil ini wajib diikuti."}
+        verdict = "SUCCESS" if r["success"] else "FAILURE"
+        return {**r, "why": why, "result": f"{verdict} (chance {r['odds']:.0%}: {', '.join(why)}). This result is binding."}
 
     def _holder(self, chat_id, name):
         """Card name for a character name or alias; 'player' for the player or the persona's name."""
@@ -385,7 +385,7 @@ class ToolBox:
                         importance=0.5, **kw):
         holders = self._holders(chat_id, who)
         if not holders:
-            return {"error": "who kosong"}
+            return {"error": "who is empty"}
         st = self.world.state(chat_id, self.store.path_ids(chat_id))
         ids = KNOW.add(chat_id, mid, holders, text, kind, source, kw.get("from") or kw.get("start") or "", truth, importance,
                        st["time_text"])
@@ -409,7 +409,7 @@ class ToolBox:
         vis, sid = ctx["visible"], ctx["story_id"]
         out = [{"type": "memory", "id": r["id"], "text": r["text"][:500]}
                for r in self.mem.search(query, ctx, limit=4, kinds=("fact", "summary_core"))]
-        out += [{"type": "ingatan", "holder": r["holder"], "text": KNOW.line(r)}
+        out += [{"type": "knowledge", "holder": r["holder"], "text": KNOW.line(r)}
                 for r in self._rank(query, "know", KNOW._rows(chat_id), lambda r: r["text"])]
         if sid:
             canon = self.stories.canon(sid, vis, chat_id)
@@ -417,28 +417,28 @@ class ToolBox:
                                             (sid,)) if r["message_id"] in vis and canon.get(r["section"]) == r["text"]]
             hit = {r["section"] for r in self._rank(query, "canon", logs, lambda r: f"{r['section']}: {r['text']}", 3)}
             hit |= {k for k, v in canon.items() if TXT.overlap(query, f"{k} {v}") >= 2}
-            out += [{"type": "buku cerita", "section": k, "text": canon[k][:600]} for k in list(hit)[:3]]
+            out += [{"type": "story book", "section": k, "text": canon[k][:600]} for k in list(hit)[:3]]
         card_ids = ctx["card_ids"]
         if card_ids:
             lore = self.store.q(f"SELECT * FROM lore_entries WHERE card_id IN ({','.join('?' * len(card_ids))})", card_ids)
             out += [{"type": "lore", "title": r["title"], "known_to": r.get("known_to", ""), "text": r["text"][:500]}
                     for r in self._rank(query, "lore", lore, lambda r: f"{r['title']} {r['text']}", 3)]
             cards = [c for c in (self.cards.get(i) for i in card_ids) if c]
-            out += [{"type": "kartu", "name": c["name"], "text": self.cards.render(c, mode="all", limit=600)}
+            out += [{"type": "card", "name": c["name"], "text": self.cards.render(c, mode="all", limit=600)}
                     for c in self._rank(query, "card", cards, lambda c: self.cards.render(c, mode="all"), 2)]
         sums = [s for s in self.store.q("SELECT id, node_id, text FROM summaries WHERE chat_id = ?", (chat_id,)) if s["node_id"] in vis]
-        out += [{"type": "ringkasan", "id": s["id"], "text": s["text"][:800]} for s in self._rank(query, "sum", sums, lambda s: s["text"], 2)]
+        out += [{"type": "summary", "id": s["id"], "text": s["text"][:800]} for s in self._rank(query, "sum", sums, lambda s: s["text"], 2)]
         events = [e for e in self.store.q("SELECT id, message_id, world_time, text FROM world_events WHERE chat_id IN "
                                           f"({','.join('?' * len(self.store.lineage(chat_id)))})", self.store.lineage(chat_id))
                   if not e["message_id"] or e["message_id"] in vis]
-        out += [{"type": "kejadian", "time": e["world_time"], "text": e["text"][:400]}
+        out += [{"type": "event", "time": e["world_time"], "text": e["text"][:400]}
                 for e in self._rank(query, "event", events, lambda e: e["text"], 3)]
-        return {"results": out[:max(1, min(int(limit), 30))]} if out else {"results": [], "note": "Tidak ketemu."}
+        return {"results": out[:max(1, min(int(limit), 30))]} if out else {"results": [], "note": "Nothing found."}
 
     def t_relationship(self, chat_id, mid, a, b, delta, reason=""):
         ha, hb = self._holder(chat_id, a), self._holder(chat_id, b)
         if not ha or not hb or ha == hb:
-            return {"error": "a dan b harus dua tokoh berbeda"}
+            return {"error": "a and b must be two different characters"}
         st = self.world.state(chat_id, self.store.path_ids(chat_id))
         RELATIONS.change(chat_id, mid, ha, hb, delta, reason, st["time_text"])
         s = RELATIONS.scores(chat_id).get((ha, hb), {"score": 0})["score"]
@@ -451,7 +451,7 @@ class ToolBox:
 
     def t_thread_close(self, chat_id, mid, id, status="selesai", note=""):
         if not any(r["id"] == int(id) for r in THREADS.list(chat_id, include_closed=True)):
-            return {"error": f"benang #{id} tidak ada di cerita ini"}
+            return {"error": f"thread #{id} does not exist in this story"}
         THREADS.close(chat_id, mid, int(id), status, note)
         return {"closed": int(id), "status": status}
 
@@ -459,7 +459,7 @@ class ToolBox:
         speaker = self._holder(chat_id, kw.get("from") or kw.get("start") or "")
         holders = [h for h in self._holders(chat_id, to) if h != speaker]
         if not holders:
-            return {"error": "to kosong"}
+            return {"error": "to is empty"}
         st = self.world.state(chat_id, self.store.path_ids(chat_id))
         ids = KNOW.add(chat_id, mid, holders, text, "fakta", "diberi tahu", speaker,
                        "benar" if truthful else "keliru", 0.5, st["time_text"])
@@ -468,10 +468,10 @@ class ToolBox:
     def t_canon_set(self, chat_id, mid, section, text):
         sid, _ = self._story(chat_id)
         if not sid:
-            return {"error": "chat ini tidak terhubung ke cerita"}
+            return {"error": "this chat is not linked to a story"}
         # logged on this branch (mid); a turn always has one, a side task passes the head
         self.stories.canon_set(sid, section, text, chat_id, message_id=mid or (self.store.chat(chat_id) or {}).get("head_id"))
-        return {"ok": True, "note": "Berlaku sekarang lewat catatan sistem; masuk prompt beku di epoch berikutnya."}
+        return {"ok": True, "note": "Applies now through the system note; enters the frozen prompt at the next epoch."}
 
     def t_card_read(self, chat_id, mid, name):
         _, cards = self._story(chat_id)
@@ -479,12 +479,12 @@ class ToolBox:
             names = [c["name"]] + list(c["data"].get("aliases") or [])
             if any(n and n.lower() == (name or "").lower() for n in names):
                 return self.cards.render(c, mode="all", limit=12000)
-        return {"error": f"tidak ada kartu bernama {name} di cerita ini"}
+        return {"error": f"no card named {name} in this story"}
 
     def t_card_update(self, chat_id, mid, card, field, value):
         sid, cards = self._story(chat_id)
         if not sid:
-            return {"error": "chat ini tidak terhubung ke cerita"}
+            return {"error": "this chat is not linked to a story"}
         pool = cards["character"] + [cards[r] for r in ("persona", "world", "scenario", "style", "gm") if cards.get(r)]
         target = None
         for c in pool:
@@ -493,16 +493,16 @@ class ToolBox:
                 target = c
                 break
         if not target:
-            return {"error": f"kartu '{card}' tidak dipakai cerita ini. Pilihan: {', '.join(c['name'] for c in pool)}"}
+            return {"error": f"card '{card}' is not used in this story. Options: {', '.join(c['name'] for c in pool)}"}
         keys = {f["key"] for f in self.cards.schema(target["type"])["fields"]}
         if not self.FIELD_KEY.match(str(field or "")) or (field not in keys and field not in target["data"]):
-            return {"error": f"field '{field}' tidak ada di skema {target['type']}. Field: {', '.join(sorted(keys))}"}
+            return {"error": f"field '{field}' is not in the {target['type']} schema. Fields: {', '.join(sorted(keys))}"}
         self.cards.set_field(target["id"], field, value)
         report = self._field_report(target["id"], field, value)
         if report.get("error"):
             return {"card_id": target["id"], **report}
         shown = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
-        self.stories.pending(sid, chat_id, f"Kartu {target['name']} · {field}: {shown[:600]}")
+        self.stories.pending(sid, chat_id, f"Card {target['name']} · {field}: {shown[:600]}")
         return {"card_id": target["id"], "version": self.cards.get(target["id"])["version"], "ok": True, **report}
 
     def _field_report(self, card_id, field, value):
@@ -510,15 +510,15 @@ class ToolBox:
         f = next((x for x in self.cards.schema(card["type"])["fields"] if x["key"] == field), None)
         stored = card["data"].get(field)
         if f and f.get("type") == "datetime" and stored and not TXT.parse_datetime(stored):
-            return {"error": f"'{field}' tidak terbaca sebagai tanggal. Tulis YYYY-MM-DD HH:MM, misalnya 1916-07-01 06:30."}
+            return {"error": f"'{field}' cannot be read as a date. Write YYYY-MM-DD HH:MM, for example 1916-07-01 06:30."}
         if f and f.get("type") == "select" and stored and stored not in (f.get("options") or []):
-            return {"note": f"'{stored}' bukan pilihan {field}. Pilihan: {', '.join(f.get('options') or [])}."}
+            return {"note": f"'{stored}' is not an option of {field}. Options: {', '.join(f.get('options') or [])}."}
         if not f or f.get("type") != "table":
             return {}
         rows = card["data"].get(field) or []
         if value not in (None, "", [], {}) and not rows:
-            return {"error": f"Tabel '{field}' kosong setelah dibaca. Kirim array of array sesuai kolom "
-                             f"{f.get('columns')}, satu array per baris."}
+            return {"error": f"Table '{field}' is empty after reading. Send an array of arrays matching the columns "
+                             f"{f.get('columns')}, one array per row."}
         return {"rows": len(rows), "columns": f.get("columns"), "first_row": rows[0] if rows else None}
 
     # ---------- studio ----------
@@ -530,17 +530,17 @@ class ToolBox:
 
     def t_card_draft_update(self, chat_id, mid, type, field, value, card_id=None):
         if type not in Cards.TYPE_ORDER:
-            return {"error": f"jenis kartu '{type}' tidak ada. Pilihan: {', '.join(Cards.TYPE_ORDER)}"}
+            return {"error": f"card type '{type}' does not exist. Options: {', '.join(Cards.TYPE_ORDER)}"}
         if not self.FIELD_KEY.match(str(field or "")):
-            return {"error": "nama field hanya huruf, angka, _ atau - (lihat skema)"}
+            return {"error": "a field name has only letters, digits, _ or - (see the schema)"}
         drafts, st = self._drafts(chat_id)
         if card_id:
             card = self.cards.get(int(card_id))
             if not card:
-                return {"error": f"kartu #{card_id} tidak ada"}
+                return {"error": f"card #{card_id} does not exist"}
             if card["type"] != type:
-                return {"error": f"kartu #{card_id} ({card['name']}) bertipe {card['type']}, bukan {type}. "
-                                 f"Tanpa card_id, card_draft_update membuat kartu {type} baru."}
+                return {"error": f"card #{card_id} ({card['name']}) is of type {card['type']}, not {type}. "
+                                 f"Without card_id, card_draft_update makes a new {type} card."}
             cid = self.cards.set_field(int(card_id), field, value)
             ids = drafts.get(type)
             ids = ids if isinstance(ids, list) else [ids] if ids else []
@@ -564,22 +564,22 @@ class ToolBox:
         report = self._field_report(cid, field, value)
         card = self.cards.get(cid)
         if not card["data"].get("name") and not card["data"].get("title"):
-            report["note"] = "Kartu ini belum punya nama: isi field name (title untuk skenario)."
+            report["note"] = "This card has no name yet: fill in the field name (title for a scenario)."
         return {"card_id": cid, "name": card["name"], "field": field,
                 **({"ok": True} if not report.get("error") else {}), **report}
 
     def t_lore_add(self, chat_id, mid, title, text, keys="", kind="istilah", core=False, world_card_id=None):
         wid = int(world_card_id) if world_card_id else self._world_id(chat_id)
         if not wid:
-            return {"error": "buat kartu dunia dulu (card_draft_update type=world)"}
+            return {"error": "make a world card first (card_draft_update type=world)"}
         return {"saved": self.cards.lore_save(wid, title, text, keys, kind, bool(core))}
 
     def t_timeline_add(self, chat_id, mid, at, title, text="", world_card_id=None):
         wid = int(world_card_id) if world_card_id else self._world_id(chat_id)
         if not wid:
-            return {"error": "buat kartu dunia dulu (card_draft_update type=world)"}
+            return {"error": "make a world card first (card_draft_update type=world)"}
         if not World.parse_time(at):
-            return {"error": "format waktu harus YYYY-MM-DD HH:MM"}
+            return {"error": "the time must be in the format YYYY-MM-DD HH:MM"}
         return {"saved": self.cards.timeline_save(wid, at, title, text)}
 
 
