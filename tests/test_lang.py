@@ -4,7 +4,9 @@ import json
 from conftest import wait_idle
 
 
-def _german_story(nb, engine, skill=55):
+def _german_story(nb, engine, skill=55, game=False):
+    """A German-learning story. Game mode (on by default for such stories) stays off unless asked: these tests pin the
+    prompt as it is without it."""
     C = nb["CARDS"]
     world = C.save(None, "world", {"name": "Berlin", "realworld": "tidak"})
     sc = C.save(None, "scenario", {"title": "Kurs", "start_time": "2026-09-01 09:00", "start_location": "Kelas",
@@ -13,8 +15,10 @@ def _german_story(nb, engine, skill=55):
     weber = C.save(None, "character", {"name": "Frau Weber", "aliases": ["Weber"]})
     style = C.save(None, "style", {"narration_lang": "English", "target_lang": "de", "paragraphs": "1-2", "sentences": "2-4"})
     gm = C.save(None, "gm", {"format": "prosa"})
-    return engine.start_story({"world": world, "scenario": sc, "persona": persona, "character": [weber], "gm": gm,
+    chat = engine.start_story({"world": world, "scenario": sc, "persona": persona, "character": [weber], "gm": gm,
                                "style": style})
+    nb["STORE"].chat_settings(chat, learn_game=bool(game))
+    return chat
 
 
 def test_compaction_counts_the_room_for_the_reply(engine, nb, monkeypatch):

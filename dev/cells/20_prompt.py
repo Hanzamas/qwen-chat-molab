@@ -23,6 +23,14 @@ FOREIGN_LINE = ("- {label} lines: the whole sentence in quotes, then its {narr} 
                 "it. The translation is spoken {narr}, natural and in the same tone, never word for word.{extra}\n")
 FOREIGN_EXTRA = {"de": " German the way it is spoken: particles like doch, mal, halt, ja, ne?, short forms like hab's and "
                        "gibt's, and regional color where a character has it."}
+# Game mode (chat setting learn_game): the reader at the screen is learning the target language, and the note of each
+# turn sizes that language for them (Reader). The marker tells a frozen prompt made with game mode from one made without.
+GAME_MARK = "follows the reader's level"
+GAME_FOREIGN = (" The note for each turn sets how many {label} lines there are and how long and simple they are (it "
+                + GAME_MARK + "); whatever a character says beyond that is written in {narr}.")
+GAME_MIXED = "The player may write in {langs} or a mix; characters understand and answer normally."
+GAME_RECAST = ("When the player's {label} has a mistake, the character who answers repeats the correct form naturally once "
+               "in their reply (a recast), without explaining grammar.")
 
 # Card text that fights the language block: shown as a warning, never changed (it is the user's own writing).
 CONFLICTS = (
@@ -96,6 +104,8 @@ class Prompt:
 
     def __init__(self, store, cards, stories, world, memory, llm):
         self.store, self.cards, self.stories, self.world, self.mem, self.llm = store, cards, stories, world, memory, llm
+        # game mode: fn(chat_id, ctx, path) -> lines for the note of a turn (the learning pack's phrases, quests, rewards)
+        self.game_hooks = []
 
     # ---------- context ----------
 
@@ -149,11 +159,24 @@ class Prompt:
     def system_text(self, chat_id):
         chat = self.store.chat(chat_id)
         snap = self.store.one("SELECT text, head_id FROM snapshots WHERE chat_id = ? AND epoch = ?", (chat_id, chat["epoch"]))
-        if snap is not None and (not snap["head_id"] or snap["head_id"] in self.store.visible_ids(chat_id)):
+        if snap is not None and (not snap["head_id"] or snap["head_id"] in self.store.visible_ids(chat_id)) \
+                and self._game_fits(chat, snap["text"]):
             return snap["text"]
         # None yet, or built on a branch that is no longer active (a swipe or regenerate after compaction): its story
         # book, chronicle and pinned moments belong to that branch. Built again from the active path, same epoch.
         return self._freeze(chat_id, chat)
+
+    def _game_fits(self, chat, text):
+        """The frozen prompt says what game mode needs exactly when game mode is on (switched, or on by default for a
+        story made before it): otherwise it is built again, same epoch."""
+        if (chat or {}).get("kind") not in ("rp", "group"):
+            return True
+        c = self.ctx(chat["id"])
+        code = Lang.code(c["cards"])
+        if not code or code == "en":
+            return True  # no foreign-language line in the block
+        line = GAME_FOREIGN.format(label=Lang.LABEL.get(code, code), narr=self.narration_lang(c) or "English")
+        return Reader.game_on(c) == (line in text)
 
     def _freeze(self, chat_id, chat):
         head = chat.get("head_id")
@@ -478,8 +501,9 @@ class Prompt:
     def voice_block(self, c):
         narr = self.narration_lang(c) or "English"
         code = Lang.code(c["cards"])
-        foreign = FOREIGN_LINE.format(label=Lang.LABEL.get(code, code), narr=narr, extra=FOREIGN_EXTRA.get(code, "")) \
-            if code and code != "en" else ""
+        label = Lang.LABEL.get(code, code)
+        extra = FOREIGN_EXTRA.get(code, "") + (GAME_FOREIGN.format(label=label, narr=narr) if Reader.game_on(c) else "")
+        foreign = FOREIGN_LINE.format(label=label, narr=narr, extra=extra) if code and code != "en" else ""
         return VOICE_BLOCK.format(narr=narr, foreign=foreign)
 
     def conflicts(self, c):
@@ -530,10 +554,27 @@ class Prompt:
         lv = Lang.of(c["cards"], st, self.world.start_time(c["cards"]))
         if lv:
             tr = narr or "the narration language"
-            lines.append(f"Every {lv['label']} sentence is written whole inside quotes and then ALWAYS translated into {tr} once, "
-                         f"in parentheses right after it, whatever the level. The player character's {lv['label']} level: "
-                         f"{lv['band']} ({lv['value']}/100). Other characters' {lv['label']} lines to them: sentences of "
-                         f"{lv['lo']}-{lv['hi']} words, {lv['desc']}; do not simplify below this level.")
+            game = Reader.game_on(c)
+            rd = Reader.get(self.store, lv["code"]) if game else None
+            rule = Reader.rule(rd["band"], lv["label"], tr, lv["code"]) if rd else ""
+            if rule:
+                # the reader is a beginner: the lines they see are sized for them, the character's level stays in the story
+                lines.append(f"Every {lv['label']} sentence is written whole inside quotes and then ALWAYS translated into "
+                             f"{tr} once, in parentheses right after it. The player character's {lv['label']} level is "
+                             f"{lv['band']} ({lv['value']}/100): it decides what they understand in the story. The reader at "
+                             f"the screen is learning {lv['label']} and is at {rd['band']}, so the {lv['label']} other "
+                             f"characters say is sized for the reader: {rule}")
+                lo, hi = Reader.SIZES[rd["band"]]
+                lv = {**lv, "lo": lo, "hi": hi, "reader_band": rd["band"]}
+            else:
+                lines.append(f"Every {lv['label']} sentence is written whole inside quotes and then ALWAYS translated into {tr} "
+                             f"once, in parentheses right after it, whatever the level. The player character's {lv['label']} "
+                             f"level: {lv['band']} ({lv['value']}/100). Other characters' {lv['label']} lines to them: "
+                             f"sentences of {lv['lo']}-{lv['hi']} words, {lv['desc']}; do not simplify below this level.")
+            if game:
+                langs = ["Indonesian", "English"] + ([lv["label"]] if lv["label"] not in ("Indonesian", "English") else [])
+                lines.append(GAME_MIXED.format(langs=", ".join(langs)))
+                lines.append(GAME_RECAST.format(label=lv["label"]))
         return lines, lv
 
     def status_json(self, fields, seen, now):
@@ -703,6 +744,12 @@ class Prompt:
         lines += lang_lines
         if lv:
             used["lang"] = lv
+        if self.game_hooks and Reader.game_on(c):
+            for fn in list(self.game_hooks):
+                try:
+                    lines += [x for x in (fn(chat_id, c, path) or []) if x]
+                except Exception:
+                    pass  # a learning extra never breaks a turn
         tgt = self.length_target(c) if length is None else (length or None)
         if tgt:
             total = tgt["paragraphs"] * (tgt["sent_lo"] + tgt["sent_hi"]) // 2

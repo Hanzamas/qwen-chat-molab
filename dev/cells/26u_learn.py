@@ -75,7 +75,8 @@ LEARN_BREAKDOWN = """Help a {level} learner of German read the German lines of a
 "gloss": "literal English", "gender": "m|f|n", "article": "der|die|das"}}],
 "en": [{{"text": "natural English piece", "chunk": 1}}], "id": [{{"text": "natural Indonesian piece", "chunk": 1}}]}}],
 "nouns": {{"Noun": "m|f|n"}},
-"words": [{{"lemma": "dictionary form", "en": "English meaning", "id": "Indonesian meaning", "example": "the sentence"}}]}}
+"words": [{{"lemma": "dictionary form", "en": "English meaning", "id": "Indonesian meaning", "example": "the sentence",
+"rarity": "common|uncommon|rare|epic"}}]}}
 "items": one per numbered sentence below, in order; "n" is the sentence's number. Break each sentence into chunks. "en"
 and "id" follow the natural word order of those languages; their chunk numbers start at 1 and point into the same
 item's "chunks", so the numbers show how the order moves. Every chunk appears in "en" and in "id". A chunk built around
@@ -83,7 +84,9 @@ a noun also has "gender" and "article" (the noun's dictionary article); leave bo
 "nouns": every German noun in the sentences, written exactly as it appears there, with its gender.
 "words": up to {max_words} words from these sentences that a {level} learner may not know yet. Skip the most basic ones
 (ich, und, sein, haben, gut, ja). "lemma" is the dictionary form: nouns with their article ("der Tisch"), verbs in the
-infinitive. "example" is the numbered sentence the word comes from, copied exactly. {id_style}
+infinitive. "example" is the numbered sentence the word comes from, copied exactly. "rarity": "common" (among the
+~500 most used German words), "uncommon" (~2000), "rare" (beyond that), "epic" (an idiom, slang, or a particle used the
+way speakers do). {id_style}
 Sentences:
 {sents}"""
 
@@ -100,7 +103,7 @@ class LearnError(RuntimeError):
     """A learning task failed in a way the reader is told as it is (not as "nothing to practice with")."""
 
 
-class Learner:
+class Learner(GameMixin):
     """The trilingual learning pack: the reader is Indonesian and learns German and English from the story.
     On request: corrections of the player's foreign lines, help writing a line, one sentence for every subject, a
     translation challenge from the story, a short daily session, and skill points. In the background (newest replies of
@@ -108,6 +111,7 @@ class Learner:
     Translator.word_order reads), the German nouns with their gender, new German words for the deck, and the hard
     English words of the narration."""
 
+    Error = LearnError
     SYSTEM = ("You are a careful language teacher for an Indonesian reader who learns German and English from a story. "
               "Answer only with JSON.")
     AUTO_DEPTH = 3  # how many of the newest replies are studied without being asked
@@ -119,7 +123,8 @@ class Learner:
     SKILL_SEED = {"en": 50}  # the reader already follows English narration; others start at Lang.DEFAULT_BASE
     SUBJECTS = ("ich", "du", "er", "sie (she)", "es", "wir", "ihr", "sie (they)", "Sie")
     KINDS = ("word", "sentence", "mistake")
-    LEVEL_NOTES = {"A1": "very short, everyday words, present tense (3-6 words)",
+    LEVEL_NOTES = {"A0": "single words and fixed everyday phrases (1-4 words)",
+                   "A1": "very short, everyday words, present tense (3-6 words)",
                    "A2": "short simple sentences with common words (5-10 words)",
                    "B1": "everyday sentences that may join two ideas with because, when or that (8-15 words)",
                    "B2": "fluent, natural sentences with some idioms (12-25 words)",
@@ -138,6 +143,7 @@ class Learner:
         self._seen = None  # (chat, head, rev) last looked at for work
         self._tries = {}   # (root, text hash) -> failed attempts; a reply is given up after two
         self._recent = []  # lines the last challenges used, not offered again soon
+        self._game_init()
         engine.player_hooks.append(self.on_player_message)
         if os.environ.get("QCHAT_IDLE", "1") != "0":  # same switch as the engine's idle loop (tests run without it)
             threading.Thread(target=self._loop, daemon=True).start()
@@ -145,6 +151,7 @@ class Learner:
     def retire(self):
         self.dead = True
         self.halt.set()
+        self._game_retire()
 
     # ---------- text ----------
 
@@ -314,7 +321,9 @@ class Learner:
 
     def level(self, chat_id, lang, c=None):
         """The reader's level in a language: the story's level when it is the story's target language, else the one
-        the skill points give."""
+        the skill points give. In game mode: the reader's own band (Reader), not their story character's."""
+        if chat_id and self.game_on(chat_id, c):
+            return self.reader(lang)["band"]
         v = self._story_value(chat_id, lang, c)
         if v is not None:
             return Lang.band(v)[1]
@@ -337,13 +346,15 @@ class Learner:
 
     def skills(self, chat_id=None):
         """{lang: {listen, speak, read, write (0-100), level}}, global (not per chat). A language starts at the story's
-        level for it when there is one."""
+        level for it when there is one. In a game-mode chat "level" is the reader's own band (the game's level)."""
         out = {}
+        game = bool(chat_id) and self.game_on(chat_id)
         for code, row in self._skills_raw(chat_id).items():
             if not isinstance(row, dict):
                 continue
             vals = {k: int(round(max(0.0, min(100.0, float(row.get(k) or 0))))) for k in self.SKILLS}
-            out[code] = {**vals, "level": Lang.band(sum(vals.values()) / len(vals))[1]}
+            out[code] = {**vals, "level": Reader.get(self.store, code)["band"] if game
+                         else Lang.band(sum(vals.values()) / len(vals))[1]}
         return out
 
     def skill_add(self, lang, skill, points, chat_id=None):
@@ -364,9 +375,16 @@ class Learner:
     # ---------- corrections ----------
 
     def on_player_message(self, chat_id, uid, text):
-        """Engine hook: a player message in a story. Its German or English is checked in a thread of its own."""
+        """Engine hook: a player message in a story. Its German or English is checked in a thread of its own. In game
+        mode the reader's own words count first (no model call), and quests are judged after the reply."""
         chat = self.store.chat(chat_id)
-        if self.dead or not chat or not (chat.get("settings") or {}).get("learn_correct", True):
+        if self.dead or not chat:
+            return
+        try:
+            self._game_player(chat_id, uid)
+        except Exception:
+            pass  # the game never stops a turn
+        if not (chat.get("settings") or {}).get("learn_correct", True):
             return
         if not self.foreign_part(text)[0]:
             return
@@ -466,10 +484,7 @@ class Learner:
             return None
         stop = stop or self.halt
         c = self.prompt.ctx(chat_id)
-        names = " and ".join(Lang.LABEL.get(x, x) for x in langs)
-        prompt = LEARN_CORRECT.format(level=self.level(chat_id, lang, c), lang=Lang.LABEL[lang], langs=names, text=original,
-                                      tr_rule='always "" (empty).' if lang == "en" else 'the English of "natural".',
-                                      id_style=LEARN_ID_STYLE)
+        prompt = self._correct_prompt(chat_id, lang, langs, original, c)
         got = self._ask_json(c, prompt, 1500 + len(original) // 2, stop, temperature=0.2)
         if self.dead or stop.is_set():
             return None  # cancelled, not failed: done again later
@@ -486,8 +501,28 @@ class Learner:
         self.skill_add(lang, "write", 2 if data["ok"] else 1, chat_id)
         if not data["ok"]:
             self.engine.vocab_add(original[:500], data["corrected"], "; ".join(data["why"]), data["natural"], lang, "mistake")
+        try:
+            if data["ok"] and self.game_on(chat_id, c) and Lang.code(c["cards"]) == lang \
+                    and self.own_words(typed, lang, (m.get("meta") or {}).get("inserted") or []):
+                self._gain(chat_id, lang, self.OK_XP, "right first time")
+        except Exception:
+            pass
         self.engine.emit("history", chat_id)
         return data
+
+    def _correct_prompt(self, chat_id, lang, langs, text, c):
+        names = " and ".join(Lang.LABEL.get(x, x) for x in langs)
+        return LEARN_CORRECT.format(level=self.level(chat_id, lang, c), lang=Lang.LABEL[lang], langs=names, text=text,
+                                    tr_rule='always "" (empty).' if lang == "en" else 'the English of "natural".',
+                                    id_style=LEARN_ID_STYLE)
+
+    def _check_text(self, chat_id, lang, text, stop=None):
+        """The correction shape for a text that is no stored message (a boss reply), or None. Nothing is stored."""
+        lang = lang if lang in Lang.LABEL else "de"
+        c = self._ctx(chat_id)
+        got = self._ask_json(c, self._correct_prompt(chat_id, lang, [lang], text, c), 1500 + len(text) // 2,
+                             stop or self.halt, temperature=0.2)
+        return self._correction(lang, text, got)
 
     # ---------- writing help, subjects, cards ----------
 
@@ -727,10 +762,14 @@ class Learner:
             return
         try:
             job = self._next_auto()
-            if not job or e.busy:
+            if e.busy:
                 return
-            with LLM_CLIENT.lane(LLM.BACKGROUND):
-                self.study(*job, stop=e.bg_cancel)
+            if job:
+                with LLM_CLIENT.lane(LLM.BACKGROUND):
+                    self.study(*job, stop=e.bg_cancel)
+            elif self._rarity_due():  # game mode: old word cards get a rarity, a batch at a time
+                with LLM_CLIENT.lane(LLM.BACKGROUND):
+                    self.fill_rarity(stop=e.bg_cancel)
         finally:
             e.end_bg()
 
@@ -768,7 +807,7 @@ class Learner:
                 nouns, words = got
                 changed = self._save_part(root, "de", h, nouns=nouns) or changed
                 if chat["settings"].get("learn_vocab", True):
-                    self._add_words(chat, words)
+                    self._add_words(chat, words, game=self.game_on(chat_id, c))
         if "en" in parts and not stop.is_set():
             hard = self._hard_words(c, self.english_text(content, assume), stop)
             if hard is None:
@@ -788,9 +827,10 @@ class Learner:
         except (TypeError, ValueError):
             return self.NEW_CAP
 
-    def _add_words(self, chat, words):
+    def _add_words(self, chat, words, game=False):
         """New words of a reply as cards, within the day's cap: every new card is due at once, so a long reading
-        session would otherwise bury the reader in reviews."""
+        session would otherwise bury the reader in reviews. Each keeps its rarity; in game mode a rare or epic one is
+        celebrated."""
         day = time.strftime("%Y-%m-%d")
         with self.store.lock:
             row = self.store.meta_get("learn_new_day") or {}
@@ -800,8 +840,10 @@ class Learner:
             if added >= room:
                 break
             if not self._known(w["lemma"]) and self.engine.vocab_add(w["lemma"], w["id"], w["en"], w["example"], "de",
-                                                                       "word"):
+                                                                       "word", w.get("rarity") or ""):
                 added += 1
+                if game:
+                    self._new_word(chat["id"], w["lemma"], w.get("rarity") or "")
         if added:
             with self.store.lock:
                 row = self.store.meta_get("learn_new_day") or {}
@@ -847,8 +889,9 @@ class Learner:
                     head = lemma.split()[-1].lower()
                     ex = next((s for s in part if head[:4] in s.lower()), part[0])
                 if len(words) < self.MAX_WORDS and lemma.lower() not in {x["lemma"].lower() for x in words}:
+                    rarity = str(w.get("rarity") or "").strip().lower()
                     words.append({"lemma": lemma, "en": str(w.get("en") or "").strip(), "id": str(w.get("id") or "").strip(),
-                                  "example": ex})
+                                  "example": ex, "rarity": rarity if rarity in self.RARITIES else ""})
         if not made:
             return None
         for s, data in made.items():

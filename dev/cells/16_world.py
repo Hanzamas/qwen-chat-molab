@@ -551,5 +551,97 @@ class Lang:
         world.add_event(chat_id, mid, "player", cls.XP_FIELD, round(cur + points, 2), "set", reason)
 
 
+class Reader:
+    """The READER's level per language: the person at the screen, not their story character (Lang is the character's
+    level and still decides what the character understands). Global, not per story: meta learn_reader =
+    {lang: {"value": 0-100, "set_at": ts, "earned": points from play, "history": [[ts, value, reason], ...]}}.
+    In game mode (chat setting learn_game) the reader's band sizes the target-language lines the story writes."""
+
+    KEY = "learn_reader"
+    # (up to this value, band, friendly name)
+    BANDS = [(10, "A0", "Starter"), (25, "A1", "Beginner"), (45, "A2", "Explorer"), (65, "B1", "Talker"),
+             (85, "B2", "Storyteller"), (100, "C1", "Native-like")]
+    DEFAULT = {"en": 55.0}  # the reader already follows English narration
+    BASE = 5.0              # any other language starts at A0
+    # words per target-language line the reader is shown, by band (B1 and up: the character's level, as without game mode)
+    SIZES = {"A0": (1, 4), "A1": (3, 6), "A2": (5, 10)}
+    EXAMPLES = {"de": '"Hallo!", "Danke!", "Ja, klar.", "Komm!", "Alles gut?", "Keine Ahnung."',
+                "en": '"Hi!", "Thanks!", "Yeah, sure.", "Come on!", "You okay?", "No idea."'}
+
+    @staticmethod
+    def game_on(c):
+        """Game mode for a chat context (Prompt.ctx): the chat setting learn_game, by default on for stories whose
+        Style has a target language."""
+        s = (c or {}).get("settings") or {}
+        if s.get("learn_game") is not None:
+            return bool(s.get("learn_game"))
+        return (c or {}).get("kind") in ("rp", "group") and bool(Lang.code((c or {}).get("cards")))
+
+    @classmethod
+    def default(cls, lang):
+        return cls.DEFAULT.get(lang, cls.BASE)
+
+    @classmethod
+    def band(cls, value):
+        """(band, index, value where the band starts, value where it ends)."""
+        lo = 0.0
+        for i, (hi, name, _) in enumerate(cls.BANDS):
+            if value <= hi or i == len(cls.BANDS) - 1:
+                return name, i, lo, float(hi)
+            lo = float(hi)
+
+    @classmethod
+    def order(cls, band):
+        return next((i for i, b in enumerate(cls.BANDS) if b[1] == band), -1)
+
+    @classmethod
+    def start_of(cls, band):
+        """The lowest value inside a band."""
+        i = cls.order(band)
+        return 0.0 if i <= 0 else round(cls.BANDS[i - 1][0] + 0.1, 1)
+
+    @classmethod
+    def raw(cls, store):
+        data = store.meta_get(cls.KEY) or {}
+        return data if isinstance(data, dict) else {}
+
+    @classmethod
+    def value(cls, store, lang):
+        row = cls.raw(store).get(lang)
+        try:
+            return max(0.0, min(100.0, float(row["value"]))) if isinstance(row, dict) else cls.default(lang)
+        except (KeyError, TypeError, ValueError):
+            return cls.default(lang)
+
+    @classmethod
+    def info(cls, lang, value):
+        name, i, lo, hi = cls.band(value)
+        nxt = cls.BANDS[i + 1][1] if i + 1 < len(cls.BANDS) else None
+        progress = 1.0 if not nxt else max(0.0, min(1.0, (value - lo) / max(1e-9, hi - lo)))
+        return {"lang": lang, "value": round(value, 2), "band": name, "next_band": nxt, "progress": round(progress, 3),
+                "label": f"{name} {cls.BANDS[i][2]}"}
+
+    @classmethod
+    def get(cls, store, lang):
+        """{"lang", "value", "band", "next_band", "progress" (0..1 within the band), "label"}."""
+        return cls.info(lang, cls.value(store, lang))
+
+    @classmethod
+    def rule(cls, band, label, narr, code):
+        """How the story sizes the target-language lines for a reader at this band ("" from B1 up)."""
+        ex = cls.EXAMPLES.get(code, "")
+        if band == "A0":
+            return (f"at most 2-3 short {label} phrases in this reply, 1-4 words each, only the most common words and "
+                    f"fixed expressions (greetings, thanks, yes/no{', ' + ex if ex else ''}). Everything else the "
+                    f"characters say is written in {narr}.")
+        if band == "A1":
+            return (f"3-5 {label} lines in this reply, 3-6 words each, present tense, everyday words. Everything else the "
+                    f"characters say is written in {narr}.")
+        if band == "A2":
+            return (f"most short lines in {label}, 5-10 words each, everyday words; longer speeches are written in "
+                    f"{narr}.")
+        return ""
+
+
 RELATIONS = Relations(STORE)
 WORLD = World(STORE, CARDS, STORIES)

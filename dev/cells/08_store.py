@@ -140,7 +140,7 @@ CREATE TABLE IF NOT EXISTS vocab (
     id INTEGER PRIMARY KEY, term TEXT NOT NULL, lang TEXT NOT NULL DEFAULT '', translation TEXT NOT NULL DEFAULT '',
     note TEXT NOT NULL DEFAULT '', example TEXT NOT NULL DEFAULT '', due REAL NOT NULL, interval REAL NOT NULL DEFAULT 0,
     ease REAL NOT NULL DEFAULT 2.5, reps INTEGER NOT NULL DEFAULT 0, created REAL NOT NULL,
-    kind TEXT NOT NULL DEFAULT 'word'
+    kind TEXT NOT NULL DEFAULT 'word', rarity TEXT NOT NULL DEFAULT ''
 );
 """
 
@@ -155,6 +155,7 @@ _COLUMNS_V2 = [
     ("lore_entries", "known_to", "TEXT NOT NULL DEFAULT ''"),  # empty: common knowledge; else who knows this lore
     ("pending_changes", "message_id", "INTEGER"),  # a change made by a turn waits only on that turn's branch
     ("vocab", "kind", "TEXT NOT NULL DEFAULT 'word'"),  # word | sentence | mistake (older cards are words)
+    ("vocab", "rarity", "TEXT NOT NULL DEFAULT ''"),  # word cards: common | uncommon | rare | epic ('' = not known yet)
 ]
 # Columns added to tables of _SCHEMA_V2 (added after that schema ran).
 _COLUMNS_V3 = [

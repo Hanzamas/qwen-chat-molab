@@ -414,7 +414,9 @@ class Engine(EngineView):
 
     # ---------- sending ----------
 
-    def send(self, chat_id, text, files=None, kind=None):
+    def send(self, chat_id, text, files=None, kind=None, inserted=None):
+        """inserted: text the reader put in from suggestions or phrase chips (kept in the message's meta; the learning
+        pack does not count those words as the reader's own)."""
         parsed = TXT.parse_input(text)
         if not chat_id or not self.store.chat(chat_id):
             chat_id = self.new_chat(kind or "chat", (text or "New chat")[:60])
@@ -425,7 +427,8 @@ class Engine(EngineView):
         m = re.match(r"^\s*ubah\s*:\s*(.+)$", parsed.get("text", ""), re.S | re.I)
         if parsed["kind"] == "ooc" and m and (self.store.chat(chat_id) or {}).get("kind") in ("rp", "group"):
             return self.slash(chat_id, "studio", m.group(1).strip())
-        return self.run(self._send, chat_id, parsed, files or [], queue_text=text)
+        ins = [re.sub(r"\s+", " ", str(x)).strip()[:500] for x in (inserted or []) if isinstance(x, str) and x.strip()][:20]
+        return self.run(self._send, chat_id, parsed, files or [], ins, queue_text=text)
 
     def slash(self, chat_id, cmd, arg):
         head = (self.store.chat(chat_id) or {}).get("head_id")
@@ -454,13 +457,15 @@ class Engine(EngineView):
             self.run(self._fact_check, chat_id, head, True)
         return chat_id
 
-    def _send(self, chat_id, parsed, files):
+    def _send(self, chat_id, parsed, files, inserted=None):
         blocks, media, notes = Files.process(files)
         text = parsed["text"]
         full = "\n\n".join([text] + blocks).strip()
         chat = self.store.chat(chat_id)
         meta = {"typed": text, "notes": notes,
                 "attachments": [{"name": a["name"], "kind": a["kind"]} for a in media]}
+        if inserted:
+            meta["inserted"] = list(inserted)
         mention = re.match(r"^@(\S+)\s", text or "")
         if mention and chat["kind"] == "group":
             self.store.chat_settings(chat_id, speaker=mention.group(1))
@@ -1116,9 +1121,10 @@ class Engine(EngineView):
             lines_ = TXT.dialogue_lines(full, lv["code"])
             if len(lines_) >= 2 and sum(n for n, _ in lines_) / len(lines_) < lv["lo"] * 0.8:
                 avg = sum(n for n, _ in lines_) / len(lines_)
-                flags.append({"kind": "lang_short", "text": f"{lv['label']} dialogue too short for {lv['band']} "
+                band = lv.get("reader_band") or lv["band"]  # game mode: sized for the reader, not the character
+                flags.append({"kind": "lang_short", "text": f"{lv['label']} dialogue too short for {band} "
                                                             f"(average {avg:.0f} words, target {lv['lo']}-{lv['hi']})."})
-                fixes.append(f"The previous turn's {lv['label']} lines were too short for level {lv['band']}: their "
+                fixes.append(f"The previous turn's {lv['label']} lines were too short for level {band}: their "
                              f"sentences must be {lv['lo']}-{lv['hi']} words.")
             missing = sum(1 for _, tr in lines_ if not tr)
             if missing:
@@ -2180,13 +2186,15 @@ class Engine(EngineView):
         self.store.side_log("learn", {"text": text, "lang": lang, **data}, chat_id)
         self.emit("learn", {"text": text, "lang": lang, **data})
 
-    def vocab_add(self, term, translation="", note="", example="", lang="", kind="word"):
-        """A card for the review deck (kind: word, sentence or mistake). False when the term is already there."""
+    def vocab_add(self, term, translation="", note="", example="", lang="", kind="word", rarity=""):
+        """A card for the review deck (kind: word, sentence or mistake). False when the term is already there.
+        rarity (word cards): common, uncommon, rare, epic, or "" (filled in later)."""
         now = time.time()
         if self.store.one("SELECT id FROM vocab WHERE lower(term) = lower(?)", (term,)):
             return False
-        self.store.x("INSERT INTO vocab (term, lang, translation, note, example, due, created, kind) "
-                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (term, lang, translation, note, example, now, now, kind))
+        self.store.x("INSERT INTO vocab (term, lang, translation, note, example, due, created, kind, rarity) "
+                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", (term, lang, translation, note, example, now, now, kind,
+                                                            str(rarity or "")))
         return True
 
     def vocab_due(self, limit=20):
