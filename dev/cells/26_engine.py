@@ -949,6 +949,12 @@ class Engine(EngineView):
                 flags.append({"kind": "lang_untranslated", "text": f"{missing} {lv['label']} sentence(s) without a translation."})
                 fixes.append(f"The previous turn had {lv['label']} sentences without a translation: translate EVERY sentence.")
             self._lang_points(chat_id, mid, c, lv)
+        if expected == "en":
+            slop = SLOP.tells(full)
+            if slop:
+                flags.append({"kind": "slop", "text": "Machine-made prose: " + "; ".join(slop)})
+                fixes.append("The previous reply read machine-made (" + "; ".join(slop) + "). Write this one plainer and "
+                             "more varied, with none of those.")
         prev_fix = (self.store.chat(chat_id) or {}).get("settings", {}).get("lang_fix") or {}
         if fixes:
             self.store.chat_settings(chat_id, lang_fix={"text": " ".join(fixes), "left": 3})

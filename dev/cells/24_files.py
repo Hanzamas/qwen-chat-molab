@@ -118,6 +118,6 @@ class Files:
                         texts.append((name, t))
             except Exception as e:
                 notes.append(f"{name}: could not be read ({type(e).__name__}: {str(e)[:120]})")
-        blocks = [f"[Lampiran: {n}]\n```\n{t[:cls.MAX_TEXT]}\n```" + ("\n(dipotong)" if len(t) > cls.MAX_TEXT else "")
+        blocks = [f"[Attachment: {n}]\n```\n{t[:cls.MAX_TEXT]}\n```" + ("\n(cut)" if len(t) > cls.MAX_TEXT else "")
                   for n, t in texts]
         return blocks, media, notes

@@ -73,7 +73,7 @@ def test_cards(nb):
     C.set_field(cid, "age", "23")
     assert C.get(cid)["version"] == 2
     core = C.render(C.get(cid))
-    assert "Na, du?" in core and "rahasia" in core and "Hallo!" not in core
+    assert "Na, du?" in core and "secret" in core and "Hallo!" not in core
     assert "custom_field" in C.render(C.get(cid), mode="all")
     st = {"spec": "chara_card_v2", "data": {"name": "Brunner", "description": "Pemilik WG", "first_mes": "Guten Tag.",
                                             "character_book": {"entries": [{"keys": ["Kiez"], "content": "lingkungan"}]}}}

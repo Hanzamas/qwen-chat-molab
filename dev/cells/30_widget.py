@@ -95,7 +95,17 @@ class ChatApp:
         return {"id": chat["id"], "title": chat["title"], "kind": chat["kind"], "story_id": chat["story_id"],
                 "settings": {k: v for k, v in chat["settings"].items() if k not in ("studio", "avoid", "openers", "offered", "offscreen_sync")},
                 "system": chat["system"], "epoch": chat["epoch"],
-                "drafts": (chat["settings"].get("studio") or {}).get("drafts") or {}}
+                "drafts": (chat["settings"].get("studio") or {}).get("drafts") or {},
+                "conflicts": self._conflicts(chat)}
+
+    @staticmethod
+    def _conflicts(chat):
+        if chat["kind"] not in ("rp", "group"):
+            return []
+        try:
+            return [{"where": w, "what": t} for w, t in PROMPT.conflicts(PROMPT.ctx(chat["id"]))]
+        except Exception:
+            return []
 
     def story_info(self, chat):
         sid = chat.get("story_id")

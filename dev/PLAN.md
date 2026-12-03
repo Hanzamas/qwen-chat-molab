@@ -760,3 +760,22 @@ dicatat di bawah sebagai usulan.
 - [x] Pemanggilan alat yang Gemma tulis sebagai teks dalam formatnya sendiri (`[awalan:]nama{kunci:nilai}` dengan `<|"|>`)
       di-parse dan dijalankan seperti pemanggilan normal (hanya alat yang tersedia, argumen asing dibuang); gema hasil
       alat (`value:…`) dibuang tanpa dijalankan. Suhu Gemma tetap sesuai preset (batas 0,85 dibatalkan).
+
+### Bahasa natural, terjemahan hover, dan instruksi model berbahasa Inggris (selesai, belum dites di GPU)
+
+- [x] Semua instruksi ke model dalam bahasa Inggris (aturan RP, catatan tiap giliran, pemeriksa, ringkasan, Studio,
+      hasil alat). Parser membaca bentuk lama dan baru (catatan, ringkasan "## Inti"/"## Core", baris pending, penanda
+      pemeriksa), jadi data dan prompt beku lama tetap jalan.
+- [x] Blok "Language and voice" di paling atas prompt cerita: narasi bahasa novel dalam bahasa narasi, dialog bahasa
+      lisan/jalanan sesuai hubungan tokoh, terjemahan lisan yang natural, Jerman lisan (doch, mal, halt), larangan tanda
+      tulisan AI. Mengalahkan instruksi kartu yang bertentangan; instruksi itu ditampilkan sebagai peringatan di tab
+      Story (tidak diubah).
+- [x] Pemeriksa tanda tulisan AI di narasi Inggris (kata dan frasa usang, "not X but Y", em dash, rentetan fragmen,
+      daftar tiga, panjang kalimat seragam): balasan diberi tanda dan 3 giliran berikutnya diingatkan. Daftar diadaptasi
+      dari avoid-ai-writing, humanizer, stop-slop, antislop (semua MIT).
+- [x] Terjemahan Jerman → Inggris tampil saat hover/tap (bisa dimatikan). Versi Indonesia per paragraf (narasi bahasa
+      novel, dialog bahasa jalanan, register per tokoh) dibuat di latar untuk balasan terbaru, atau saat paragraf
+      ditunjuk / tombol terjemahan ditekan; yang masih kaku ditulis ulang sekali. Field Style "Indonesian translation
+      style". Pengaturan: di latar / saat diminta / mati.
+- [x] "Word order": potongan kalimat berwarna menurut fungsi, terjemahan harfiah, dan urutannya dalam bahasa Inggris
+      dan Indonesia natural; disimpan per kalimat.

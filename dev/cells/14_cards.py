@@ -338,7 +338,7 @@ class Cards:
             if f.get("section") != section:
                 section = f.get("section")
                 out.append(f"### {section}")
-            secret = " (rahasia tokoh ini: narator tahu, jangan diungkap tanpa sebab)" if f.get("visibility") == "secret" else ""
+            secret = " (this character's secret: the narrator knows it; do not reveal it without cause)" if f.get("visibility") == "secret" else ""
             out.append(f"- {f['label']}{secret}: {text}")
         known = {f["key"] for f in sch["fields"]}
         if mode != "core":

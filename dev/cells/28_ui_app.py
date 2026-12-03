@@ -802,7 +802,10 @@ function render({ model, el }) {
     if (!st.id) return c.kind === "studio" ? `<p class="qr-muted">This is Studio. The cards being built are in the right panel.</p>`
       : `<p class="qr-muted">This chat is not a story.</p><button class="qr-btn qr-primary" data-act="story-wizard">${icon("book")}Start a new story</button>`;
     const roles = get("boot").roles || [];
-    return `<section><h4>${esc(st.title)}</h4>${st.cards.map((x) => `<div class="qr-linkrow">${x.avatar ? `<img class="qr-avatar sm" src="data:image/png;base64,${x.avatar}" alt="">` : icon("card")}
+    const cf = (c.conflicts || []).length ? `<section class="qr-conflicts"><h4>${icon("warn")}Instructions that fight the language rules</h4>
+      <div class="qr-help">The model is told to follow the language rules, but these lines pull it the other way. Edit them for steadier output.</div>
+      ${c.conflicts.map((x) => `<div class="qr-fact">${icon("warn")}<div><b>${esc(x.where)}</b><br>${esc(x.what)}</div></div>`).join("")}</section>` : "";
+    return `${cf}<section><h4>${esc(st.title)}</h4>${st.cards.map((x) => `<div class="qr-linkrow">${x.avatar ? `<img class="qr-avatar sm" src="data:image/png;base64,${x.avatar}" alt="">` : icon("card")}
         <span class="qr-muted">${esc((get("boot").types || {})[x.role] || x.role)}</span><b>${esc(x.name)}</b>
         ${x.latest > x.version ? '<span class="qr-badge" title="Takes effect after Apply now or compaction">new version</span>' : ""}
         <button class="qr-icon qr-xs" data-act="open-card" data-id="${x.id}" title="Open">${icon("edit")}</button>

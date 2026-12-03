@@ -124,12 +124,14 @@ DEFAULT_SCHEMAS = {
            columns=["key", "nilai"]),
         _f("opening", "Opening scene", "Start", "longtext", visibility="ui"),
     ]},
-    "style": {"type": "style", "label": "Style", "version": 2, "fields": [
+    "style": {"type": "style", "label": "Style", "version": 3, "fields": [
         _f("pov", "Point of view", "Narration", "select",
            options=["orang kedua (kamu)", "orang pertama (aku)", "orang ketiga"]),
         _f("narration_lang", "Narration language", "Narration"),
         _f("dialogue_rule", "Dialogue and translation rule", "Narration", "longtext"),
         _f("target_lang", "Target language (learning mode)", "Narration", visibility="ui", help="Language code, for example de"),
+        _f("id_style", "Indonesian translation style", "Narration", visibility="ui",
+           help="How the Indonesian version on hover should sound, for example: Jakarta campus slang, gue/lo between friends"),
         _f("paragraphs", "Number of paragraphs", "Length", visibility="ui", help="A range, for example 5-10"),
         _f("sentences", "Sentences per paragraph", "Length", visibility="ui", help="A range, for example 5-10"),
         _f("sentence_style", "Sentence style", "Length", "longtext"),

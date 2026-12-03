@@ -68,3 +68,35 @@ def test_ai_tells_in_narration(nb):
     assert "staccato" in found
     assert tells("Lena pushes the worksheet across the desk and taps the second question with her pen. "
                  "You read it twice before the words settle, and by then she has already started on the first one.") == []
+
+
+def test_language_block_leads_the_prompt(engine, nb):
+    chat = _german_story(nb, engine)
+    text = nb["PROMPT"].system_text(chat)
+    assert text.startswith("# Language and voice") and text.index("# Language and voice") < text.index("You are the narrator")
+    assert "German lines: the whole sentence in quotes" in text and "doch, mal, halt" in text and "no em dashes" in text
+
+
+def test_card_text_that_fights_the_language_rules(engine, nb):
+    C = nb["CARDS"]
+    world = C.save(None, "world", {"name": "Kampus", "realworld": "tidak"})
+    sc = C.save(None, "scenario", {"title": "Hari pertama", "start_time": "2026-11-23 08:00", "opening": "Saal 2."})
+    persona = C.save(None, "persona", {"name": "Hanz"})
+    style = C.save(None, "style", {"narration_lang": "English", "rules": ["Tulis narasi dalam bahasa Indonesia natural.",
+                                                                          "[A] Status di awal, [C] Problems di akhir."]})
+    gm = C.save(None, "gm", {"format": "prosa"})
+    chat = engine.start_story({"world": world, "scenario": sc, "persona": persona, "character": [], "gm": gm, "style": style})
+    found = nb["PROMPT"].conflicts(nb["PROMPT"].ctx(chat))
+    assert ("Style card, field rules", "asks for Indonesian narration") in found
+    assert ("Style card, field rules", "asks for status, menu or world blocks inside the reply") in found
+
+
+def test_machine_made_prose_is_flagged_and_reminded(engine, nb, fake):
+    chat = _german_story(nb, engine)
+    fake["script"].append({"content": "The hall was a tapestry of whispers, palpable and heavy. It wasn't fear. It was something "
+                                      "older.\n\nFrau Weber waits by the board."})
+    engine.send(chat, "I wait.")
+    wait_idle(engine)
+    flags = [f for f in engine.display(chat)["items"][-1]["flags"] if f["kind"] == "slop"]
+    assert flags and "tapestry" in flags[0]["text"]
+    assert "machine-made" in nb["STORE"].chat(chat)["settings"]["lang_fix"]["text"]

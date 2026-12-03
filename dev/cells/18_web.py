@@ -241,7 +241,7 @@ class WebTools:
         limit = max(1000, min(int(max_chars), 60000))
         out = {"url": final_url, "status": status, "title": title, "text": text[:limit], "truncated": len(text) > limit}
         if shot:
-            out["screenshot"] = "terlampir sebagai gambar"
+            out["screenshot"] = "attached as an image"
         return json.dumps(out, ensure_ascii=False), shot
 
     @staticmethod
