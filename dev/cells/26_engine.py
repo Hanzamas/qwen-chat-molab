@@ -133,6 +133,7 @@ class Engine(EngineView):
         self.backfilled = False
         self.dead = False
         self.importing = False
+        self.player_hooks = []  # fn(chat_id, message_id, typed text) after each player message in a story
         # Re-running a cell makes a new Engine; the old one's idle loop and hooks must not keep working on the
         # same database next to it. The registry lives in sys.modules, which survives cell re-runs.
         reg = sys.modules.setdefault("_qchat_runtime", SimpleNamespace(engines=[]))
@@ -423,11 +424,20 @@ class Engine(EngineView):
         self.emit("history", chat_id)
         extra = []
         if chat["kind"] in ("rp", "group") and parsed["kind"] != "ooc":
+            self._player_wrote(chat_id, uid, text)
             extra += self._catch_up(chat_id, uid)
             if self.stop.is_set():
                 return
         pending = len(full) // 3 + 1500 * len(media)
         self._respond(chat_id, extra=extra, pending_estimate=pending)
+
+    def _player_wrote(self, chat_id, uid, text):
+        """A player message in a story: the hooks (the learning pack's corrections) look at it in their own threads."""
+        for fn in list(self.player_hooks):
+            try:
+                fn(chat_id, uid, text)
+            except Exception:
+                pass
 
     def _catch_up(self, chat_id, uid):
         """AFK: advance the world clock by the real time that passed (GM scale) and let the world act."""
@@ -549,8 +559,9 @@ class Engine(EngineView):
                     used_info = {**used_round, "no_time": no_time}
                     # keep the exact temporary block of this turn with the user message (later rounds resend it)
                     if used_round.get("note") and path and path[-1]["role"] == "user":
-                        um = path[-1]
-                        self.store.update_message(um["id"], meta={**um["meta"], "ephemeral": used_round["note"]})
+                        with self.store.lock:  # read again: a correction may have been stored on it meanwhile
+                            um = self.store.msg(path[-1]["id"]) or path[-1]
+                            self.store.update_message(um["id"], meta={**um["meta"], "ephemeral": used_round["note"]})
                 base_c, base_r = live["content"], live["reasoning"]
                 state = {"mid": None, "saved": 0.0, "checked": 0.0}
                 round_stop = threading.Event()
@@ -1522,10 +1533,12 @@ class Engine(EngineView):
         # keep what the attachments added: their text blocks after the typed text, and the images/videos
         tail = m["content"][len(typed):] if m["content"].startswith(typed) else ""
         media = [{k: a[k] for k in ("kind", "mime", "name", "data")} for a in self.store.attachments([mid]).get(mid, [])]
-        meta = {k: v for k, v in m["meta"].items() if k != "ephemeral"}
+        meta = {k: v for k, v in m["meta"].items() if k not in ("ephemeral", "correction")}
         meta["typed"] = text
-        self.store.add_message(chat_id, m["parent_id"], "user", text + tail, meta=meta, ooc=bool(m["ooc"]), media=media)
+        uid = self.store.add_message(chat_id, m["parent_id"], "user", text + tail, meta=meta, ooc=bool(m["ooc"]), media=media)
         self.emit("history", chat_id)
+        if (self.store.chat(chat_id) or {}).get("kind") in ("rp", "group") and not m["ooc"]:
+            self._player_wrote(chat_id, uid, text)
         self._respond(chat_id)
 
     def continue_msg(self, chat_id, mid):
@@ -1964,12 +1977,13 @@ class Engine(EngineView):
         self.store.side_log("learn", {"text": text, "lang": lang, **data}, chat_id)
         self.emit("learn", {"text": text, "lang": lang, **data})
 
-    def vocab_add(self, term, translation="", note="", example="", lang=""):
+    def vocab_add(self, term, translation="", note="", example="", lang="", kind="word"):
+        """A card for the review deck (kind: word, sentence or mistake). False when the term is already there."""
         now = time.time()
         if self.store.one("SELECT id FROM vocab WHERE lower(term) = lower(?)", (term,)):
             return False
-        self.store.x("INSERT INTO vocab (term, lang, translation, note, example, due, created) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                     (term, lang, translation, note, example, now, now))
+        self.store.x("INSERT INTO vocab (term, lang, translation, note, example, due, created, kind) "
+                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (term, lang, translation, note, example, now, now, kind))
         return True
 
     def vocab_due(self, limit=20):

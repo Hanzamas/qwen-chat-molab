@@ -36,6 +36,7 @@ class EngineView:
                               "ooc": bool(m["ooc"]), "pinned": bool(m["pinned"]), "time_skip": m["meta"].get("time_skip"),
                               "attachments": (a["names"].split("|") if a else []), "notes": m["meta"].get("notes") or [],
                               "has_note": bool(m["meta"].get("ephemeral")),
+                              "correction": m["meta"].get("correction"),  # the learning pack's check of foreign lines
                               "swipe": [sib.index(m["id"]) + 1 if m["id"] in sib else 1, max(1, len(sib))]})
             else:
                 if cur is None:
@@ -84,9 +85,14 @@ class EngineView:
         rows = {m["id"]: m for m in path}
         for it in items:  # an Indonesian version made for exactly this text (an edit or a reroll makes a new one)
             if it["kind"] == "bot":
-                tr = ((rows.get(it["root"]) or {}).get("meta") or {}).get("tr_id")
+                root_meta = (rows.get(it["root"]) or {}).get("meta") or {}
+                tr = root_meta.get("tr_id")
                 if tr and tr.get("h") == hashlib.sha1((it["content"] or "").encode("utf-8")).hexdigest()[:16]:
                     it["tr_id"] = tr["paras"]
+                # the learning pack's background work: German nouns with their gender, hard English words
+                for key in ("nouns", "hard"):
+                    if key in root_meta:
+                        it[key] = root_meta[key]
         limit = limit or self.DISPLAY_LIMIT
         return {"items": items[-limit:], "total": len(items), "chapters": sorted(
             ({"id": mid, "title": t, "n": pos[mid] + 1} for mid, t in chapters.items() if mid in pos), key=lambda x: x["n"])}

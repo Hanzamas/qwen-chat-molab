@@ -34,12 +34,14 @@ Return ONLY JSON {{"paras": [...]}} with exactly {n} items.
 WORD_ORDER = """Break this {lang} sentence into chunks for a learner and map them to natural English and to natural,
 casual Indonesian. Return ONLY JSON:
 {{"chunks": [{{"text": "chunk in {lang}", "role": "verb|subject|object|place|time|negation|connector|other",
-"gloss": "literal English"}}],
+"gloss": "literal English", "gender": "m|f|n", "article": "der|die|das"}}],
 "en": [{{"text": "natural English piece", "chunk": 1}}],
 "id": [{{"text": "natural Indonesian piece", "chunk": 1}}]}}
 Chunk numbers start at 1 and point into "chunks". "en" and "id" follow the natural word order of those languages, so the
 numbers show how the order moves. Every chunk appears in "en" and in "id" (one chunk may become two pieces with the same
 number; a piece that has no chunk of its own uses the number of the chunk it belongs to).
+A German chunk built around a noun also has "gender" (m, f or n) and "article" (the noun's dictionary article: der, die
+or das); leave both out for every other chunk.
 Sentence: {text}"""
 
 # Words that make Indonesian read translated: when a translation is full of them it is written again, once.
@@ -191,27 +193,42 @@ class Translator:
             fixed = [str(x).strip() for x in (fixed.get("paras") or []) if str(x).strip()]
             if len(fixed) == len(out):
                 out = fixed
-        m = self.store.msg(root)
-        if not m:
-            return False
-        self.store.update_message(root, meta={**(m.get("meta") or {}), "tr_id": {"h": self.digest(item["content"]), "paras": out}})
+        with self.store.lock:  # read and write at once: the learning pack writes into the same meta
+            m = self.store.msg(root)
+            if not m:
+                return False
+            self.store.update_message(root, meta={**(m.get("meta") or {}), "tr_id": {"h": self.digest(item["content"]),
+                                                                                       "paras": out}})
         self.engine.emit("history", chat_id)
         return True
 
-    def word_order(self, chat_id, text, lang_label="German", stop=None):
-        """Chunks of a foreign line with roles and a literal gloss, and their order in natural English and Indonesian.
-        Kept per sentence: asking again costs nothing."""
-        text = re.sub(r"\s+", " ", str(text or "")).strip()[:400]
-        if not text:
-            return None
-        key = "wo:" + self.digest(text)
-        cached = self.store.meta_get(key)
-        if cached:
-            return cached
-        c = self.prompt.ctx(chat_id)
-        got = self._ask_json(c, WORD_ORDER.format(lang=lang_label, text=text), 2500, stop or self.engine.stop, temperature=0.3)
-        chunks = [{"text": str(x.get("text", "")), "role": x.get("role") if x.get("role") in ROLES else "other",
-                   "gloss": str(x.get("gloss", ""))} for x in (got.get("chunks") or []) if isinstance(x, dict) and x.get("text")]
+    QUOTES_OPEN, QUOTES_CLOSE = "\"“„«", "\"”“»"
+
+    @classmethod
+    def wo_key(cls, text):
+        """(the sentence as kept, its cache key). Spaces and quote marks around the whole sentence do not count, so
+        the background breakdown and a click on the same line meet in one entry."""
+        text = re.sub(r"\s+", " ", str(text or "")).strip()
+        if len(text) > 2 and text[0] in cls.QUOTES_OPEN and text[-1] in cls.QUOTES_CLOSE:
+            text = text[1:-1].strip()
+        text = text[:400]
+        return text, "wo:" + cls.digest(text)
+
+    @staticmethod
+    def wo_parse(text, got):
+        """A breakdown from a model answer ({chunks, en, id}), checked; None when it has no chunks."""
+        chunks = []
+        for x in (got or {}).get("chunks") or []:
+            if not isinstance(x, dict) or not x.get("text"):
+                continue
+            ch = {"text": str(x.get("text", "")), "role": x.get("role") if x.get("role") in ROLES else "other",
+                  "gloss": str(x.get("gloss", ""))}
+            gender = str(x.get("gender") or "").strip().lower()[:1]
+            if gender in ("m", "f", "n"):  # a noun chunk: its gender and dictionary article
+                ch["gender"] = gender
+                art = str(x.get("article") or "").strip().lower()
+                ch["article"] = art if art in ("der", "die", "das") else {"m": "der", "f": "die", "n": "das"}[gender]
+            chunks.append(ch)
         if not chunks:
             return None
 
@@ -225,6 +242,21 @@ class Translator:
                 if 1 <= k <= len(chunks) and str(x.get("text", "")).strip():
                     out.append({"text": str(x["text"]), "chunk": k})
             return out
-        data = {"text": text, "chunks": chunks, "en": side("en"), "id": side("id")}
+        return {"text": text, "chunks": chunks, "en": side("en"), "id": side("id")}
+
+    def word_order(self, chat_id, text, lang_label="German", stop=None):
+        """Chunks of a foreign line with roles and a literal gloss, and their order in natural English and Indonesian.
+        Kept per sentence: asking again costs nothing (the background breakdown fills the same entries)."""
+        text, key = self.wo_key(text)
+        if not text:
+            return None
+        cached = self.store.meta_get(key)
+        if cached:
+            return cached
+        c = self.prompt.ctx(chat_id)
+        got = self._ask_json(c, WORD_ORDER.format(lang=lang_label, text=text), 2500, stop or self.engine.stop, temperature=0.3)
+        data = self.wo_parse(text, got)
+        if not data:
+            return None
         self.store.meta_set(key, data)
         return data

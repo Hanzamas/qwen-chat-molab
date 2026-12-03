@@ -37,6 +37,7 @@ class ChatApp:
         self.w = ChatWidget()
         self.engine = Engine(emit=self.on_event)
         self.tr = Translator(self.engine)
+        self.learner = Learner(self.engine, self.tr)
         self.limit = EngineView.DISPLAY_LIMIT
         self._live_t = 0.0
         self._cards_lock = threading.Lock()
@@ -49,6 +50,8 @@ class ChatApp:
             old.dead = True
             if getattr(old, "tr", None):
                 old.tr.dead = True
+            if getattr(old, "learner", None):
+                old.learner.retire()
             if old._after_import in STORE.import_hooks:
                 STORE.import_hooks.remove(old._after_import)
         reg.app = self
@@ -652,6 +655,54 @@ class ChatApp:
                 self._toast("Couldn't break this sentence down. Try again.", "warn")
         if cid:
             threading.Thread(target=job, daemon=True).start()
+
+    # learning pack (German and English, explained in Indonesian)
+    def _learn_job(self, kind, fn, fail):
+        """Run a learning task beside the widget (it asks the model); its result goes to the page as aux `kind`."""
+        def job():
+            try:
+                data = fn()
+            except Exception as e:
+                self._toast(f"{fail} ({type(e).__name__}: {e})", "warn")
+                return
+            if data:
+                self.w.aux = {"n": time.time(), "kind": kind, "data": data}
+            else:
+                self._toast(fail, "warn")
+        threading.Thread(target=job, daemon=True).start()
+
+    def c_help_write(self, text, lang=None):
+        cid = self._cur()
+        self._learn_job("help_write", lambda: self.learner.help_write(cid, text, lang), "Couldn't write that line. Try again.")
+
+    def c_switch_subject(self, text):
+        cid = self._cur()
+        self._learn_job("switch", lambda: self.learner.switch_subject(cid, text), "Couldn't switch the subject. Try again.")
+
+    def c_save_card(self, kind, term, translation="", note="", example="", lang=""):
+        ok = self.learner.save_card(self._cur(), kind, term, translation, note, example, lang)
+        short = term if len(term) <= 60 else term[:57] + "…"
+        self._toast(f"'{short}' {'added to your cards' if ok else 'is already in your cards'}.")
+
+    def c_challenge(self, lang="de"):
+        cid = self._cur()
+        self._learn_job("challenge", lambda: self.learner.challenge(cid, lang),
+                        "No story line to practice with yet. Play a few turns first.")
+
+    def c_challenge_check(self, answer, ref, lang, prompt_id=""):
+        cid = self._cur()
+        self._learn_job("challenge_result", lambda: self.learner.challenge_check(cid, answer, ref, lang, prompt_id),
+                        "Couldn't check the answer. Try again.")
+
+    def c_session(self):
+        cid = self._cur()
+        self._learn_job("session", lambda: self.learner.session(cid), "Couldn't put the session together. Try again.")
+
+    def c_skills(self):
+        self.w.aux = {"n": time.time(), "kind": "skills", "data": self.learner.skills(self._cur())}
+
+    def c_skill_add(self, lang, skill, points=1):
+        self.w.aux = {"n": time.time(), "kind": "skills", "data": self.learner.skill_add(lang, skill, points, self._cur())}
 
     # pamor
     def c_fame_suggest(self):
