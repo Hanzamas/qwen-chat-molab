@@ -258,8 +258,14 @@ class Prompt:
                     content = content[:1500] + f"\n[tool result trimmed; the original can be read with history_read #{pos[m['id']] + 1}]"
                 body = (self.media_parts(att) + [{"type": "text", "text": content}]) if att else content
                 out.append({"role": "tool", "tool_call_id": m["tool_call_id"], "content": body, "_id": m["id"]})
-        # A trailing assistant tool call without results (crash mid-turn) would break the template.
+        # A trailing assistant tool call without results would break the template: its calls never reach the server.
+        # The text written with them stays. A path cut at a reply that narrated and recorded in one round (the checks
+        # after a turn read up to that reply) still needs that narration; a call-only message (crash mid-turn) goes.
         while out and out[-1]["role"] == "assistant" and out[-1].get("tool_calls"):
+            last = out[-1]
+            if isinstance(last["content"], str) and last["content"].strip():
+                out[-1] = {k: v for k, v in last.items() if k != "tool_calls"}
+                break
             out.pop()
         return out
 

@@ -99,6 +99,10 @@ AFK_NOTE = ("The player is away (AFK). Characters in the same scene as the playe
             "time is very long.")
 
 
+class ContextFull(RuntimeError):
+    """The request cannot fit in the context window even after compaction; the message is the turn's error."""
+
+
 class AnyEvent:
     """Set when any of the given events is set: a stop for one request that the global Stop also ends."""
 
@@ -518,16 +522,18 @@ class Engine(EngineView):
     GARBLED = {"runaway": "text repeating itself", "leak": "tool calls written as text", "tools": "too many tool calls"}
 
     def _turn(self, chat_id, extra=None, pending_estimate=0, length_override=None, group_note=True, also=None,
-              seg_after=False, speaker=None, no_time=False, safe=False):
+              seg_after=False, speaker=None, no_time=False, safe=False, focus=None, think_off=False):
         """One reply. also: lines for every round of this turn, not stored (a group speaker, a correction).
-        seg_after: a group round's later speaker; its checks cover only its own part. Returns the error, if any."""
+        seg_after: a group round's later speaker; its checks cover only its own part. focus: the @Name a group turn
+        centres on, once taken from the chat settings (None: take it now). think_off: the second try after an empty
+        reply, with thinking off. Returns the error, if any."""
         if not self.servers.ready():
             raise RuntimeError("The model server is not READY yet. Click Start and wait for READY.")
         c = self.prompt.ctx(chat_id)
         tools = self.tools.specs(c)
         allowed = {t["function"]["name"] for t in tools}
         # The turn writes under its own head. Re-reading chats.head_id would follow the UI to another branch.
-        turn = {"head": (self.store.chat(chat_id) or {}).get("head_id"), "ooc": False}
+        turn = {"head": (self.store.chat(chat_id) or {}).get("head_id"), "ooc": False, "replies": []}
         seg = turn["head"] if seg_after else None
         start_head, extra_in, also_in = turn["head"], list(extra or []), list(also or [])  # for a rollback
         hm = self.store.msg(turn["head"]) if turn["head"] else None
@@ -550,6 +556,8 @@ class Engine(EngineView):
                 kw.setdefault("ooc", True)  # an OOC answer is never read back as narration
             mid = self.store.add_message(chat_id, turn["head"], role, *args, **kw)
             turn["head"] = mid
+            if role == "assistant":
+                turn["replies"].append(mid)
             return mid
 
         t0 = time.time()
@@ -557,7 +565,11 @@ class Engine(EngineView):
         usage, final_id, used_info = {}, None, {}
         extra = list(extra or [])
         if c["kind"] == "group" and group_note and not turn["ooc"]:
-            extra.append(self._group_note(chat_id, c))
+            if focus is None:  # taken once: a retry or a rewrite of this turn gets it passed along
+                focus = self._take_speaker(chat_id, c)
+            extra.append(self._group_note(c, focus))
+        # thinking off: the retry after an empty reply, as side tasks retry (same template switch, no reasoning effort)
+        kw_main = self.prompt.side_kwargs(c, retry=True) if think_off else self.prompt.kwargs(c)
         avoid = c["settings"].get("avoid") or []
         if avoid and not turn["ooc"]:
             extra.append("Avoid these phrases that keep coming back: " + "; ".join(f'"{p}"' for p in avoid[:8]))
@@ -568,40 +580,39 @@ class Engine(EngineView):
         if openers and not turn["ooc"]:
             extra.append("Vary how replies open. The last replies started with the same pattern as before ("
                          + ", ".join(f'"{o["text"]}…"' for o in openers[-3:]) + "). Start this turn a different way.")
-        error, state = None, None
+        error, state, acc = None, None, None
         seen_calls, fails_in_row = {}, 0
         garbled, prev_round = None, None
         sampling = self.prompt.sampling(c)
         if safe:  # the second try after a broken reply: calmer sampling, repetition discouraged
             sampling = {**sampling, "temperature": min(float(sampling.get("temperature") or 1.0), 0.7), "frequency_penalty": 0.4}
         try:
-            reserve = self._default_max_tokens(c)
-            used = self.compactor.maybe(chat_id, tools, self.tools, phase, last_used=self.last_used.get(chat_id, 0),
-                                        pending_estimate=pending_estimate, clear_cancel=not self.stop.is_set(), reserve=reserve)
-            if used:
-                self.last_used[chat_id] = used
-            self._compaction_note(chat_id)
-            phase("")
+            want = c["settings"].get("max_tokens") or self._default_max_tokens(c)
             _round = -1
             while True:
                 _round += 1
-                if _round:
-                    # Many rounds of tool results can fill the context: compact older history between rounds too.
-                    used = self.compactor.maybe(chat_id, tools, self.tools, phase, last_used=self.last_used.get(chat_id, 0),
-                                                clear_cancel=not self.stop.is_set(), reserve=reserve)
-                    if used:
-                        self.last_used[chat_id] = used
-                    phase("")
-                path = self.store.path(chat_id, head=turn["head"])
-                msgs, used_round = self.prompt.build(chat_id, path, extra=extra if _round == 0 else None, also=also,
-                                                     length=length_override)
-                if _round == 0:
-                    used_info = {**used_round, "no_time": no_time}
-                    # keep the exact temporary block of this turn with the user message (later rounds resend it)
-                    if used_round.get("note") and path and path[-1]["role"] == "user":
+
+                def build_round(_round=_round):
+                    path = self.store.path(chat_id, head=turn["head"])
+                    msgs, used_round = self.prompt.build(chat_id, path, extra=extra if _round == 0 else None, also=also,
+                                                         length=length_override)
+                    if _round == 0 and used_round.get("note") and path and path[-1]["role"] == "user":
+                        # keep the exact temporary block of this turn with the user message (later rounds resend it)
                         with self.store.lock:  # read again: a correction may have been stored on it meanwhile
                             um = self.store.msg(path[-1]["id"]) or path[-1]
                             self.store.update_message(um["id"], meta={**um["meta"], "ephemeral": used_round["note"]})
+                    return msgs, used_round
+
+                msgs, used_round = build_round()
+                # Round 0's note is new; later rounds resend the stored one, which the compactor's measure counts.
+                added = "\n\n".join(([used_round.get("note") or ""] if _round == 0 else []) + list(also or []))
+                # Many rounds of tool results can fill the context: every round is measured and compacted if needed.
+                msgs, max_tokens, rebuilt = self._fit(chat_id, c, tools, kw_main, msgs, build_round, want, phase, added,
+                                                      pending_estimate if _round == 0 else 0)
+                if rebuilt:
+                    msgs, used_round = rebuilt
+                if _round == 0:
+                    used_info = {**used_round, "no_time": no_time}
                 base_c, base_r = live["content"], live["reasoning"]
                 state = {"mid": None, "saved": 0.0, "checked": 0.0}
                 round_stop = threading.Event()
@@ -626,8 +637,7 @@ class Engine(EngineView):
 
                 # After many failed tool calls in a row the model must answer with what it has.
                 force_answer = fails_in_row >= 6
-                acc = self.llm.chat(msgs, tools=tools, kwargs=self.prompt.kwargs(c), sampling=sampling,
-                                    max_tokens=c["settings"].get("max_tokens") or self._default_max_tokens(c),
+                acc = self.llm.chat(msgs, tools=tools, kwargs=kw_main, sampling=sampling, max_tokens=max_tokens,
                                     on_delta=on_delta, stop=AnyEvent(self.stop, round_stop),
                                     tool_choice="none" if force_answer else None)
                 live["thinking"] = False
@@ -676,8 +686,14 @@ class Engine(EngineView):
                         content = clean  # leaked tool text around a whole narration: keep the narration
                     else:
                         garbled, calls = "leak", []
+                cap = None
                 if len(calls) > self.MAX_CALLS_ROUND or totals["tools"] + len(calls) > self.MAX_CALLS_TURN:
-                    garbled, calls = "tools", []
+                    if TXT.is_narration(content):
+                        # A finished narration with many recording calls (a big group scene) is a good reply: the
+                        # calls within the cap run, the rest get an error result (every call needs one).
+                        cap = max(0, min(self.MAX_CALLS_ROUND, self.MAX_CALLS_TURN - totals["tools"]))
+                    else:  # a flood of calls with nothing written: the model is looping
+                        garbled, calls = "tools", []
                 status = "partial" if acc["finish"] in ("stopped", "length") and not calls else "final"
                 if state["mid"] is None:
                     if content or acc["reasoning"] or calls:
@@ -690,11 +706,15 @@ class Engine(EngineView):
                     self.store.update_message(prev_round[0], content="")  # the same narration written again: keep one
                 if garbled or not calls:
                     break
-                for tc in calls:
+                for k, tc in enumerate(calls):
                     name, args = tc["function"]["name"], tc["function"]["arguments"]
                     if self.stop.is_set():
                         # every tool call needs a result, or the next request has an unanswered call
                         res, failed, media = json.dumps({"error": "cancelled (Stop)"}), True, []
+                    elif cap is not None and k >= cap:
+                        res = json.dumps({"error": f"Not run: too many tool calls at once (only {cap} ran in this round). "
+                                                   f"Record only what matters, in fewer calls."})
+                        failed, media = True, []
                     else:
                         key = (name, re.sub(r"\s+", "", args or ""))
                         seen_calls[key] = seen_calls.get(key, 0) + 1
@@ -720,10 +740,14 @@ class Engine(EngineView):
                 if c["kind"] in ("rp", "group") and {tc["function"]["name"] for tc in calls} <= self.RECORDING_TOOLS \
                         and TXT.is_narration(content):
                     break  # the narration is written and these calls only recorded it: asking again would repeat it
+        except ContextFull as e:
+            error = str(e)
         except urllib.error.HTTPError as e:
             error = f"The server rejected the request (HTTP {e.code}): {e.read().decode('utf-8', 'replace')[:400]}"
         except Exception as e:
             error = f"{type(e).__name__}: {e}"
+        again = dict(extra=extra_in, pending_estimate=pending_estimate, length_override=length_override, group_note=group_note,
+                     seg_after=seg_after, speaker=speaker, no_time=no_time, focus=focus)
         if garbled and not error and not self.stop.is_set():
             # Roll back: the broken reply becomes a side branch, and the time, status, dice, memories and feelings its
             # tool calls recorded leave the active branch with it. Then one calmer try; a second break stops here.
@@ -740,11 +764,25 @@ class Engine(EngineView):
                                                         "tools": "too many tool calls"}[garbled]
                         + "). Write normal narration. Never write tool calls or tool results as text; call tools only "
                           "through functions, and only the ones really needed.")
-                return self._turn(chat_id, extra=extra_in, pending_estimate=pending_estimate, length_override=length_override,
-                                  group_note=group_note, also=also_in + [note], seg_after=seg_after, speaker=speaker,
-                                  no_time=no_time, safe=True)
+                return self._turn(chat_id, also=also_in + [note], safe=True, think_off=think_off, **again)
             final_id, state = None, None
             error = f"The reply broke twice ({label}) and was set aside. Use Retry."
+        if not error and not garbled and not self.stop.is_set() and not any(
+                ((self.store.msg(i) or {}).get("content") or "").strip() for i in turn["replies"]):
+            # Nothing written in the whole turn: thinking used up the budget (finish=length), or the model stopped
+            # after its tool calls. Set it aside like a broken reply and ask once more with thinking off.
+            self.store.side_log("empty_reply", {"finish": (acc or {}).get("finish"), "think_off": think_off}, chat_id,
+                                start_head)
+            if not think_off:
+                self.store.set_head(chat_id, start_head)
+                turn["head"] = start_head
+                self.emit("live", {})
+                self.emit("toast", {"text": "The reply came back empty; it is being written again with thinking off.",
+                                    "kind": "warn"})
+                note = "The previous try ended without any reply text. Write the reply now."
+                return self._turn(chat_id, also=also_in + [note], safe=safe, think_off=True, **again)
+            error = ("The model returned an empty reply twice (the second time with thinking off). Use Retry; if it keeps "
+                     "happening, raise max tokens or lower the thinking level.")
         if final_id is None and state and state.get("mid"):
             final_id = state["mid"]  # the error came mid-stream: keep what was written as one cut-off reply
             self.store.update_message(final_id, status="partial")
@@ -753,11 +791,11 @@ class Engine(EngineView):
                  "stopped": self.stop.is_set(), "model": self.servers.state.get("preset"), "ctx": self.servers.state.get("ctx"),
                  "quant": quant_of(c["preset"]), "yarn": bool((self.servers.state.get("ctx") or 0) > c["preset"]["max_ctx"]),
                  "seed": (c["settings"].get("sampling") or {}).get("seed"),
-                 "sampling": self.prompt.sampling(c), "thinking": self.prompt.kwargs(c), "mtp": self.servers.state.get("mtp")}
+                 "sampling": self.prompt.sampling(c), "thinking": kw_main, "mtp": self.servers.state.get("mtp")}
         live["active"] = False
         self.emit("live", {})
         if final_id is None:
-            final_id = add("assistant", "", meta={"stats": stats, "error": error})
+            final_id = add("assistant", "", meta={"stats": stats, "error": error, **({"focus": focus} if focus else {})})
         else:
             m = self.store.msg(final_id)
             meta = {**m["meta"], "stats": stats}
@@ -767,6 +805,8 @@ class Engine(EngineView):
                 meta["seg_after"] = seg
             if speaker:
                 meta["speaker"] = speaker
+            if focus:
+                meta["focus"] = focus  # a strict-mode rewrite of this turn keeps the @Name it centred on
             self.store.update_message(final_id, meta=meta)
         if not error and not self.stop.is_set() and c["kind"] in ("rp", "group") and not turn["ooc"]:
             try:
@@ -829,10 +869,95 @@ class Engine(EngineView):
             return content
         return content + {"low": 4000, "medium": 8000, "high": 16000, "xhigh": 32000}.get(kw.get("reasoning_effort"), 16000)
 
-    def _group_note(self, chat_id, c):
-        speaker = c["settings"].get("speaker")
+    MIN_REPLY = 1024  # the least room a reply gets next to the prompt; with less, the request is not sent
+
+    def _fit(self, chat_id, c, tools, kw, msgs, rebuild, want, phase, added="", pending_estimate=0):
+        """Fit one request into the context window. What is measured is what is sent, this turn's system note included;
+        compaction runs when that passes the threshold or leaves the reply too little room, and max_tokens is cut to
+        the room that is left (prompt + max_tokens over the window is an HTTP 400 on every turn). rebuild() builds the
+        request again after a compaction. Returns (msgs, max_tokens, what rebuild returned or None). Raises
+        ContextFull when even a compacted request leaves no room for a reply."""
+        maxc = self.llm.max_context()
+        if not maxc:
+            return msgs, want, None
+        cp = self.compactor
+        extra = self.llm.estimate([{"content": added}]) if added else 0
+        last = self.last_used.get(chat_id, 0)
+        # Tokenizing a long history costs time: skip it while the last count plus what this request adds is well below.
+        if last and last + pending_estimate + extra + want < min(0.7, cp.COMPACT_AT - 0.05) * maxc:
+            return msgs, want, None
+        margin = min(1024, max(64, maxc // 100))  # the server's count can differ a little from /tokenize
+        floor = min(want, self.MIN_REPLY, maxc // 8)
+
+        def mark():  # what a compaction changes: the stripping point and the epoch (new summaries)
+            ch = self.store.chat(chat_id) or {}
+            return ch.get("strip_node"), ch.get("epoch")
+
+        rebuilt, failure = None, ""
+        used = self.llm.tokenize(msgs, tools, kw)
+        for force in (False, True):
+            fits = used + floor + margin <= maxc
+            due = used >= cp.COMPACT_AT * maxc or used + want > cp.FULL_AT * maxc
+            if fits and (force or not due):
+                break
+            if fits and time.time() < self.compact_backoff.get(chat_id, 0):
+                break  # compaction failed a moment ago: go on uncompacted while the request still fits
+            before = mark()
+            try:
+                cp.maybe(chat_id, tools, self.tools, phase, force=force, measured=used, extra=extra, reserve=want,
+                         clear_cancel=not self.stop.is_set())
+                self._compaction_note(chat_id)
+            except Exception as e:
+                failure = self._compaction_failed(chat_id, e)
+            finally:
+                phase("")
+            if mark() != before:  # summaries or stripping changed the history: build and measure again
+                rebuilt = rebuild()
+                msgs = rebuilt[0]
+                used = self.llm.tokenize(msgs, tools, kw)
+            if failure or self.stop.is_set():
+                break
+        self.last_used[chat_id] = used
+        room = maxc - used - margin
+        if room < floor and not self.stop.is_set():
+            raise ContextFull(self._too_long(chat_id, used, maxc, floor, failure))
+        return msgs, max(1, min(want, room)), rebuilt
+
+    def _compaction_failed(self, chat_id, e):
+        """A compaction that raised: logged, retried only after a pause, and the turn goes on without it."""
+        text = f"{type(e).__name__}: {str(e)[:300]}"
+        self.compact_backoff[chat_id] = time.time() + 15 * 60
+        self.store.side_log("compaction_error", {"error": text}, chat_id)
+        self.emit("toast", {"text": f"Compaction failed: {text}. The reply goes on without it; compaction is retried in "
+                                    f"15 minutes (or click Compact).", "kind": "warn", "long": True})
+        return text
+
+    def _too_long(self, chat_id, used, maxc, floor, failure=""):
+        """The error for a request that cannot fit: says whether the last message itself is the problem."""
+        text = (f"This request does not fit in the model's context window: the prompt is about {used:,} tokens of "
+                f"{maxc:,}, and the reply needs at least {floor:,} more.")
+        if failure:
+            text += f" Compaction failed ({failure})."
+        last = next((m for m in reversed(self.store.path(chat_id)) if m["role"] == "user"), None)
+        size = 0
+        if last:  # images and videos count about 1500 tokens each, as in the estimate before sending
+            size = self.llm.estimate([{"content": last["content"]}])                 + 1500 * len(self.store.attachments([last["id"]]).get(last["id"], []))
+        if size > maxc // 4:
+            text += (f" The last message alone is about {size:,} tokens: shorten it or remove an attachment (edit the "
+                     f"message), then send it again.")
+        else:
+            text += " Shorten or delete long messages, or carry the story over to a new chat."
+        return text
+
+    def _take_speaker(self, chat_id, c):
+        """The @Name the player addressed in a group chat: read once and cleared, so the next turn is open again."""
+        speaker = c["settings"].get("speaker") or ""
         if speaker:
             self.store.chat_settings(chat_id, speaker=None)
+        return speaker
+
+    def _group_note(self, c, speaker=""):
+        if speaker:
             return f"Who reacts/speaks this turn: {speaker}. Mark each character's part with **Name** at the start of the paragraph."
         if c["settings"].get("group_mode") == "single":
             names = [ch["name"] for ch in c["cards"]["character"]]
@@ -1095,8 +1220,9 @@ class Engine(EngineView):
         self.store.set_head(chat_id, start)
         self._rewriting = True
         try:
+            # focus: the @Name the original turn centred on (its setting was cleared when that turn took it)
             self._turn(chat_id, also=also, group_note=not speaker, seg_after=bool(seg), speaker=speaker,
-                       length_override=False if speaker else None)
+                       length_override=False if speaker else None, focus=meta.get("focus") or "")
         finally:
             self._rewriting = False
 
@@ -1564,8 +1690,20 @@ class Engine(EngineView):
             return None
         # the edited text is a plain answer: a copied tool call without its results would be cut from the prompt
         nid = self.store.add_message(chat_id, m["parent_id"], "assistant", text, m["reasoning"], meta={"edited": True})
+        # The edit replaces the reply on the active branch, so what the reply recorded (time, status, what characters
+        # learned, threads, feelings, fired timeline events, language points) comes along, as with Continue.
+        self._carry_effects(mid, nid)
         self.emit("history", chat_id)
+        self.emit("panels", chat_id)
         return nid
+
+    def _carry_effects(self, old_mid, new_mid):
+        """A copy of a reply that takes the original's place gets the original's recorded effects."""
+        self.store.clone_effects(old_mid, new_mid)
+        for r in self.store.q("SELECT id, text FROM memories WHERE message_id = ?", (new_mid,)):
+            self.mem.emb.enqueue("mem", r["id"], r["text"])
+        for r in self.store.q("SELECT id, text FROM knowledge WHERE message_id = ?", (new_mid,)):
+            EMB.enqueue("know", r["id"], r["text"])
 
     def _edit_user(self, chat_id, mid, text):
         m = self.store.msg(mid)
@@ -1607,11 +1745,7 @@ class Engine(EngineView):
             old_mid = mid
             mid = self.store.add_message(chat_id, m["parent_id"], "assistant", m["content"], m["reasoning"],
                                          meta={**m["meta"], "continued_from": mid}, status=m["status"])
-            self.store.clone_effects(old_mid, mid)
-            for r in self.store.q("SELECT id, text FROM memories WHERE message_id = ?", (mid,)):
-                self.mem.emb.enqueue("mem", r["id"], r["text"])
-            for r in self.store.q("SELECT id, text FROM knowledge WHERE message_id = ?", (mid,)):
-                EMB.enqueue("know", r["id"], r["text"])
+            self._carry_effects(old_mid, mid)
             m = self.store.msg(mid)
         self.store.set_head(chat_id, mid)
         live = {"active": True, "content": m["content"], "reasoning": "", "tools": [], "phase": "Continuing…", "chat_id": chat_id}
@@ -1677,6 +1811,10 @@ class Engine(EngineView):
         minutes = World.minutes(label)
         if minutes <= 0:
             return
+        if minutes > self.tools.MAX_ADVANCE:  # years of world time in one step break the clock's date arithmetic
+            self.emit("toast", {"text": f"A time skip can be at most {World.fmt_span(self.tools.MAX_ADVANCE)}.",
+                                "kind": "warn"})
+            return
         self.run(self._time_skip, chat_id, label, minutes, queue_text=label)
 
     def _time_skip(self, chat_id, label, minutes):
@@ -1689,6 +1827,8 @@ class Engine(EngineView):
         self.emit("history", chat_id)
         self._tick(chat_id, t0, minutes, f"The player skips time ({label}) and goes about a normal routine.", head=uid)
         self._offscreen_done(chat_id, t0 + timedelta(minutes=minutes))
+        if self.stop.is_set():
+            return  # stopped during the world tick: no empty reply (Continue on the skip writes it later), as in _send
         self._turn(chat_id)  # the time skip note comes from the user message (a reroll gets it too)
 
     def suggest_fame(self, chat_id, stop=None):
@@ -1766,16 +1906,21 @@ class Engine(EngineView):
         stop = stop or self.stop
         self.emit("status", "The off-screen world moves…")
         try:
-            self._tick(chat_id, sync, minutes, "That time passed during the player's scene. Move only the characters and parties "
-                                               "who are NOT in the same scene as the player; do not change the characters in the "
-                                               "player's scene.", stop=stop)
+            ran = self._tick(chat_id, sync, minutes, "That time passed during the player's scene. Move only the characters and "
+                                                     "parties who are NOT in the same scene as the player; do not change the "
+                                                     "characters in the player's scene.", stop=stop)
         finally:
             self.emit("status", "")
-        if not stop.is_set():
+        # Cut short by a new message after some calls ran: what they recorded stays, so the span counts as moved. Running
+        # it again would move the same hours twice (the same events, twice the travel).
+        if not stop.is_set() or ran:
             self._offscreen_done(chat_id, now)
             self.emit("panels", chat_id)
 
     def _tick(self, chat_id, t0, minutes, why, head=None, stop=None):
+        """The world acts over a span of world time (tool calls only). Returns how many calls ran; a stop is checked
+        between calls, and the calls not run yet are left undone."""
+        stop = stop or self.stop
         c = self.prompt.ctx(chat_id)
         allowed = {"world_event", "status_update", "roll", "tell", "knowledge_add", "thread_close", "thread_open"}
         tools = self.tools.specs(c)  # the chat's full list: same prompt prefix as the turns (cache); allowed limits what runs
@@ -1794,21 +1939,30 @@ class Engine(EngineView):
                       "thread_close when they are over):\n" + "\n".join(THREADS.line(r) for r in due[:8]))
         msgs = self.prompt.side(chat_id, instr)
         head = head or self.store.chat(chat_id)["head_id"]
+        ran = 0
         for _ in range(3):
             acc = self.llm.chat(msgs, tools=tools, kwargs=self.prompt.kwargs(c), sampling=self.prompt.sampling(c),
-                                max_tokens=12000, stop=stop or self.stop)
+                                max_tokens=12000, stop=stop)
             calls = [v for _, v in sorted(acc["calls"].items())]
-            if not calls or (stop or self.stop).is_set() or acc["finish"] == "stopped":
+            if not calls or stop.is_set() or acc["finish"] == "stopped":
                 break
             msgs.append({"role": "assistant", "content": acc["content"], "tool_calls": [
                 {"id": cl["id"] or f"t{i}", "type": "function", "function": {"name": cl["name"], "arguments": cl["arguments"] or "{}"}}
                 for i, cl in enumerate(calls)]})
             for i, cl in enumerate(calls):
-                res, _, _ = self.tools.call(chat_id, head, cl["name"], cl["arguments"], allowed=allowed)
+                if stop.is_set():  # a new message: the rest of this tick waits (the log shows what was left)
+                    res = json.dumps({"error": "cancelled (a new message arrived)"})
+                else:
+                    res, _, _ = self.tools.call(chat_id, head, cl["name"], cl["arguments"], allowed=allowed)
+                    ran += 1
                 msgs.append({"role": "tool", "tool_call_id": cl["id"] or f"t{i}", "content": res})
-        self.store.side_log("world_tick", {"why": why, "from": str(t0), "minutes": minutes,
+            if stop.is_set():
+                break
+        self.store.side_log("world_tick", {"why": why, "from": str(t0), "minutes": minutes, "calls": ran,
+                                           "stopped": stop.is_set(),
                                            "transcript": [m for m in msgs if m["role"] in ("assistant", "tool")]},
                             chat_id, head)
+        return ran
 
     def _idle_loop(self):
         while not self.dead:
@@ -1897,12 +2051,17 @@ class Engine(EngineView):
                 if not every or not scale:
                     return
                 with self.afk_lock:  # the player's next message advances AFK time too: one of them takes each span
-                    sync = (self.store.chat(chat_id) or {}).get("settings", {}).get("world_sync") or time.time()
+                    now_chat = self.store.chat(chat_id) or {}
+                    # The checks above can take minutes: a branch switched meanwhile must not get the AFK time on the
+                    # branch it left. The next idle tick takes the span on the new branch.
+                    if now_chat.get("head_id") != chat["head_id"]:
+                        return
+                    sync = now_chat.get("settings", {}).get("world_sync") or time.time()
                     if not (idle > every * 60 and time.time() - sync > every * 60 and not self.busy):
                         return
-                    minutes = int((time.time() - sync) / 60 * scale)
+                    minutes = min(int((time.time() - sync) / 60 * scale), 60 * 24 * 30)  # as in _catch_up
                     ids = self.store.path_ids(chat_id)
-                    head = chat["head_id"]
+                    head = now_chat["head_id"]
                     t0 = self.world.state(chat_id, ids)["time"]
                     before = self.world.last_event_id(chat_id)
                     self.world.advance(chat_id, head, minutes, "AFK")
@@ -2029,18 +2188,24 @@ class Engine(EngineView):
         return self.store.q("SELECT * FROM vocab WHERE due <= ? ORDER BY due LIMIT ?", (time.time(), limit))
 
     def vocab_review(self, vid, grade):
-        """SM-2 style: grade 0 (lupa) .. 3 (mudah)."""
-        v = self.store.one("SELECT * FROM vocab WHERE id = ?", (vid,))
-        if not v:
-            return
-        ease = max(1.3, v["ease"] + (0.1 - (3 - grade) * (0.08 + (3 - grade) * 0.02)))
-        if grade == 0:
-            interval, reps = 0.0, 0
-        else:
-            reps = v["reps"] + 1
-            interval = 1.0 if reps == 1 else 3.0 if reps == 2 else v["interval"] * ease
-        self.store.x("UPDATE vocab SET ease = ?, interval = ?, reps = ?, due = ? WHERE id = ?",
-                     (ease, interval, reps, time.time() + interval * 86400 + (600 if grade == 0 else 0), vid))
+        """SM-2 style: grade 0 (lupa) .. 3 (mudah). Only a due card is graded: every review moves the card at least ten
+        minutes ahead, so a double click (or the same review sent twice) finds it not due and counts once. Returns
+        whether the review counted."""
+        grade = max(0, min(3, int(grade)))
+        with self.store.lock:  # read and write together: two clicks handled side by side still count once
+            v = self.store.one("SELECT * FROM vocab WHERE id = ?", (vid,))
+            now = time.time()
+            if not v or v["due"] > now:
+                return False
+            ease = max(1.3, v["ease"] + (0.1 - (3 - grade) * (0.08 + (3 - grade) * 0.02)))
+            if grade == 0:
+                interval, reps = 0.0, 0
+            else:
+                reps = v["reps"] + 1
+                interval = 1.0 if reps == 1 else 3.0 if reps == 2 else v["interval"] * ease
+            self.store.x("UPDATE vocab SET ease = ?, interval = ?, reps = ?, due = ? WHERE id = ?",
+                         (ease, interval, reps, now + interval * 86400 + (600 if grade == 0 else 0), vid))
+        return True
 
     def recall_test(self, chat_id, n=5):
         self.run(self._recall_test, chat_id, n)

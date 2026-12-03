@@ -144,6 +144,13 @@ class Handler(BaseHTTPRequestHandler):
         if STATE["fail_next"]:
             STATE["fail_next"] = False
             return self._json({"error": "boom"}, 500)
+        if STATE.get("enforce_len"):  # like vLLM: prompt + max_tokens over the window is a 400 (counted as /tokenize does)
+            prompt = len(json.dumps(body.get("messages", []), ensure_ascii=False)) // 3
+            if prompt + int(body.get("max_tokens") or 0) > STATE["max_len"]:
+                STATE["rejected"] = STATE.get("rejected", 0) + 1
+                return self._json({"error": {"message": f"This model's maximum context length is {STATE['max_len']} tokens. "
+                                                        f"However, you requested {prompt + int(body.get('max_tokens') or 0)} "
+                                                        f"tokens.", "code": 400}}, 400)
         r = _reply(body)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
@@ -176,7 +183,7 @@ class Handler(BaseHTTPRequestHandler):
         for i, tc in enumerate(r.get("tool_calls") or []):
             send({"choices": [{"index": 0, "delta": {"tool_calls": [
                 {"index": i, "id": f"call_{len(STATE['log'])}_{i}", "function": {"name": tc["name"], "arguments": tc["arguments"]}}]}}]})
-        finish = "tool_calls" if r.get("tool_calls") else "stop"
+        finish = r.get("finish") or ("tool_calls" if r.get("tool_calls") else "stop")  # "length": cut off by max_tokens
         send({"choices": [{"index": 0, "delta": {}, "finish_reason": finish}]})
         prompt = len(json.dumps(body["messages"])) // 3
         send({"choices": [], "usage": {"prompt_tokens": prompt, "completion_tokens": len(content) // 3 + 1,

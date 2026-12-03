@@ -88,7 +88,24 @@ TOOL_STUDIO = [
 ]
 
 
+class ToolArgError(ValueError):
+    """A tool argument the model sent is unusable; the message goes back to the model as the tool's error."""
+
+
+def _json_number(text):
+    x = float(text)
+    if not math.isfinite(x):  # 1e999 reads as infinity
+        raise ToolArgError(f"the number {text[:40]} is too large; send a finite number")
+    return x
+
+
+def _json_constant(name):
+    raise ToolArgError(f"{name} is not a usable number; send a finite number")
+
+
 class ToolBox:
+    MAX_ADVANCE = 365 * 24 * 60  # one call moves the world clock by at most a year (more breaks date arithmetic)
+
     def __init__(self, store, cards, stories, world, memory, web):
         self.store, self.cards, self.stories, self.world, self.mem, self.web = store, cards, stories, world, memory, web
         self.on_call = None  # set by the chat app: called with (chat_id, tool name) after every tool call
@@ -110,9 +127,13 @@ class ToolBox:
         if allowed is not None and name not in allowed:
             return json.dumps({"error": f"tool {name} is not available here"}), True, []
         try:
-            args = json.loads(raw_args or "{}")
+            # NaN, Infinity and 1e999 are valid to Python's JSON reader; as a tool's number they poison the world clock,
+            # dice and stats, so they are refused here for every tool.
+            args = json.loads(raw_args or "{}", parse_float=_json_number, parse_constant=_json_constant)
             if not isinstance(args, dict):
                 raise ValueError
+        except ToolArgError as e:
+            return json.dumps({"error": str(e)}), True, []
         except ValueError:
             return json.dumps({"error": f"the arguments are not a JSON object: {str(raw_args)[:200]}"}), True, []
         try:
@@ -136,12 +157,37 @@ class ToolBox:
                 res, media = res
             text = res if isinstance(res, str) else json.dumps(res, ensure_ascii=False)
             return text[:30000], '"error"' in text[:200], media
+        except ToolArgError as e:
+            return json.dumps({"error": str(e)}), True, []
         except TypeError as e:
             return json.dumps({"error": f"wrong arguments: {e}"}), True, []
         except Exception as e:
             return json.dumps({"error": f"{type(e).__name__}: {str(e)[:300]}"}), True, []
 
     # ---------- helpers ----------
+
+    @staticmethod
+    def _num(value, name, lo=None, hi=None, default=None):
+        """A numeric argument as a finite float clamped to [lo, hi]; ToolArgError (the model's error) otherwise.
+        Numbers can come as text ("+10", "0,5"), and float() reads "nan" and "inf" there too. An optional argument sent
+        as null or "" takes its default."""
+        if default is not None and value in (None, ""):
+            return default
+        try:
+            x = float(value.strip().replace(",", ".").replace("+", "")) if isinstance(value, str) else float(value)
+        except (TypeError, ValueError, OverflowError):
+            raise ToolArgError(f"{name} must be a number, not {str(value)[:40]!r}") from None
+        if isinstance(value, bool) or not math.isfinite(x):
+            raise ToolArgError(f"{name} must be a finite number, not {str(value)[:40]!r}")
+        if lo is not None:
+            x = max(lo, x)
+        if hi is not None:
+            x = min(hi, x)
+        return x
+
+    @classmethod
+    def _int(cls, value, name, lo, hi, default=None):
+        return int(cls._num(value, name, lo, hi, default))
 
     def _story(self, chat_id):
         chat = self.store.chat(chat_id)
@@ -158,10 +204,10 @@ class ToolBox:
     # ---------- web and facts ----------
 
     def t_web_search(self, chat_id, mid, query, engine="auto", max_results=8):
-        return self.web.web_search(query, engine, max_results)
+        return self.web.web_search(query, engine, self._int(max_results, "max_results", 1, 20, 8))
 
     def t_visit(self, chat_id, mid, url, max_chars=15000, screenshot=False):
-        text, shot = self.web.visit(url, max_chars, bool(screenshot))
+        text, shot = self.web.visit(url, self._int(max_chars, "max_chars", 500, 60000, 15000), bool(screenshot))
         media = [{"kind": "image", "mime": "image/jpeg", "name": f"screenshot {url[:80]}", "data": shot}] if shot else []
         return text, media
 
@@ -174,19 +220,21 @@ class ToolBox:
         return self.web.wiki_search(query, langs)
 
     def t_wiki_read(self, chat_id, mid, title, lang="en", max_chars=12000):
-        return self.web.wiki_read(title, lang or "en", max_chars)
+        return self.web.wiki_read(title, lang or "en", self._int(max_chars, "max_chars", 500, 60000, 12000))
 
     def t_fact_lookup(self, chat_id, mid, query):
         rows = self.mem.fact_lookup(query, self._world_id(chat_id))
         return {"results": rows} if rows else {"results": [], "note": "Not in the fact book yet. Search with wiki_search/web_search."}
 
     def t_fact_save(self, chat_id, mid, claim, source_url="", source_title="", confidence=0.8, status="terverifikasi"):
-        return self.mem.fact_save(claim, source_url, source_title, self._world_id(chat_id), confidence, status)
+        return self.mem.fact_save(claim, source_url, source_title, self._world_id(chat_id),
+                                  self._num(confidence, "confidence", 0.0, 1.0, 0.8), status)
 
     # ---------- memory and history ----------
 
     def t_memory_search(self, chat_id, mid, query, limit=8):
-        rows = self.mem.search(query, self.mem.ctx_of(chat_id), limit=int(limit), kinds=("fact", "summary_core"))
+        rows = self.mem.search(query, self.mem.ctx_of(chat_id), limit=self._int(limit, "limit", 1, 50, 8),
+                               kinds=("fact", "summary_core"))
         if not rows:
             return {"results": [], "note": "Nothing matches."}
         return {"results": [{"id": r["id"], "scope": r["scope"], "text": r["text"]} for r in rows]}
@@ -197,7 +245,7 @@ class ToolBox:
         if scope == "card" and not card_id:
             return {"error": "scope card needs the name of a character who has a card (field card)."}
         return self.mem.save(text, scope or ("story" if ctx.get("story_id") else "user"), ctx, card_id=card_id,
-                             message_id=mid, importance=importance)
+                             message_id=mid, importance=self._num(importance, "importance", 0.0, 1.0, 0.5))
 
     def t_memory_update(self, chat_id, mid, id, text):
         return self.mem.update(int(id), text, self.mem.ctx_of(chat_id), message_id=mid)
@@ -207,6 +255,7 @@ class ToolBox:
 
     def t_history_search(self, chat_id, mid, query, scope="chat", limit=10):
         """Hybrid: BM25 over the original messages plus vector search when the embedder runs (RRF)."""
+        limit = self._int(limit, "limit", 1, 100, 10)
         q = TXT.fts_query(query)
         rows = []
         if q:
@@ -244,8 +293,8 @@ class ToolBox:
 
     def t_history_read(self, chat_id, mid, to, start=1, src_chat=None):
         src = int(src_chat or chat_id)
-        start = int(start or 1)
-        ids = self.store.path_ids(src)[max(0, start - 1):int(to)]
+        start = self._int(start or 1, "from", 1, 10 ** 7)
+        ids = self.store.path_ids(src)[start - 1:self._int(to, "to", 0, 10 ** 7)]
         out, budget = [], 40000
         for m in self.store.path(src, ids=ids):
             item = {"position": start + len(out), "role": m["role"], "content": m["content"][:budget]}
@@ -266,11 +315,26 @@ class ToolBox:
     # ---------- world ----------
 
     def t_world_advance(self, chat_id, mid, minutes, summary=""):
-        self.world.advance(chat_id, mid, int(minutes), summary)
-        return {"ok": True, "minutes": int(minutes)}
+        m = self._num(minutes, "minutes")
+        if m <= 0:
+            return {"error": f"minutes must be more than 0 (got {str(minutes)[:40]}): world time only moves forward. If no "
+                             f"time passed, do not call world_advance."}
+        note = ""
+        if m > self.MAX_ADVANCE:
+            m, note = self.MAX_ADVANCE, (f"{str(minutes)[:40]} minutes is more than one call may move; the clock moved "
+                                         f"{World.fmt_span(self.MAX_ADVANCE)}.")
+        m = max(1, int(round(m)))
+        self.world.advance(chat_id, mid, m, summary)
+        return {"ok": True, "minutes": m, **({"note": note} if note else {})}
 
     def t_status_update(self, chat_id, mid, subject, changes, reason=""):
         subject = self._holder(chat_id, subject) or "player"  # "Lotte", "pemain", the persona's name: one key each
+        if subject == "player" and isinstance(changes, dict):
+            # player stats are numbers ("+10", -5, {"set": 40}); "nan" or "inf" as text would poison the stat
+            defs = {d["key"] for d in self.world.stat_defs(self._story(chat_id)[1] or {})}
+            for field, v in changes.items():
+                if field in defs:
+                    self._num(v["set"] if isinstance(v, dict) and "set" in v else v, f"changes.{field}")
         done = self.world.status_update(chat_id, mid, subject, changes, reason)
         return {"updated": done}
 
@@ -303,10 +367,7 @@ class ToolBox:
                 why.append(f"difficulty {difficulty} {mod:+.0%}")
             p = base + mod
         else:
-            try:
-                p = float(odds) if odds is not None else 0.5
-            except (TypeError, ValueError):
-                p = 0.5
+            p = self._num(odds, "odds", 0.0, 1.0, 0.5)
             why.append(f"base chance {p:.0%}")
         st = self.world.state(chat_id, self.store.path_ids(chat_id))
         status = st["status"].get(holder) or {}
@@ -386,6 +447,7 @@ class ToolBox:
         holders = self._holders(chat_id, who)
         if not holders:
             return {"error": "who is empty"}
+        importance = self._num(importance, "importance", 0.0, 1.0, 0.5)
         st = self.world.state(chat_id, self.store.path_ids(chat_id))
         ids = KNOW.add(chat_id, mid, holders, text, kind, source, kw.get("from") or kw.get("start") or "", truth, importance,
                        st["time_text"])
@@ -439,6 +501,7 @@ class ToolBox:
         ha, hb = self._holder(chat_id, a), self._holder(chat_id, b)
         if not ha or not hb or ha == hb:
             return {"error": "a and b must be two different characters"}
+        delta = self._num(delta, "delta", -20.0, 20.0)
         st = self.world.state(chat_id, self.store.path_ids(chat_id))
         RELATIONS.change(chat_id, mid, ha, hb, delta, reason, st["time_text"])
         s = RELATIONS.scores(chat_id).get((ha, hb), {"score": 0})["score"]

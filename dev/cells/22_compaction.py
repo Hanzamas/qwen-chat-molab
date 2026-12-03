@@ -61,15 +61,22 @@ class Compactor:
         return on_delta
 
     def measure(self, chat_id, tools):
+        """Tokens of the next request as the chat stands. After a reply (a turn's later rounds, or between turns) the
+        last player message carries its stored system note, as the request resends it; between turns that note stands
+        in for the next turn's own. A path that ends with a new player message has no note yet: the turn adds it."""
         c = self.prompt.ctx(chat_id)
-        msgs, _ = self.prompt.build(chat_id, ephemeral=False)
+        path = self.store.path(chat_id)
+        msgs, _ = self.prompt.build(chat_id, path, ephemeral=bool(path) and path[-1]["role"] != "user")
         return self.llm.tokenize(msgs, tools, self.prompt.kwargs(c))
 
     def maybe(self, chat_id, tools, toolbox, phase=lambda m: None, force=False, threshold=None, last_used=0,
-              pending_estimate=0, clear_cancel=True, reserve=0):
+              pending_estimate=0, clear_cancel=True, reserve=0, measured=None, extra=0):
         """Compact when the prompt passes the threshold (or always with force). Returns the token count after.
         clear_cancel: a run started by the player resets the cancel flag once it holds the lock; the idle run
-        leaves it alone, so a message sent meanwhile still stops it."""
+        leaves it alone, so a message sent meanwhile still stops it.
+        measured: the exact size of the request about to be sent (its system note included), when the caller built it.
+        extra: tokens that request adds on top of the stored history (the turn's system note), counted in every
+        measure here, so a large note fires compaction instead of overflowing the window."""
         maxc = self.llm.max_context()
         if not maxc:
             return 0
@@ -77,9 +84,12 @@ class Compactor:
         # Tokenizing a long history costs time: skip only when the last count plus what is about to be added
         # (a big attachment, say) is still well below the threshold.
         self.last_note = ""
-        if not force and last_used and last_used + pending_estimate + reserve < min(0.7, threshold - 0.05) * maxc:
+        if measured is None and not force and last_used \
+                and last_used + pending_estimate + extra + reserve < min(0.7, threshold - 0.05) * maxc:
             return last_used
-        used = self.measure(chat_id, tools) + pending_estimate
+        # A measured request already holds the new message; pending_estimate only guessed its size.
+        added = extra if measured is not None else pending_estimate + extra
+        used = measured if measured is not None else self.measure(chat_id, tools) + added
         # Fire at the threshold, or earlier when the reply (thinking + text) would not fit next to the prompt.
         if not force and used < threshold * maxc and used + reserve <= self.FULL_AT * maxc:
             return used
@@ -88,7 +98,7 @@ class Compactor:
                 self.cancel.clear()
             elif self.cancel.is_set():
                 return used
-            return self._compact(chat_id, tools, toolbox, phase, force, maxc, pending_estimate, used)
+            return self._compact(chat_id, tools, toolbox, phase, force, maxc, added, used)
 
     def _compact(self, chat_id, tools, toolbox, phase, force, maxc, pending_estimate, used):
         path = self.store.path(chat_id)
