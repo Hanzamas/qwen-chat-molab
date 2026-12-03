@@ -15,6 +15,9 @@ CFG = SimpleNamespace(
     SERVED_NAME="qwen-chat",
     # QCHAT_BASE_URL points the chat at another OpenAI-compatible server (tests use a fake one).
     BASE_URL=os.environ.get("QCHAT_BASE_URL", ""),
+    # Requests vLLM serves at once (the story reply, what the reader asked for, background work); it schedules them by
+    # priority, so the story goes first. llama.cpp keeps one slot (see _llama_cmd).
+    PARALLEL=max(1, int(os.environ.get("QCHAT_PARALLEL", "4"))),
     VENV=Path.home() / "vllm-env",
     VLLM_VERSION="0.32.0",
     LLAMA_DIR=Path.home() / "llama.cpp",

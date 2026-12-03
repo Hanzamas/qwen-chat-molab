@@ -1973,6 +1973,11 @@ class Engine(EngineView):
                 pass
 
     def _idle_once(self):
+        # checks, compaction, the AFK and off-screen ticks: behind the story and what the reader asked for
+        with LLM_CLIENT.lane(LLM.BACKGROUND):
+            self._idle_work()
+
+    def _idle_work(self):
         if self.dead or self.importing or self.busy or self.bg_busy or not self.servers.ready():
             return
         # Claim the slot atomically, then look again: a Load sets its flag outside the engine lock.

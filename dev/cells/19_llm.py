@@ -38,6 +38,12 @@ class LLM:
         """The priority of requests made by the current thread (STORY unless a lane says otherwise)."""
         return getattr(self._local, "p", self.STORY)
 
+    def scheduled(self):
+        """The server schedules by priority: vLLM started with --scheduling-policy priority. Only then may a request
+        carry one (vLLM refuses any priority but 0 under its default policy; llama.cpp has none)."""
+        p = self.servers.preset() or {}
+        return p.get("backend") == "vllm" and bool(self.servers.state.get("priority"))
+
     def _hdr(self):
         return {"Content-Type": "application/json", "Authorization": f"Bearer {CFG.API_KEY}"}
 
@@ -101,6 +107,8 @@ class LLM:
             body["tools"] = tools
             body["tool_choice"] = tool_choice or "auto"
         LLM.spec_safe(body, cur, self.servers.state.get("mtp"))
+        if self.scheduled():
+            body["priority"] = self.priority()
         req = urllib.request.Request(cur["base_url"] + "/chat/completions", data=json.dumps(body).encode(), headers=self._hdr())
         acc = {"content": "", "reasoning": "", "calls": {}, "usage": None, "finish": None, "t_think": None, "t_answer": None}
         resp = urllib.request.urlopen(req, timeout=timeout)

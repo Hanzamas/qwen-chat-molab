@@ -180,7 +180,9 @@ class Translator:
                 return
             error = ""
             try:
-                ok = self.translate(*job, stop=e.bg_cancel)
+                # a reply the reader asked for goes before background work, never before the story
+                with LLM_CLIENT.lane(LLM.ASKED if job in self._asked else LLM.BACKGROUND):
+                    ok = self.translate(*job, stop=e.bg_cancel)
             except Exception as ex:  # the server failed: a failed try like an unusable answer
                 ok, error = False, f"{type(ex).__name__}: {str(ex)[:200]}"
             if ok:

@@ -397,7 +397,8 @@ class Learner:
                 continue
             stop = AnyEvent(e.bg_cancel, self.halt)
             try:
-                self.correct(chat_id, uid, stop=stop, expect=want)
+                with LLM_CLIENT.lane(LLM.ASKED):  # the reader waits for it under their message
+                    self.correct(chat_id, uid, stop=stop, expect=want)
                 if not stop.is_set():
                     return  # stored, noted as failed, or nothing to check
             except Exception as ex:
@@ -728,7 +729,8 @@ class Learner:
             job = self._next_auto()
             if not job or e.busy:
                 return
-            self.study(*job, stop=e.bg_cancel)
+            with LLM_CLIENT.lane(LLM.BACKGROUND):
+                self.study(*job, stop=e.bg_cancel)
         finally:
             e.end_bg()
 

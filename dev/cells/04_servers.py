@@ -71,9 +71,12 @@ class ServerManager:
     Used by the control cells and by the chat's model switcher."""
 
     WATCH_EVERY = 3  # seconds between two looks at the model server
+    LOAD_EVERY = 1  # while it loads: READY shows up to two seconds sooner (a local health check costs nothing)
     # A server process that runs but never answers its health check is given up after this (loading a large model
     # from a slow disk and compiling kernels takes a while, so it is generous).
     START_TIMEOUT = float(os.environ.get("QCHAT_START_TIMEOUT", "2700"))
+    # A server that crashes after READY is started again by itself, at most this many times in this many seconds.
+    RESTART_LIMIT, RESTART_WINDOW = 2, 30 * 60
 
     def __init__(self, adopt=None):
         """adopt: the manager of the previous run of this cell (already retired). Its model server processes keep
@@ -86,17 +89,24 @@ class ServerManager:
         self.procs = dict(adopt.procs) if adopt is not None else {}
         self.gen = getattr(adopt, "gen", 0) + 1 if adopt is not None else 0
         self.dead = False
+        # priority: vLLM schedules by request priority (LLM.lane); parallel: requests it serves at once;
+        # files: what the server was started from (a restart after a crash uses them); restarts: when it was restarted.
         self.state = {"phase": "idle", "preset": None, "ctx": None, "mtp": False, "embed": False,
-                      "warnings": [], "error": "", "started": None}
+                      "warnings": [], "error": "", "started": None, "priority": False, "parallel": 1,
+                      "files": {}, "restarts": []}
         try:
             saved = json.loads(self.state_file.read_text())
-            if saved.get("preset") and any(self._alive(k) for k in ("vllm", "llama")):
+            # the previous manager of this kernel was retired in the middle of a restart after a crash: finish it
+            restarting = adopt is not None and saved.get("phase") == "restarting"
+            if saved.get("preset") and (restarting or any(self._alive(k) for k in ("vllm", "llama"))):
                 self.state.update(saved)
                 if saved.get("backend") == "llama" and self._alive("llama"):
                     self._start_proxy(saved["ctx"])
                 # nobody watches an adopted server otherwise: it would stay "loading", or stay green after a crash
                 p = PRESETS.get(saved["preset"])
-                if p and self.state.get("phase") in ("loading", "ready"):
+                if p and restarting:
+                    threading.Thread(target=self._restart, args=(p, p["backend"], self.gen), daemon=True).start()
+                elif p and self.state.get("phase") in ("loading", "ready"):
                     threading.Thread(target=self._watch, args=(p, {}, saved.get("ctx"), self.gen), daemon=True).start()
         except (FileNotFoundError, ValueError):
             pass
@@ -146,8 +156,9 @@ class ServerManager:
                 "embed_ready": self.embed_ready()}
 
     def check(self):
-        """A server that was loading or ready and whose process has ended is failed now, with the log's error lines
-        (the widget asks every few seconds; the watcher may be a few seconds away). Never waits for the lock."""
+        """A server that was loading or ready and whose process has ended is failed now, with the log's error lines,
+        or started again (_died) (the widget asks every few seconds; the watcher may be a few seconds away). Never
+        waits for the lock."""
         p = self.preset()
         if not p or self.dead or self.state.get("phase") not in ("loading", "ready"):
             return
@@ -158,7 +169,7 @@ class ServerManager:
             return  # a start or stop is running: it sets the phase itself
         try:
             if self.preset() is p and self.state.get("phase") in ("loading", "ready") and not self._alive(backend):
-                self._fail(p, backend, self.state.get("phase"))
+                self._died(p, backend, self.state.get("phase"))
         finally:
             self.lock.release()
 
@@ -272,8 +283,11 @@ class ServerManager:
             # finished too late is dropped instead of leaving a second server on the GPU.
             self.gen = getattr(self, "gen", 0) + 1
             gen = self.gen
+            # priority: tried with every vLLM start; _died starts it once without when this vLLM refuses it.
+            # A start by the reader begins a new count of restarts after a crash.
             self.state.update(phase="downloading", preset=name, ctx=ctx, mtp=bool(mtp and p.get("mtp")),
-                              embed=embed, warnings=[], error="", started=time.time())
+                              embed=embed, warnings=[], error="", started=time.time(),
+                              priority=p["backend"] == "vllm", files={}, restarts=[])
             if embed_model in EMBEDDERS:
                 self.state["embed_model"] = embed_model
             self._save()
@@ -303,15 +317,19 @@ class ServerManager:
         threading.Thread(target=self._watch, args=(p, files, ctx, gen), daemon=True).start()
         return self.state
 
-    def _vllm_cmd(self, p, files, ctx, mtp):
+    def _vllm_cmd(self, p, files, ctx, mtp, priority=True):
         yarn = ctx > p["max_ctx"]
         top = p["thinking"][-1]
         cmd = [str(CFG.VLLM_BIN), "serve", str(files["model"]), "--served-model-name", CFG.SERVED_NAME,
                "--host", "127.0.0.1", "--port", str(CFG.PORT), "--api-key", CFG.API_KEY,
                "--max-model-len", str(ctx),
-               # One long conversation: all the memory, no batch sharing.
+               # One long conversation: all the memory for its KV cache.
                "--gpu-memory-utilization", self.embed_spec()["vllm_util"] if self.state.get("embed") else "0.94",
-               "--max-num-seqs", "1",
+               # Several requests at once (the story reply, what the reader asked for, background work), the lowest
+               # priority number first (LLM.lane). They share the one KV cache: a long story still gets all of it, and
+               # when it runs short vLLM preempts the request with the lowest priority. Nothing here is sized by the
+               # number of requests except vLLM's own CUDA-graph batch sizes (a few small graphs more than with one).
+               "--max-num-seqs", str(CFG.PARALLEL), *(["--scheduling-policy", "priority"] if priority else []),
                # Every turn resends the whole history; prefix caching reuses its KV instead of recomputing it.
                "--enable-prefix-caching", "--max-num-batched-tokens", "8192",
                "--reasoning-parser", p["reasoning_parser"], "--enable-auto-tool-choice",
@@ -336,6 +354,8 @@ class ServerManager:
         return cmd
 
     def _llama_cmd(self, p, files, ctx, mtp):
+        # One slot (-np 1): llama.cpp has no request priorities, and a second slot would push the story's cached
+        # prompt out of the KV cache (a long story would then be read again from the start on the next turn).
         cmd = [str(self.llama_bin()), "-m", str(files["model"]), "--alias", CFG.SERVED_NAME,
                "--host", "127.0.0.1", "--port", str(CFG.LLAMA_PORT), "--api-key", CFG.API_KEY,
                "-c", str(ctx), "-ngl", "999", "-np", "1", "-fa", "on", "--jinja", "--reasoning-format", "deepseek",
@@ -353,8 +373,12 @@ class ServerManager:
 
     def _launch(self, p, files, ctx, mtp):
         backend = p["backend"]
+        # what a restart after a crash starts again from (paths only); priority and parallel for LLM.chat and the UI
+        self.state.update(files={k: str(v) for k, v in files.items() if v},
+                          priority=backend == "vllm" and bool(self.state.get("priority")),
+                          parallel=CFG.PARALLEL if backend == "vllm" else 1)
         if backend == "vllm":
-            cmd = self._vllm_cmd(p, files, ctx, mtp)
+            cmd = self._vllm_cmd(p, files, ctx, mtp, priority=self.state["priority"])
             env = {**os.environ, "VLLM_ALLOW_LONG_MAX_MODEL_LEN": "1", "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
                    # FlashInfer JIT looks for ninja and nvcc on PATH; molab does not export the CUDA bin dir.
                    "PATH": f"{CFG.VLLM_BIN.parent}:/usr/local/cuda/bin:{os.environ.get('PATH', '')}",
@@ -381,6 +405,18 @@ class ServerManager:
         threading.Thread(target=self.proxy.serve_forever, daemon=True).start()
 
     SPEC_ERROR = re.compile(r"specul|draft[_ ]?model|drafter|\bmtp\b|eagle|gemma4_mtp|spec-type|spec_draft", re.I)
+    # vLLM refused --scheduling-policy priority: an unknown option or value to its argument parser, or a feature it
+    # cannot combine with priority scheduling. Both words on one line, so its startup dump of the options never counts.
+    PRIORITY_ERROR = re.compile(
+        r"(?:unrecogni[sz]ed argument|invalid choice|unknown (?:argument|option)|not (?:yet )?supported|unsupported|"
+        r"not implemented|NotImplementedError|does not support)[^\n]*(?:scheduling[-_ ]policy|priority)"
+        r"|(?:scheduling[-_ ]policy|priority)[^\n]*(?:unrecogni[sz]ed|invalid choice|unknown|not (?:yet )?supported|"
+        r"unsupported|not implemented|does not support)", re.I)
+
+    @staticmethod
+    def _oom(log_tail):
+        low = log_tail.lower()
+        return "out of memory" in low or "outofmemory" in low
 
     @staticmethod
     def jit_logs(log_tail):
@@ -423,13 +459,82 @@ class ServerManager:
         if was == "ready":
             error = ("The model server stopped after it was ready (at a long context this is often the GPU running out "
                      "of memory). Start it again, with a smaller context if it happens again.\n" + error)
+            n = len([t for t in self.state.get("restarts") or [] if time.time() - t < self.RESTART_WINDOW])
+            if n:
+                error = (f"It crashed again after {n} automatic restart(s) in {self.RESTART_WINDOW // 60} minutes, so "
+                         f"it is not restarted again by itself.\n" + error)
         self.state.update(phase="failed", error=error + self.jit_logs(log_tail) + self.hint(log_tail, p))
         self._save()
 
+    def _died(self, p, backend, was):
+        """The server process ended by itself while loading or in use (the caller holds the lock). Started again where
+        that helps, with MTP and every other setting as before: once without priority scheduling when this vLLM refuses
+        it, and after a crash in use, at most RESTART_LIMIT times in RESTART_WINDOW. Failed with the log's cause
+        otherwise, and when it was not started by this version (its files are not known)."""
+        log_tail = Sys.tail(self.logf[backend], 400)
+        if not (self.state.get("files") or {}).get("model"):
+            return self._fail(p, backend, was)
+        if was == "loading" and backend == "vllm" and self.state.get("priority") and self.PRIORITY_ERROR.search(log_tail):
+            self.state["priority"] = False
+            return self._restart_soon(backend, log_tail, "This vLLM refused priority scheduling, so the server was started "
+                                      "again without it: requests are served in the order they come.")
+        if was == "ready":
+            now = time.time()
+            recent = [t for t in self.state.get("restarts") or [] if now - t < self.RESTART_WINDOW]
+            if len(recent) < self.RESTART_LIMIT:
+                self.state["restarts"] = recent + [now]
+                note = f"Restarted after a crash ({len(recent) + 1}/{self.RESTART_LIMIT})."
+                if self._oom(log_tail):
+                    note += " The log points to the GPU running out of memory: pick a smaller context if it happens again."
+                return self._restart_soon(backend, log_tail, note)
+        self._fail(p, backend, was)
+
+    def _restart_soon(self, backend, log_tail, note):
+        """Phase "restarting" with the note among the warnings; a thread starts the server again (the caller holds the
+        lock). The watcher of the dead process ends (new gen); stop() or a new start() cancels the restart."""
+        self.gen = getattr(self, "gen", 0) + 1
+        warnings = [w for w in self.state.get("warnings") or [] if not w.startswith("Restarted after a crash")]
+        self.state.update(phase="restarting", error="", warnings=warnings + [note])
+        try:  # the new process writes a fresh log: keep the crash's (Sys.tail took the API key out)
+            (CFG.LOG_DIR / f"{backend}.crash.log").write_text(log_tail)
+        except OSError:
+            pass
+        self._save()
+        threading.Thread(target=self._restart, args=(self.preset(), backend, self.gen), daemon=True).start()
+
+    def _restart(self, p, backend, gen):
+        """Start the same preset again with the same context, MTP, embedder and model files, then watch it."""
+        def mine():
+            return (not self.dead and self.gen == gen and self.state.get("phase") == "restarting"
+                    and self.preset() is p)
+        if self.state.get("embed") and mine():
+            try:
+                self.embed_start()  # first, as in start(); nothing happens when it still runs
+            except Exception as e:
+                with self.lock:
+                    self.state["warnings"] = list(self.state.get("warnings") or []) + [
+                        Sys.redact(f"The embedder could not be started again: {type(e).__name__}: {str(e)[:200]}")]
+        with self.lock:
+            if not mine():
+                return  # stopped, switched to another model or replaced meanwhile
+            # what is left of the dead server (its engine processes) must free the GPU first
+            Sys.kill_group(self.pid[backend], wait=10)
+            self.procs.pop(backend, None)
+            files = {k: Path(v) for k, v in (self.state.get("files") or {}).items()}
+            ctx = self.state["ctx"]
+            try:
+                self._launch(p, files, ctx, self.state.get("mtp"))
+            except Exception as e:
+                self.state.update(phase="failed", error=Sys.redact(
+                    f"Starting the model server again failed: {type(e).__name__}: {e}"))
+                self._save()
+                return
+        self._watch(p, files, ctx, gen)
+
     def _watch(self, p, files, ctx, gen=None):
         """Marks the server ready once it answers, then keeps watching: a crash while in use (vLLM out of memory at a
-        long context) turns the phase to failed instead of leaving it green while every request fails. A process that
-        runs but never becomes healthy is stopped after START_TIMEOUT."""
+        long context) starts it again (_died) or turns the phase to failed instead of leaving it green while every
+        request fails. A process that runs but never becomes healthy is stopped after START_TIMEOUT."""
         backend = p["backend"]
         started = time.time()
 
@@ -441,8 +546,10 @@ class ServerManager:
                 if not mine():
                     return
                 phase = self.state.get("phase")
+                if phase not in ("loading", "ready"):
+                    return  # status() saw the end first and failed it: its error stays
                 if not self._alive(backend):
-                    self._fail(p, backend, phase)
+                    self._died(p, backend, phase)
                     return
             if phase != "ready":
                 if self._healthy(backend):
@@ -463,7 +570,7 @@ class ServerManager:
                     Sys.kill_group(self.pid[backend], wait=10)
                     self.procs.pop(backend, None)
                     return
-            time.sleep(self.WATCH_EVERY)
+            time.sleep(self.WATCH_EVERY if phase == "ready" else min(self.WATCH_EVERY, self.LOAD_EVERY))
 
     def stop(self, keep_embed=False):
         with self.lock:
