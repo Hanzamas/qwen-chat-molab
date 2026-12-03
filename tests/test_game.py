@@ -12,7 +12,7 @@ from conftest import wait_idle
 from test_lang import _german_story
 
 GAME_KEYS = ("learn_reader", "learn_chunks", "learn_badges", "learn_stats", "learn_daily", "learn_boss", "learn_boss_open",
-             "learn_new_day", "learn_boss_done", "learn_bad")
+             "learn_new_day", "learn_boss_done", "learn_bad", "learn_rebuild", "learn_day")
 
 
 @pytest.fixture(autouse=True)
@@ -268,7 +268,7 @@ def test_quest_new_judge_reward_and_skip(engine, nb, fake, learner):
 def test_quests_are_offered_after_four_turns_and_judged_in_the_background(engine, nb, fake, learner, monkeypatch):
     chat = _german_story(nb, engine, game=True)
     S = nb["STORE"]
-    S.chat_settings(chat, learn_correct=False)
+    S.chat_settings(chat, learn_correct=False, learn_game_en=False)  # the German quests alone (English: its own tests)
     calls = []
     monkeypatch.setattr(learner, "_game_quietly", lambda cid, uid: calls.append((cid, uid)))
     for _ in range(4):
@@ -470,7 +470,6 @@ def boss_rules(fake, boss=None, wrong=(), guessable=()):
 
 def test_boss_ready_score_pass_and_fail(engine, nb, fake, learner):
     chat = _german_story(nb, engine, game=True)
-    S = nb["STORE"]
     learner.reader_set("de", 12)
     st = learner.boss_status("de")
     assert st == {"ready": False, "next_at": None, "full": False, "stars": 0, "band": "A1", "next_band": "A2"}
@@ -538,7 +537,7 @@ def test_badges_and_game_state(engine, nb, fake, learner, monkeypatch):
     assert next(b for b in badges if b["id"] == "words_50")["at"] and next(b for b in badges if b["id"] == "first_boss")["at"] is None
     state = learner.game_state(chat)
     assert set(state) == {"chat_id", "on", "lang", "reader", "quests", "chunks", "boss", "badges", "daily", "collection",
-                          "quality", "bad"}
+                          "quality", "bad", "readers", "bosses", "en_on"}
     assert state["on"] and state["lang"] == "de" and state["reader"]["band"] == "A0" and len(state["chunks"]) == 6
     assert state["collection"] == {"total": 50, "mastered": 0} and state["daily"] == {"done_today": False, "due": 5}
     assert state["boss"]["ready"] is False and state["quests"]["active"] == []

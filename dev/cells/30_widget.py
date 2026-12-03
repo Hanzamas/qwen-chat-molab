@@ -595,11 +595,13 @@ class ChatApp:
                "session": ("session", {}), "translate": ("translate", {"root": "mid"}),
                # game mode
                "game": ("game", {}), "game_set": ("game", {"on": "on"}), "reader_set": ("game", {"lang": "lang"}),
-               "reader_adjust": ("game", {"lang": "lang", "direction": "direction"}), "quest_new": ("quest", {}),
+               "reader_adjust": ("game", {"lang": "lang", "direction": "direction"}),
+               "quest_new": ("quest", {"lang": "lang"}),
                "quest_skip": ("game", {"qid": "qid"}), "collection": ("collection", {"lang": "lang"}),
-               "daily": ("daily", {}), "daily_done": ("daily_done", {}), "boss": ("boss", {}),
+               "daily": ("daily", {}), "daily_done": ("daily_done", {}), "boss": ("boss", {"lang": "lang"}),
                "boss_check": ("boss_result", {"id": "id"}), "quest_bad": ("quest", {"qid": "qid"}),
-               "boss_dispute": ("boss_result", {"id": "id", "qi": "qi"})}
+               "boss_dispute": ("boss_result", {"id": "id", "qi": "qi"}),
+               "rebuild_next": ("rebuild", {"lang": "lang"}), "rebuild_check": ("rebuild_result", {"id": "id"})}
 
     def _answer_failure(self, action, payload, error, req=None):
         """A command the page waits on failed before it could answer (bad or missing fields): answer with the error."""
@@ -1293,8 +1295,11 @@ class ChatApp:
     def c_skills(self):
         self._aux("skills", self.learner.skills(self._cur()), self._req)
 
-    def c_skill_add(self, lang, skill, points=1):
+    def c_skill_add(self, lang, skill, points=1, score=None):
+        """score: a shadowing result (0-100); a good one gives talk XP in game mode (Learner.talk)."""
         self._aux("skills", self.learner.skill_add(lang, skill, points, self._cur()), self._req)
+        if score is not None:
+            self.learner.talk(lang, score, self._cur())
 
     # game mode: the reader's level, quests, phrases, the word collection, the daily five, the weekly boss
     def _on_game(self, chat_id, ev):
@@ -1335,9 +1340,11 @@ class ChatApp:
     def c_game(self):
         self._game_answer("game", self.learner.game_state)
 
-    def c_game_set(self, on):
-        on = bool(on)
-        self._game_answer("game", lambda cid: self.learner.game_set(cid, on), {"on": on})
+    def c_game_set(self, on, en=None):
+        """Game mode on or off; en (true/false) switches the English track too."""
+        on, en = bool(on), (None if en is None else bool(en))
+        self._game_answer("game", lambda cid: self.learner.game_set(cid, on, en),
+                          {"on": on, **({} if en is None else {"en": en})})
         row = STORE.chat(self._cur()) if self._cur() else None
         if row:
             self.w.chat = self.chat_info(row)
@@ -1355,9 +1362,11 @@ class ChatApp:
             return self.learner.game_state(cid)
         self._game_answer("game", run, {"lang": lang, "direction": direction})
 
-    def c_quest_new(self):
-        cid = self._cur()
-        self._learn_job("quest", lambda: self.learner.quest_new(cid), "Couldn't think of a quest. Try again.")
+    def c_quest_new(self, lang=None):
+        """A new quest; lang "en" in a story in another language: an English builder quest (no model call)."""
+        cid, lang = self._cur(), (str(lang) if lang else None)
+        self._learn_job("quest", lambda: self.learner.quest_new(cid, lang=lang), "Couldn't think of a quest. Try again.",
+                        {"lang": lang or ""})
 
     def c_quest_skip(self, qid):
         def run(cid):
@@ -1399,9 +1408,11 @@ class ChatApp:
     def c_daily_done(self):
         self._game_answer("daily_done", self.learner.daily_done)
 
-    def c_boss(self):
-        cid = self._cur()
-        self._learn_job("boss", lambda: self.learner.boss(cid), "Couldn't record the voicemail. Try again.")
+    def c_boss(self, lang=None):
+        """The boss of a language (None: the story's; "en" with the English track)."""
+        cid, lang = self._cur(), (str(lang) if lang else None)
+        self._learn_job("boss", lambda: self.learner.boss(cid, lang=lang), "Couldn't record the voicemail. Try again.",
+                        {"lang": lang or ""})
 
     def c_boss_check(self, id, answers, reply=""):
         cid, bid = self._cur(), str(id)
@@ -1418,6 +1429,17 @@ class ChatApp:
         self._game_answer("boss_result", lambda cid: {**self.learner.boss_dispute(bid, qi, chat_id=cid), "id": bid},
                           {"id": bid, "qi": qi})
         self._game_push()
+
+    def c_rebuild_next(self, lang="en"):
+        """Rebuild: a sentence of the reader's own in pieces (aux rebuild; the answer stays in the backend)."""
+        lang = str(lang or "en")
+        self._game_answer("rebuild", lambda cid: self.learner.rebuild_next(lang), {"lang": lang})
+
+    def c_rebuild_check(self, id, order):
+        """Rebuild: the pieces in the reader's order (aux rebuild_result {"id", "right", "answer", "xp"})."""
+        rid = str(id)
+        self._game_answer("rebuild_result", lambda cid: {**self.learner.rebuild_check(rid, order, chat_id=cid), "id": rid},
+                          {"id": rid})
 
     # pamor
     def c_fame_suggest(self):

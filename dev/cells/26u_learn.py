@@ -502,9 +502,11 @@ class Learner(GameMixin):
         if not data["ok"]:
             self.engine.vocab_add(original[:500], data["corrected"], "; ".join(data["why"]), data["natural"], lang, "mistake")
         try:
-            if data["ok"] and self.game_on(chat_id, c) and Lang.code(c["cards"]) == lang \
-                    and self.own_words(typed, lang, (m.get("meta") or {}).get("inserted") or [], Reader.names(c["cards"])):
-                self._gain(chat_id, lang, self.OK_XP, "right first time")
+            if data["ok"] and self.game_on(chat_id, c):  # each language of the message that counts in this chat
+                inserted, names = (m.get("meta") or {}).get("inserted") or [], Reader.names(c["cards"])
+                for code in langs:
+                    if self._track_on(chat_id, code, c) and self.own_words(typed, code, inserted, names):
+                        self._gain(chat_id, code, self.OK_XP, "right first time")
         except Exception:
             pass
         self.engine.emit("history", chat_id)

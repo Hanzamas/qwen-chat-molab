@@ -1700,7 +1700,7 @@ function render({ model, el }) {
       <div class="qr-muted"><span class="sh-miss">missed</span> · <span class="sh-extra">extra</span></div>`;
     box.dataset.score = String(r.score);
     const pts = r.score >= 90 ? 3 : r.score >= 70 ? 2 : r.score >= 40 ? 1 : 0;
-    if (pts) send("skill_add", { lang, skill: "speak", points: pts });
+    if (pts) send("skill_add", { lang, skill: "speak", points: pts, score: r.score });  // a good score: talk XP in game mode
     if (state.sess && modal.contains(box)) state.sess.score = r.score;
   }
 
@@ -1892,6 +1892,12 @@ function render({ model, el }) {
   }
   // ---- chat view: the quest strip and the phrase bar above the message box ----
   const questMin = () => prefNow("qr-qmin", "0") === "1";
+  // a quest's language as a small text badge (DE, EN); a builder quest's model sentence behind "Show example"
+  const qLangOf = (q) => (q && ["de", "en"].includes(q.lang) ? q.lang : gameLang());
+  const qLangBadge = (q) => { const l = qLangOf(q);
+    return `<span class="qr-badge qr-qlang" aria-hidden="true">${l.toUpperCase()}</span><span class="qr-sr">${esc(LANG_NAMES[l] || l)} quest: </span>`; };
+  const exampleHTML = (q, where) => (q && q.kind === "builder" && q.example ? `<details class="qr-qex" data-key="qex-${where}-${esc(q.id)}" ${state.open.has(`qex-${where}-${q.id}`) ? "open" : ""}>
+    <summary>Show example</summary><div class="qr-qex-t" lang="en">${esc(q.example)}</div></details>` : "");
   function renderQuest() {
     const box = $(".qr-quest");
     const qs = gameOn() ? ((state.game.quests || {}).active || []) : [];
@@ -1899,11 +1905,11 @@ function render({ model, el }) {
     if (!qs.length) { box.innerHTML = ""; return; }
     const min = questMin();
     box.classList.toggle("min", min);
-    const head = `<div class="qr-quest-head">${icon("flag")}<span class="qr-quest-k">Quest</span><b>${esc(qs[0].title)}</b>${qs.length > 1 ? `<span class="qr-muted">+${qs.length - 1}</span>` : ""}
+    const head = `<div class="qr-quest-head">${icon("flag")}<span class="qr-quest-k">Quest</span>${qLangBadge(qs[0])}<b>${esc(qs[0].title)}</b>${qs.length > 1 ? `<span class="qr-muted">+${qs.length - 1}</span>` : ""}
       <button type="button" class="qr-icon qr-xs qr-quest-tog" data-act="quest-min" aria-expanded="${!min}" title="${min ? "Show the quest" : "Hide the quest details"}" aria-label="${min ? "Show the quest" : "Hide the quest details"}">${icon("down")}</button></div>`;
     box.innerHTML = head + (min ? "" : qs.map((q, i) => {
       const hints = (q.hint_chunks || []).map(chunkBy).filter(Boolean);
-      return `<div class="qr-quest-row">${i ? `<b class="qr-quest-t2">${esc(q.title)}</b>` : ""}<div class="qr-quest-goal">${esc(q.goal)}</div>
+      return `<div class="qr-quest-row">${i ? `<b class="qr-quest-t2">${qLangBadge(q)}${esc(q.title)}</b>` : ""}<div class="qr-quest-goal">${esc(q.goal)}</div>${exampleHTML(q, "s")}
         ${hints.length ? `<div class="qr-quest-hints" role="group" aria-label="Phrases for this quest">${hints.map(chunkChip).join("")}</div>` : ""}
         <div class="qr-quest-acts">${questBadBtn(q)}</div></div>`;
     }).join(""));
@@ -2055,14 +2061,20 @@ function render({ model, el }) {
     const Q = g.quests || {}, act = Q.active || [], done = Q.done || [];
     const rows = act.map((q) => {
       const hints = (q.hint_chunks || []).map(chunkBy).filter(Boolean);
-      return `<div class="qr-gquest"><div class="qr-gquest-top">${icon("flag")}<b>${esc(q.title)}</b>
+      return `<div class="qr-gquest" data-lang="${qLangOf(q)}"><div class="qr-gquest-top">${icon("flag")}${qLangBadge(q)}<b>${esc(q.title)}</b>
           <button type="button" class="qr-btn qr-sm" data-act="quest-skip" data-qid="${esc(q.id)}" aria-label="Skip the quest ${esc(q.title)}">Skip</button>${questBadBtn(q)}</div>
-        <div class="qr-gquest-goal">${esc(q.goal)}</div>${hints.length ? `<div class="qr-quest-hints" role="group" aria-label="Phrases for this quest">${hints.map(chunkChip).join("")}</div>` : ""}</div>`;
+        <div class="qr-gquest-goal">${esc(q.goal)}</div>${exampleHTML(q, "p")}${hints.length ? `<div class="qr-quest-hints" role="group" aria-label="Phrases for this quest">${hints.map(chunkChip).join("")}</div>` : ""}</div>`;
     }).join("");
-    const full = act.length >= 2;
+    const full = act.length >= 2, langs = gameLangs(g), enBusy = act.some((q) => q.lang === "en");
+    const newBtn = (lang) => {
+      const L = LANG_NAMES[lang] || "German", wait = state.questWait && (state.questLang || langs[0]) === lang;
+      const busy = lang === "en" && lang !== langs[0] && enBusy;
+      const why = full ? "Two quests are running. Finish or skip one first." : busy ? "An English quest is running. Finish or skip it first." : "";
+      return `<button type="button" class="qr-btn qr-sm" data-act="quest-new" data-lang="${lang}" ${state.questWait || full || busy ? "disabled" : ""} ${why ? `title="${why}"` : ""}>${icon("plus")}${wait ? "Thinking of a quest…" : langs.length > 1 ? `New ${L} quest` : "New quest"}</button>`;
+    };
     return `<div class="qr-gsec"><div class="qr-gsec-h" data-qhead tabindex="-1"><b>Quests</b>${done.length ? `<span class="qr-muted">${done.length} done lately</span>` : ""}</div>
       ${rows || '<div class="qr-muted">No quest right now. The story offers one every few turns, or ask for one.</div>'}
-      <div class="qr-row"><button type="button" class="qr-btn qr-sm" data-act="quest-new" ${state.questWait || full ? "disabled" : ""} ${full ? 'title="Two quests are running. Finish or skip one first."' : ""}>${icon("plus")}${state.questWait ? "Thinking of a quest…" : "New quest"}</button></div>
+      <div class="qr-row qr-wrap">${langs.map(newBtn).join("")}</div>
       ${done.length ? `<details class="qr-gdone" data-key="g-done" ${state.open.has("g-done") ? "open" : ""}><summary>Done lately</summary>${done.map((q) =>
         `<div class="qr-gdone-row">${icon("check")}<span><b>${esc(q.title)}</b>${q.why ? `<small>${esc(q.why)}</small>` : ""}</span></div>`).join("")}</details>` : ""}</div>`;
   }
@@ -2105,12 +2117,40 @@ function render({ model, el }) {
         <span class="qr-bdg-t"><b>${esc(b.title)}</b><small>${esc(b.desc || "")}</small><span class="qr-sr">${b.at ? "earned" : "not earned yet"}</span></span></div>`).join("")}</div></details>`;
   }
   const gameSwitch = (on) => `<button type="button" class="qr-switch" role="switch" aria-checked="${on}" data-act="game-toggle" aria-label="Game mode">${on ? "On" : "Off"}</button>`;
+  // the English track (beside a story in another language): English XP, builder quests, Rebuild and an English boss
+  const enTrackHTML = (g) => (g.lang === "en" ? "" : `<div class="qr-en-row"><span class="qr-en-l"><b>English track</b><span class="qr-muted">Your English counts too: XP, sentence quests and an English boss.</span></span>
+    <button type="button" class="qr-switch" role="switch" aria-checked="${!!g.en_on}" data-act="en-toggle" aria-label="English track">${g.en_on ? "On" : "Off"}</button></div>`);
+  // ---- Rebuild: a sentence of the reader's own, in pieces, to put back in order (the answer stays in the backend) ----
+  const rbLang = (g) => { const ls = gameLangs(g), R = state.rb; return R && ls.includes(R.lang) ? R.lang : ls.includes("en") ? "en" : ls[0]; };
+  const rbNew = (lang) => ({ lang, d: null, line: [], result: null, wait: 0, checking: 0, err: "", reveal: false });
+  function rebuildHTML(g) {
+    const ls = gameLangs(g), lang = rbLang(g), R = state.rb && state.rb.lang === lang ? state.rb : null, L = LANG_NAMES[lang] || "English";
+    const pick = ls.length > 1 ? `<div class="qr-row qr-rb-langs" role="group" aria-label="Rebuild language">${ls.map((l) => `<button type="button" class="qr-chip ${l === lang ? "on" : ""}" data-act="rb-lang" data-lang="${l}" aria-pressed="${l === lang}">${esc(CARD_NAMES[l] || l)}</button>`).join("")}</div>` : "";
+    const d = R && R.d, wait = !!(R && R.wait);
+    const next = (label) => `<button type="button" class="qr-btn qr-sm${d ? "" : " qr-primary"}" data-act="rb-next" data-lang="${lang}" ${wait ? "disabled" : ""}>${d ? "" : icon("play")}${wait ? "Getting a sentence…" : label}</button>`;
+    let body;
+    if (!d) body = `<div class="qr-muted">${R && R.err ? esc(R.err) : `Your own ${esc(L)} sentences come back in pieces. Put them back in order.`}</div><div class="qr-row">${next("Start")}</div>`;
+    else {
+      const chunks = Array.isArray(d.chunks) ? d.chunks.map(String) : [], used = new Set(R.line), res = R.result, all = R.line.length === chunks.length;
+      const piece = (i, k) => `<button type="button" class="qr-chip qr-rb-piece" data-act="${k == null ? "rb-put" : "rb-back"}" data-i="${k == null ? i : k}" lang="${lang}" ${res ? "disabled" : ""}
+        aria-label="${k == null ? "Add" : "Take back"}: ${esc(chunks[i])}">${esc(chunks[i])}</button>`;
+      const verdict = !res ? "" : res.reveal ? "" : res.right ? `<b class="qr-rb-ok">${icon("check")}Right!</b>${Number(res.xp) > 0 ? `<span class="qr-muted">+${Number(res.xp).toFixed(1)}</span>` : ""}` : "<b>Not quite.</b>";
+      body = `${d.meaning ? `<div class="qr-help">Meaning: ${esc(d.meaning)}</div>` : ""}
+        <div class="qr-rb-line${res && !res.reveal ? (res.right ? " ok" : " miss") : ""}" role="group" aria-label="Your sentence">${R.line.length ? R.line.map((i, k) => piece(i, k)).join("") : '<span class="qr-muted">Tap the pieces in order.</span>'}</div>
+        ${res ? "" : `<div class="qr-rb-pool" role="group" aria-label="Pieces">${chunks.map((c, i) => (used.has(i) ? "" : piece(i))).join("")}</div>`}
+        ${res ? `<div class="qr-rb-res" role="status">${verdict}<span>The sentence: <b lang="${lang}">${esc(res.answer || "")}</b></span></div>` : ""}
+        ${R.err ? `<div class="qr-muted">${esc(R.err)}</div>` : ""}
+        <div class="qr-row qr-wrap">${res ? "" : `<button type="button" class="qr-btn qr-sm qr-primary" data-act="rb-check" ${all ? "" : "disabled"} aria-busy="${!!R.checking}">${R.checking ? "Checking…" : "Check"}</button>
+          <button type="button" class="qr-btn qr-sm" data-act="rb-show">Show answer</button>`}${next("Next")}</div>`;
+    }
+    return `<div class="qr-gcard qr-rebuild" data-lang="${lang}"><div class="qr-gsec-h">${icon("swap")}<b>Rebuild</b><span class="qr-muted">${esc(CARD_NAMES[lang] || L)}</span></div>${pick}${body}</div>`;
+  }
   function playInner() {
     const c = get("chat"), g = state.game && state.game.chat_id === c.id ? state.game : null;
     const h = (on) => `<h4>${icon("gamepad")}Play <span class="qr-play-sw">${gameSwitch(on)}</span></h4>`;
     if (!g) return `${h(false)}<div class="qr-muted">Loading…</div>`;
     if (!g.on) return `${h(false)}<div class="qr-muted">Game mode turns the story into play: German sized to your level, quests, phrases to try, a word collection and a boss that opens each new level. No penalties.</div>`;
-    return `${h(true)}${readersHTML(g)}${questsHTML(g)}${dailyHTML(g)}${collHTML(g)}${badgesHTML(g)}${qualityHTML(g)}`;
+    return `${h(true)}${enTrackHTML(g)}${readersHTML(g)}${questsHTML(g)}${rebuildHTML(g)}${dailyHTML(g)}${collHTML(g)}${badgesHTML(g)}${qualityHTML(g)}`;
   }
   function playHTML() {
     const c = get("chat");
@@ -2894,8 +2934,32 @@ function render({ model, el }) {
         const L = LANG_NAMES[lang] || "German";
         ask("reader_adjust", "game", { lang, direction: dir });
         toast(dir === "easier" ? `Got it: simpler ${L} from the next reply.` : `Got it: a bit more ${L} from the next reply.`); break; }
-      case "quest-new": if (state.questWait) break; state.questWait = ask("quest_new", "quest"); renderPlay();
+      case "quest-new": { if (state.questWait) break; const lang = ["de", "en"].includes(btn.dataset.lang) ? btn.dataset.lang : gameLang();
+        state.questLang = lang; state.questWait = ask("quest_new", "quest", { lang }); renderPlay(); }
         clearTimeout(state.questTimer); state.questTimer = setTimeout(() => { if (state.questWait) { state.questWait = 0; renderPlay(); } }, 90000); break;
+      case "en-toggle": { const g = state.game; if (!g || !guard("en-toggle", 1200)) break;
+        const en = !g.en_on; ask("game_set", "game", { on: true, en }); g.en_on = en; renderGame(); break; }
+      case "rb-lang": { const l = btn.dataset.lang; if (!["de", "en"].includes(l)) break;
+        if (!state.rb || state.rb.lang !== l) state.rb = rbNew(l);
+        renderPlay(`[data-act="rb-lang"][data-lang="${l}"]`); break; }
+      case "rb-next": { const lang = btn.dataset.lang === "de" ? "de" : "en";
+        if (state.rb && state.rb.lang === lang && state.rb.wait) break;
+        const R = state.rb = state.rb && state.rb.lang === lang ? state.rb : rbNew(lang);
+        R.err = ""; R.wait = ask("rebuild_next", "rebuild", { lang }); renderPlay();
+        clearTimeout(state.rbTimer); state.rbTimer = setTimeout(() => { if (state.rb === R && R.wait) { R.wait = 0; renderPlay(); failToast("No sentence came back. Try again."); } }, 30000); break; }
+      case "rb-put": { const R = state.rb, i = Number(btn.dataset.i); if (!R || !R.d || R.result || !(i >= 0) || R.line.includes(i)) break;
+        const pool = [...btn.parentNode.querySelectorAll('[data-act="rb-put"]')], k = pool.indexOf(btn), nx = pool[k + 1] || pool[k - 1];
+        R.line.push(i); R.err = "";
+        renderPlay(nx ? `.qr-rb-pool [data-i="${nx.dataset.i}"]` : '[data-act="rb-check"]'); break; }
+      case "rb-back": { const R = state.rb, k = Number(btn.dataset.i); if (!R || !R.d || R.result || !(k >= 0) || k >= R.line.length) break;
+        const i = R.line.splice(k, 1)[0]; R.err = "";
+        renderPlay(R.line.length ? `.qr-rb-line [data-i="${Math.min(k, R.line.length - 1)}"]` : `.qr-rb-pool [data-i="${i}"]`); break; }
+      case "rb-check": case "rb-show": { const R = state.rb; if (!R || !R.d || R.result || R.checking) break;
+        const n = (R.d.chunks || []).length;
+        if (act === "rb-check" && R.line.length !== n) break;
+        const order = act === "rb-check" ? R.line.slice() : [...R.line, ...[...Array(n).keys()].filter((i) => !R.line.includes(i))];
+        R.reveal = act === "rb-show"; R.err = ""; R.checking = ask("rebuild_check", "rebuild_result", { id: R.d.id, order }); renderPlay();
+        clearTimeout(state.rbTimer); state.rbTimer = setTimeout(() => { if (state.rb === R && R.checking) { R.checking = 0; renderPlay(); failToast("No answer came back. Try again."); } }, 30000); break; }
       case "quest-skip": { const qid = btn.dataset.qid; if (!qid || !guard(`skip-${qid}`, 3000)) break;
         ask("quest_skip", "game", { qid }); break; }
       case "quest-bad": { const qid = btn.dataset.qid; if (!qid || state.questWait || !guard(`bad-${qid}`, 3000)) break;
@@ -3031,7 +3095,12 @@ function render({ model, el }) {
     else if (a.kind === "stt") sttDone(d || {});
     // game mode
     else if (a.kind === "game") {
-      if (failed) { failToast(String(d.error)); if (state.game && "on" in d && state.game.on === d.on) { state.game.on = !d.on; renderGame(); } return; }
+      if (failed) {
+        failToast(String(d.error));
+        if (state.game && "en" in d) { if (state.game.en_on === d.en) { state.game.en_on = !d.en; renderGame(); } }  // the English track switch back
+        else if (state.game && "on" in d && state.game.on === d.on) { state.game.on = !d.on; renderGame(); }
+        return;
+      }
       if (!d || typeof d !== "object" || (d.chat_id != null && d.chat_id !== get("chat").id)) return;
       state.game = d;
       renderGame();
@@ -3042,6 +3111,23 @@ function render({ model, el }) {
       state.questWait = 0; clearTimeout(state.questTimer);
       if (failed) failToast(String(d.error));
       renderPlay();
+    }
+    else if (a.kind === "rebuild") {
+      const R = state.rb;
+      if (!R || !R.wait) return;
+      R.wait = 0; clearTimeout(state.rbTimer);
+      if (failed) { R.err = String(d.error); renderPlay(); return; }
+      if (!d || !Array.isArray(d.chunks)) return;
+      state.rb = { ...rbNew(d.lang === "de" ? "de" : "en"), d };
+      renderPlay('.qr-rb-pool [data-act="rb-put"]');
+    }
+    else if (a.kind === "rebuild_result") {
+      const R = state.rb;
+      if (!R || !R.checking || !R.d || (d && d.id && d.id !== R.d.id)) return;
+      R.checking = 0; clearTimeout(state.rbTimer);
+      if (failed) { R.err = String(d.error); renderPlay(); return; }
+      R.result = { ...d, reveal: R.reveal && !d.right }; R.reveal = false;
+      renderPlay('[data-act="rb-next"]');
     }
     else if (a.kind === "collection") {
       state.collWait = false;

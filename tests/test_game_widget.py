@@ -278,3 +278,60 @@ def test_inserted_text_reaches_the_message_meta(app, engine, nb):
     app._run_command({"action": "send", "text": "Danke."})
     wait_idle(engine)
     assert "inserted" not in last_user()["meta"]
+
+
+def _no_old_corrections(nb):
+    """Rebuild takes the reader's corrected sentences from every chat: those of earlier tests out of the way."""
+    S = nb["STORE"]
+    for r in S.q("SELECT id FROM messages WHERE meta LIKE ?", ('%"correction"%',)):
+        S.update_message(r["id"], meta={k: v for k, v in (S.msg(r["id"])["meta"] or {}).items() if k != "correction"})
+
+
+def test_english_track_commands(app, engine, nb, fake, auxes):
+    _no_old_corrections(nb)
+    S = nb["STORE"]
+    chat = _german_story(nb, engine, game=True)
+    app.w.chat = {"id": chat}
+    a = _run(app, auxes, "game_set", 31, "game", on=True, en=False)
+    assert a["chat_id"] == chat and a["data"]["en_on"] is False and app.w.chat["settings"]["learn_game_en"] is False
+    a = _run(app, auxes, "quest_new", 32, "quest", lang="en")
+    assert a["data"] == {"error": "The English track is off. Switch it on in Play first.", "lang": "en"}
+    a = _run(app, auxes, "game_set", 33, "game", on=True, en=True)
+    assert a["data"]["en_on"] is True and set(a["data"]["readers"]) == {"de", "en"}
+    assert a["data"]["bosses"]["en"]["ready"] is False and a["data"]["readers"]["en"]["band"] == "B1"
+    n = len(fake["log"])
+    a = _run(app, auxes, "quest_new", 34, "quest", lang="en")
+    assert a["chat_id"] == chat and a["data"]["kind"] == "builder" and a["data"]["lang"] == "en" and a["data"]["example"]
+    assert len(fake["log"]) == n  # no model call
+    a = _run(app, auxes, "boss", 35, lang="en")
+    assert a["data"]["lang"] == "en" and "isn't ready" in a["data"]["error"]
+    a = _run(app, auxes, "rebuild_next", 36, "rebuild", lang="en")
+    assert a["data"] == {"error": "Write a few English sentences in the story first: they come back here to rebuild.",
+                         "lang": "en"}
+    text = "I walk to the door of the café."
+    S.add_message(chat, S.chat(chat)["head_id"], "user", text,
+                  meta={"typed": text, "correction": {"lang": "en", "ok": True, "original": text, "corrected": text,
+                                                      "natural": text, "natural_tr": "", "natural_id": "", "why": []}})
+    a = _run(app, auxes, "rebuild_next", 37, "rebuild", lang="en")
+    r = a["data"]
+    assert a["chat_id"] == chat and set(r) == {"id", "lang", "chunks", "meaning"} and len(r["chunks"]) == 4
+    right = ["I", "walk", "to the door", "of the café."]
+    auxes.clear()
+    a = _run(app, auxes, "rebuild_check", 38, "rebuild_result", id=r["id"], order=[r["chunks"].index(c) for c in right])
+    assert a["data"] == {"right": True, "answer": text, "xp": 0.2, "id": r["id"]}
+    ev = [x["data"] for x in auxes if x["kind"] == "game_event"]
+    assert [(e["type"], e["lang"], e["reason"]) for e in ev] == [("xp", "en", "rebuild")]
+    assert [x for x in auxes if x["kind"] == "game"][-1]["data"]["readers"]["en"]["value"] == pytest.approx(55.2)
+    a = _run(app, auxes, "rebuild_check", 39, "rebuild_result", id="r-gone", order=[0, 1, 2])
+    assert a["data"] == {"error": "That sentence is gone. Tap Next for a new one.", "id": "r-gone"}
+    a = _run(app, auxes, "rebuild_check", 40, "rebuild_result")  # fields missing: still an answer
+    assert a["data"]["error"].startswith("TypeError") and a["data"]["id"] == ""
+    # a good shadowing result: talk XP through the skill command the page already sends
+    auxes.clear()
+    a = _run(app, auxes, "skill_add", 41, "skills", lang="en", skill="speak", points=1, score=80)
+    assert a["data"]["en"]["speak"] >= 1
+    ev = [x["data"] for x in auxes if x["kind"] == "game_event"]
+    assert [(e["type"], e["lang"], e["reason"], e["gain"]) for e in ev] == [("xp", "en", "talk", pytest.approx(0.2))]
+    auxes.clear()
+    _run(app, auxes, "skill_add", 42, "skills", lang="en", skill="speak", points=1, score=40)
+    assert not [x for x in auxes if x["kind"] == "game_event"]
