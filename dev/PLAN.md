@@ -848,3 +848,20 @@ dicatat di bawah sebagai usulan.
       ketikan; fokus modal; indikator kernel tidak menjawab; file besar tidak dikirim ulang; dir="auto".
 - [ ] Belum: DNS rebinding antara cek host dan fetch browser; side request yang mengirim seluruh history (continue,
       state check, pilihan) masih memakai max_tokens tetap.
+
+### Anti-lemot dan pulih sendiri (selesai; belum dites di Molab/GPU asli)
+
+- [x] vLLM melayani 4 request sekaligus (`--max-num-seqs 4`, `QCHAT_PARALLEL`) dengan `--scheduling-policy priority`:
+      balasan cerita 0, yang ditunggu pembaca (Word order, Help me write, terjemahan yang diminta, koreksi) 1, kerja
+      latar 5. vLLM yang menolak priority dijalankan ulang sekali tanpa itu; kehabisan VRAM saat loading dengan 4
+      request dijalankan ulang sekali dengan 1 request. MTP selalu tetap. llama.cpp tetap `-np 1`.
+- [x] Server crash setelah READY: restart otomatis dengan setting sama, maks 2x per 30 menit (fase "restarting"); tidak
+      restart setelah Stop atau ganti model; log crash disimpan (tersensor).
+- [x] Perintah UI tidak lagi jalan di thread kernel: satu worker berurutan, Stop langsung.
+- [x] Heartbeat tiap 2 detik: "Working…" saat perintah lama; 8 detik tanpa detak → banner + kirim ulang tiap 2 detik;
+      25 detik → reload otomatis (maks 1 per 2 menit, berhenti setelah 2 dalam 5 menit) dengan draft dan perintah yang
+      belum terkirim dipulihkan tanpa dobel.
+- [x] Save/Load DB per potongan ~1 MB dengan progress bar (Save pakai salinan sqlite backup).
+- [x] History: update latar digabung (≤4/detik) dan hanya item yang berubah dikirim dan digambar ulang.
+- [ ] Belum terverifikasi: perilaku transport marimo di Molab (reload di iframe, storage, websocket putus), vLLM
+      priority + MTP di GPU nyata, memori CUDA graph untuk 4 request.

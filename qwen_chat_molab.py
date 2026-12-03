@@ -114,6 +114,9 @@ def _(Path, SimpleNamespace, json, os, re, secrets):
         SERVED_NAME="qwen-chat",
         # QCHAT_BASE_URL points the chat at another OpenAI-compatible server (tests use a fake one).
         BASE_URL=os.environ.get("QCHAT_BASE_URL", ""),
+        # Requests vLLM serves at once (the story reply, what the reader asked for, background work); it schedules them by
+        # priority, so the story goes first. llama.cpp keeps one slot (see _llama_cmd).
+        PARALLEL=max(1, int(os.environ.get("QCHAT_PARALLEL", "4"))),
         VENV=Path.home() / "vllm-env",
         VLLM_VERSION="0.32.0",
         LLAMA_DIR=Path.home() / "llama.cpp",
@@ -533,9 +536,12 @@ def _(
         Used by the control cells and by the chat's model switcher."""
 
         WATCH_EVERY = 3  # seconds between two looks at the model server
+        LOAD_EVERY = 1  # while it loads: READY shows up to two seconds sooner (a local health check costs nothing)
         # A server process that runs but never answers its health check is given up after this (loading a large model
         # from a slow disk and compiling kernels takes a while, so it is generous).
         START_TIMEOUT = float(os.environ.get("QCHAT_START_TIMEOUT", "2700"))
+        # A server that crashes after READY is started again by itself, at most this many times in this many seconds.
+        RESTART_LIMIT, RESTART_WINDOW = 2, 30 * 60
 
         def __init__(self, adopt=None):
             """adopt: the manager of the previous run of this cell (already retired). Its model server processes keep
@@ -548,17 +554,24 @@ def _(
             self.procs = dict(adopt.procs) if adopt is not None else {}
             self.gen = getattr(adopt, "gen", 0) + 1 if adopt is not None else 0
             self.dead = False
+            # priority: vLLM schedules by request priority (LLM.lane); parallel: requests it serves at once;
+            # files: what the server was started from (a restart after a crash uses them); restarts: when it was restarted.
             self.state = {"phase": "idle", "preset": None, "ctx": None, "mtp": False, "embed": False,
-                          "warnings": [], "error": "", "started": None}
+                          "warnings": [], "error": "", "started": None, "priority": False, "parallel": 1,
+                          "files": {}, "restarts": []}
             try:
                 saved = json.loads(self.state_file.read_text())
-                if saved.get("preset") and any(self._alive(k) for k in ("vllm", "llama")):
+                # the previous manager of this kernel was retired in the middle of a restart after a crash: finish it
+                restarting = adopt is not None and saved.get("phase") == "restarting"
+                if saved.get("preset") and (restarting or any(self._alive(k) for k in ("vllm", "llama"))):
                     self.state.update(saved)
                     if saved.get("backend") == "llama" and self._alive("llama"):
                         self._start_proxy(saved["ctx"])
                     # nobody watches an adopted server otherwise: it would stay "loading", or stay green after a crash
                     p = PRESETS.get(saved["preset"])
-                    if p and self.state.get("phase") in ("loading", "ready"):
+                    if p and restarting:
+                        threading.Thread(target=self._restart, args=(p, p["backend"], self.gen), daemon=True).start()
+                    elif p and self.state.get("phase") in ("loading", "ready"):
                         threading.Thread(target=self._watch, args=(p, {}, saved.get("ctx"), self.gen), daemon=True).start()
             except (FileNotFoundError, ValueError):
                 pass
@@ -608,8 +621,9 @@ def _(
                     "embed_ready": self.embed_ready()}
 
         def check(self):
-            """A server that was loading or ready and whose process has ended is failed now, with the log's error lines
-            (the widget asks every few seconds; the watcher may be a few seconds away). Never waits for the lock."""
+            """A server that was loading or ready and whose process has ended is failed now, with the log's error lines,
+            or started again (_died) (the widget asks every few seconds; the watcher may be a few seconds away). Never
+            waits for the lock."""
             p = self.preset()
             if not p or self.dead or self.state.get("phase") not in ("loading", "ready"):
                 return
@@ -620,7 +634,7 @@ def _(
                 return  # a start or stop is running: it sets the phase itself
             try:
                 if self.preset() is p and self.state.get("phase") in ("loading", "ready") and not self._alive(backend):
-                    self._fail(p, backend, self.state.get("phase"))
+                    self._died(p, backend, self.state.get("phase"))
             finally:
                 self.lock.release()
 
@@ -734,8 +748,11 @@ def _(
                 # finished too late is dropped instead of leaving a second server on the GPU.
                 self.gen = getattr(self, "gen", 0) + 1
                 gen = self.gen
+                # priority: tried with every vLLM start; _died starts it once without when this vLLM refuses it.
+                # A start by the reader begins a new count of restarts after a crash.
                 self.state.update(phase="downloading", preset=name, ctx=ctx, mtp=bool(mtp and p.get("mtp")),
-                                  embed=embed, warnings=[], error="", started=time.time())
+                                  embed=embed, warnings=[], error="", started=time.time(),
+                                  priority=p["backend"] == "vllm", files={}, restarts=[], parallel_cap=None)
                 if embed_model in EMBEDDERS:
                     self.state["embed_model"] = embed_model
                 self._save()
@@ -765,15 +782,19 @@ def _(
             threading.Thread(target=self._watch, args=(p, files, ctx, gen), daemon=True).start()
             return self.state
 
-        def _vllm_cmd(self, p, files, ctx, mtp):
+        def _vllm_cmd(self, p, files, ctx, mtp, priority=True, parallel=None):
             yarn = ctx > p["max_ctx"]
             top = p["thinking"][-1]
             cmd = [str(CFG.VLLM_BIN), "serve", str(files["model"]), "--served-model-name", CFG.SERVED_NAME,
                    "--host", "127.0.0.1", "--port", str(CFG.PORT), "--api-key", CFG.API_KEY,
                    "--max-model-len", str(ctx),
-                   # One long conversation: all the memory, no batch sharing.
+                   # One long conversation: all the memory for its KV cache.
                    "--gpu-memory-utilization", self.embed_spec()["vllm_util"] if self.state.get("embed") else "0.94",
-                   "--max-num-seqs", "1",
+                   # Several requests at once (the story reply, what the reader asked for, background work), the lowest
+                   # priority number first (LLM.lane). They share the one KV cache: a long story still gets all of it, and
+                   # when it runs short vLLM preempts the request with the lowest priority. Nothing here is sized by the
+                   # number of requests except vLLM's own CUDA-graph batch sizes (a few small graphs more than with one).
+                   "--max-num-seqs", str(parallel or CFG.PARALLEL), *(["--scheduling-policy", "priority"] if priority else []),
                    # Every turn resends the whole history; prefix caching reuses its KV instead of recomputing it.
                    "--enable-prefix-caching", "--max-num-batched-tokens", "8192",
                    "--reasoning-parser", p["reasoning_parser"], "--enable-auto-tool-choice",
@@ -798,6 +819,8 @@ def _(
             return cmd
 
         def _llama_cmd(self, p, files, ctx, mtp):
+            # One slot (-np 1): llama.cpp has no request priorities, and a second slot would push the story's cached
+            # prompt out of the KV cache (a long story would then be read again from the start on the next turn).
             cmd = [str(self.llama_bin()), "-m", str(files["model"]), "--alias", CFG.SERVED_NAME,
                    "--host", "127.0.0.1", "--port", str(CFG.LLAMA_PORT), "--api-key", CFG.API_KEY,
                    "-c", str(ctx), "-ngl", "999", "-np", "1", "-fa", "on", "--jinja", "--reasoning-format", "deepseek",
@@ -815,8 +838,12 @@ def _(
 
         def _launch(self, p, files, ctx, mtp):
             backend = p["backend"]
+            # what a restart after a crash starts again from (paths only); priority and parallel for LLM.chat and the UI
+            self.state.update(files={k: str(v) for k, v in files.items() if v},
+                              priority=backend == "vllm" and bool(self.state.get("priority")),
+                              parallel=min(CFG.PARALLEL, self.state.get("parallel_cap") or CFG.PARALLEL) if backend == "vllm" else 1)
             if backend == "vllm":
-                cmd = self._vllm_cmd(p, files, ctx, mtp)
+                cmd = self._vllm_cmd(p, files, ctx, mtp, priority=self.state["priority"], parallel=self.state["parallel"])
                 env = {**os.environ, "VLLM_ALLOW_LONG_MAX_MODEL_LEN": "1", "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
                        # FlashInfer JIT looks for ninja and nvcc on PATH; molab does not export the CUDA bin dir.
                        "PATH": f"{CFG.VLLM_BIN.parent}:/usr/local/cuda/bin:{os.environ.get('PATH', '')}",
@@ -843,6 +870,18 @@ def _(
             threading.Thread(target=self.proxy.serve_forever, daemon=True).start()
 
         SPEC_ERROR = re.compile(r"specul|draft[_ ]?model|drafter|\bmtp\b|eagle|gemma4_mtp|spec-type|spec_draft", re.I)
+        # vLLM refused --scheduling-policy priority: an unknown option or value to its argument parser, or a feature it
+        # cannot combine with priority scheduling. Both words on one line, so its startup dump of the options never counts.
+        PRIORITY_ERROR = re.compile(
+            r"(?:unrecogni[sz]ed argument|invalid choice|unknown (?:argument|option)|not (?:yet )?supported|unsupported|"
+            r"not implemented|NotImplementedError|does not support)[^\n]*(?:scheduling[-_ ]policy|priority)"
+            r"|(?:scheduling[-_ ]policy|priority)[^\n]*(?:unrecogni[sz]ed|invalid choice|unknown|not (?:yet )?supported|"
+            r"unsupported|not implemented|does not support)", re.I)
+
+        @staticmethod
+        def _oom(log_tail):
+            low = log_tail.lower()
+            return "out of memory" in low or "outofmemory" in low
 
         @staticmethod
         def jit_logs(log_tail):
@@ -885,13 +924,86 @@ def _(
             if was == "ready":
                 error = ("The model server stopped after it was ready (at a long context this is often the GPU running out "
                          "of memory). Start it again, with a smaller context if it happens again.\n" + error)
+                n = len([t for t in self.state.get("restarts") or [] if time.time() - t < self.RESTART_WINDOW])
+                if n:
+                    error = (f"It crashed again after {n} automatic restart(s) in {self.RESTART_WINDOW // 60} minutes, so "
+                             f"it is not restarted again by itself.\n" + error)
             self.state.update(phase="failed", error=error + self.jit_logs(log_tail) + self.hint(log_tail, p))
             self._save()
 
+        def _died(self, p, backend, was):
+            """The server process ended by itself while loading or in use (the caller holds the lock). Started again where
+            that helps, with MTP and every other setting as before: once without priority scheduling when this vLLM refuses
+            it, and after a crash in use, at most RESTART_LIMIT times in RESTART_WINDOW. Failed with the log's cause
+            otherwise, and when it was not started by this version (its files are not known)."""
+            log_tail = Sys.tail(self.logf[backend], 400)
+            if not (self.state.get("files") or {}).get("model"):
+                return self._fail(p, backend, was)
+            if was == "loading" and backend == "vllm" and self.state.get("priority") and self.PRIORITY_ERROR.search(log_tail):
+                self.state["priority"] = False
+                return self._restart_soon(backend, log_tail, "This vLLM refused priority scheduling, so the server was started "
+                                          "again without it: requests are served in the order they come.")
+            if was == "loading" and backend == "vllm" and self._oom(log_tail) and (self.state.get("parallel") or 1) > 1:
+                self.state["parallel_cap"] = 1  # the extra CUDA graphs of several requests may be what did not fit
+                return self._restart_soon(backend, log_tail, "The GPU ran out of memory while loading with several requests at "
+                                          "once, so the server was started again serving one request at a time.")
+            if was == "ready":
+                now = time.time()
+                recent = [t for t in self.state.get("restarts") or [] if now - t < self.RESTART_WINDOW]
+                if len(recent) < self.RESTART_LIMIT:
+                    self.state["restarts"] = recent + [now]
+                    note = f"Restarted after a crash ({len(recent) + 1}/{self.RESTART_LIMIT})."
+                    if self._oom(log_tail):
+                        note += " The log points to the GPU running out of memory: pick a smaller context if it happens again."
+                    return self._restart_soon(backend, log_tail, note)
+            self._fail(p, backend, was)
+
+        def _restart_soon(self, backend, log_tail, note):
+            """Phase "restarting" with the note among the warnings; a thread starts the server again (the caller holds the
+            lock). The watcher of the dead process ends (new gen); stop() or a new start() cancels the restart."""
+            self.gen = getattr(self, "gen", 0) + 1
+            warnings = [w for w in self.state.get("warnings") or [] if not w.startswith("Restarted after a crash")]
+            self.state.update(phase="restarting", error="", warnings=warnings + [note])
+            try:  # the new process writes a fresh log: keep the crash's (Sys.tail took the API key out)
+                (CFG.LOG_DIR / f"{backend}.crash.log").write_text(log_tail)
+            except OSError:
+                pass
+            self._save()
+            threading.Thread(target=self._restart, args=(self.preset(), backend, self.gen), daemon=True).start()
+
+        def _restart(self, p, backend, gen):
+            """Start the same preset again with the same context, MTP, embedder and model files, then watch it."""
+            def mine():
+                return (not self.dead and self.gen == gen and self.state.get("phase") == "restarting"
+                        and self.preset() is p)
+            if self.state.get("embed") and mine():
+                try:
+                    self.embed_start()  # first, as in start(); nothing happens when it still runs
+                except Exception as e:
+                    with self.lock:
+                        self.state["warnings"] = list(self.state.get("warnings") or []) + [
+                            Sys.redact(f"The embedder could not be started again: {type(e).__name__}: {str(e)[:200]}")]
+            with self.lock:
+                if not mine():
+                    return  # stopped, switched to another model or replaced meanwhile
+                # what is left of the dead server (its engine processes) must free the GPU first
+                Sys.kill_group(self.pid[backend], wait=10)
+                self.procs.pop(backend, None)
+                files = {k: Path(v) for k, v in (self.state.get("files") or {}).items()}
+                ctx = self.state["ctx"]
+                try:
+                    self._launch(p, files, ctx, self.state.get("mtp"))
+                except Exception as e:
+                    self.state.update(phase="failed", error=Sys.redact(
+                        f"Starting the model server again failed: {type(e).__name__}: {e}"))
+                    self._save()
+                    return
+            self._watch(p, files, ctx, gen)
+
         def _watch(self, p, files, ctx, gen=None):
             """Marks the server ready once it answers, then keeps watching: a crash while in use (vLLM out of memory at a
-            long context) turns the phase to failed instead of leaving it green while every request fails. A process that
-            runs but never becomes healthy is stopped after START_TIMEOUT."""
+            long context) starts it again (_died) or turns the phase to failed instead of leaving it green while every
+            request fails. A process that runs but never becomes healthy is stopped after START_TIMEOUT."""
             backend = p["backend"]
             started = time.time()
 
@@ -903,8 +1015,10 @@ def _(
                     if not mine():
                         return
                     phase = self.state.get("phase")
+                    if phase not in ("loading", "ready"):
+                        return  # status() saw the end first and failed it: its error stays
                     if not self._alive(backend):
-                        self._fail(p, backend, phase)
+                        self._died(p, backend, phase)
                         return
                 if phase != "ready":
                     if self._healthy(backend):
@@ -925,7 +1039,7 @@ def _(
                         Sys.kill_group(self.pid[backend], wait=10)
                         self.procs.pop(backend, None)
                         return
-                time.sleep(self.WATCH_EVERY)
+                time.sleep(self.WATCH_EVERY if phase == "ready" else min(self.WATCH_EVERY, self.LOAD_EVERY))
 
         def stop(self, keep_embed=False):
             with self.lock:
@@ -1289,7 +1403,8 @@ def _(SERVERS, Sys, mo, time):
         phase = st["phase"]
         kinds = {"ready": "success", "failed": "danger"}
         titles = {"idle": "Not started.", "downloading": "Downloading model…", "loading": "Loading model…",
-                  "ready": "READY: the chat is ready to use.", "failed": "Server failed."}
+                  "ready": "READY: the chat is ready to use.", "failed": "Server failed.",
+                  "restarting": "Restarting the model server…"}
         head = f"**{titles.get(phase, phase)}**"
         if st.get("preset"):
             head += f" {st['preset']} · context {st['ctx']:,} · MTP {'on' if st.get('mtp') else 'off'}"
@@ -5676,6 +5791,12 @@ def _(CFG, SERVERS, Sys, json, threading, time, urllib):
             """The priority of requests made by the current thread (STORY unless a lane says otherwise)."""
             return getattr(self._local, "p", self.STORY)
 
+        def scheduled(self):
+            """The server schedules by priority: vLLM started with --scheduling-policy priority. Only then may a request
+            carry one (vLLM refuses any priority but 0 under its default policy; llama.cpp has none)."""
+            p = self.servers.preset() or {}
+            return p.get("backend") == "vllm" and bool(self.servers.state.get("priority"))
+
         def _hdr(self):
             return {"Content-Type": "application/json", "Authorization": f"Bearer {CFG.API_KEY}"}
 
@@ -5739,6 +5860,8 @@ def _(CFG, SERVERS, Sys, json, threading, time, urllib):
                 body["tools"] = tools
                 body["tool_choice"] = tool_choice or "auto"
             LLM.spec_safe(body, cur, self.servers.state.get("mtp"))
+            if self.scheduled():
+                body["priority"] = self.priority()
             req = urllib.request.Request(cur["base_url"] + "/chat/completions", data=json.dumps(body).encode(), headers=self._hdr())
             acc = {"content": "", "reasoning": "", "calls": {}, "usage": None, "finish": None, "t_think": None, "t_answer": None}
             resp = urllib.request.urlopen(req, timeout=timeout)
@@ -5838,7 +5961,7 @@ def _(CFG, SERVERS, Sys, json, threading, time, urllib):
 
 
     LLM_CLIENT = LLM(SERVERS)
-    return (LLM_CLIENT,)
+    return LLM, LLM_CLIENT
 
 
 @app.cell(hide_code=True)
@@ -7894,7 +8017,8 @@ def _(Lang, RELATIONS, Relations, TXT, hashlib, io, json, re, time, zipfile):
                     cur = None
                     sib = [k["id"] for k in kids.get(m["parent_id"], []) if k["role"] == "user"]
                     a = att_meta.get(m["id"])
-                    items.append({"kind": "user", "id": m["id"], "n": n, "content": m["meta"].get("typed", m["content"]),
+                    items.append({"kind": "user", "id": m["id"], "key": f"user-{m['id']}", "n": n,
+                                  "content": m["meta"].get("typed", m["content"]),
                                   "ooc": bool(m["ooc"]), "pinned": bool(m["pinned"]), "time_skip": m["meta"].get("time_skip"),
                                   "attachments": (a["names"].split("|") if a else []), "notes": m["meta"].get("notes") or [],
                                   "has_note": bool(m["meta"].get("ephemeral")),
@@ -7905,7 +8029,9 @@ def _(Lang, RELATIONS, Relations, TXT, hashlib, io, json, re, time, zipfile):
                     if cur is None:
                         parent = m["parent_id"]
                         sib = [k["id"] for k in kids.get(parent, []) if k["role"] == "assistant"]
-                        cur = {"kind": "bot", "id": m["id"], "root": m["id"], "n": n, "ids": [], "content": "", "reasoning": "",
+                        # key: the item's name across views (a patch of the page's history names items by it)
+                        cur = {"kind": "bot", "id": m["id"], "root": m["id"], "key": f"bot-{m['id']}", "n": n, "ids": [],
+                               "content": "", "reasoning": "",
                                "tools": [], "stats": None, "flags": [], "choices": None, "dice": [], "pinned": False,
                                "partial": False, "ooc": False, "fact_warnings": [], "continuity": [],
                                "swipe": [sib.index(m["id"]) + 1 if m["id"] in sib else 1, max(1, len(sib))]}
@@ -7942,7 +8068,8 @@ def _(Lang, RELATIONS, Relations, TXT, hashlib, io, json, re, time, zipfile):
                 if m["id"] in chapters:
                     items[-1]["chapter"] = chapters[m["id"]]
                 for s in sums.get(m["id"], []):
-                    items.append({"kind": "summary", "id": f"s{s['id']}", "text": s["text"], "level": s["level"],
+                    items.append({"kind": "summary", "id": f"s{s['id']}", "key": f"summary-s{s['id']}", "text": s["text"],
+                                  "level": s["level"],
                                   "range": [pos.get(s["from_id"], 0) + 1, n]})
                     cur = None
             rows = {m["id"]: m for m in path}
@@ -8119,6 +8246,7 @@ def _(
     EngineView,
     Files,
     KNOW,
+    LLM,
     LLM_CLIENT,
     Lang,
     MEM,
@@ -10124,6 +10252,11 @@ def _(
                     pass
 
         def _idle_once(self):
+            # checks, compaction, the AFK and off-screen ticks: behind the story and what the reader asked for
+            with LLM_CLIENT.lane(LLM.BACKGROUND):
+                self._idle_work()
+
+        def _idle_work(self):
             if self.dead or self.importing or self.busy or self.bg_busy or not self.servers.ready():
                 return
             # Claim the slot atomically, then look again: a Load sets its flag outside the engine lock.
@@ -10416,7 +10549,17 @@ def _(
 
 
 @app.cell(hide_code=True)
-def _(hashlib, os, re, thinking_budget, thinking_kwargs, threading, time):
+def _(
+    LLM,
+    LLM_CLIENT,
+    hashlib,
+    os,
+    re,
+    thinking_budget,
+    thinking_kwargs,
+    threading,
+    time,
+):
     TRANSLATE_ID = """Translate the roleplay passage below into Indonesian for a reader who follows the story in English.
     Return ONLY JSON: {{"paras": ["...", "..."]}} with exactly {n} items, one per numbered paragraph, in the same order.
 
@@ -10599,7 +10742,9 @@ def _(hashlib, os, re, thinking_budget, thinking_kwargs, threading, time):
                     return
                 error = ""
                 try:
-                    ok = self.translate(*job, stop=e.bg_cancel)
+                    # a reply the reader asked for goes before background work, never before the story
+                    with LLM_CLIENT.lane(LLM.ASKED if job in self._asked else LLM.BACKGROUND):
+                        ok = self.translate(*job, stop=e.bg_cancel)
                 except Exception as ex:  # the server failed: a failed try like an unusable answer
                     ok, error = False, f"{type(ex).__name__}: {str(ex)[:200]}"
                 if ok:
@@ -10751,6 +10896,8 @@ def _(hashlib, os, re, thinking_budget, thinking_kwargs, threading, time):
 @app.cell(hide_code=True)
 def _(
     AnyEvent,
+    LLM,
+    LLM_CLIENT,
     Lang,
     TXT,
     Translator,
@@ -11161,7 +11308,8 @@ def _(
                     continue
                 stop = AnyEvent(e.bg_cancel, self.halt)
                 try:
-                    self.correct(chat_id, uid, stop=stop, expect=want)
+                    with LLM_CLIENT.lane(LLM.ASKED):  # the reader waits for it under their message
+                        self.correct(chat_id, uid, stop=stop, expect=want)
                     if not stop.is_set():
                         return  # stored, noted as failed, or nothing to check
                 except Exception as ex:
@@ -11492,7 +11640,8 @@ def _(
                 job = self._next_auto()
                 if not job or e.busy:
                     return
-                self.study(*job, stop=e.bg_cancel)
+                with LLM_CLIENT.lane(LLM.BACKGROUND):
+                    self.study(*job, stop=e.bg_cancel)
             finally:
                 e.end_bg()
 
@@ -11989,6 +12138,8 @@ def _():
           <div class="qr-backup"></div>
           <div class="qr-row"><button class="qr-btn qr-sm" data-act="save-db">${icon("download")}Save</button>
             <button class="qr-btn qr-sm" data-act="load-db">${icon("upload")}Load</button></div>
+          <div class="qr-xfer" role="status" aria-live="polite" hidden><span class="qr-xfer-t"></span>
+            <div class="qr-xfer-bar" role="progressbar" aria-label="Progress" aria-valuemin="0" aria-valuemax="100"><i></i></div></div>
         </div>
       </aside>
       <section class="qr-main">
@@ -12069,14 +12220,32 @@ def _():
       // Commands carry a sequence number and stay in the outbox until Python acknowledges them. The command traitlet is
       // synced as a value and marimo merges updates that queue up while the kernel is busy (only the last arrives), so
       // every message repeats all unacknowledged commands before its last one; Python skips the ones it already ran.
-      // A big command (attachments, a database, a recording) ends its message: the commands after it wait for its ack
-      // instead of carrying its payload again each. A message without an answer is sent again after a while.
+      // A big command (attachments, a piece of a database, a recording) ends its message: the commands after it wait for
+      // its ack instead of carrying its payload again each. A message without an answer is sent again after a while.
       const sid = Math.random().toString(36).slice(2) + Date.now().toString(36);
       const BIG = 64 * 1024;
       const sizeOf = (v) => (typeof v === "string" ? v.length : Array.isArray(v) ? v.reduce((n, x) => n + sizeOf(x), 0)
         : v && typeof v === "object" ? Object.values(v).reduce((n, x) => n + sizeOf(x), 0) : 8);
       let outbox = [], seq = 0, flushTimer = 0, retryTimer = 0, retryMs = 0, connTimer = 0;
       const acked = new Set();  // run on every ack with its sequence number
+      // This browser's storage (drafts, what goes again after a reload). Any access may fail (a private window, a sandboxed
+      // frame): everything works without it.
+      const stor = (kind) => { try { return window[kind] || null; } catch (e) { return null; } };
+      const sget = (kind, k) => { try { const st = stor(kind); return st ? st.getItem(k) : null; } catch (e) { return null; } };
+      const sset = (kind, k, v) => { try { const st = stor(kind); if (!st) return false; st.setItem(k, v); return true; } catch (e) { return false; } };
+      const sdel = (kind, k) => { try { const st = stor(kind); if (st) st.removeItem(k); } catch (e) { /* nothing was kept */ } };
+      // Heartbeat: Python bumps "beat" every 2 s from a thread of its own. Beat on time and a command unanswered for a
+      // while: the notebook is busy with it ("Working…"). No beat for a while: the connection is lost; unanswered commands
+      // go again every 2 s, and after a longer silence the page reloads itself (a fresh connection), keeping the draft and
+      // the unanswered commands, which go once more after the reload.
+      const LOST_MS = 8000, RELOAD_MS = 25000, WORKING_MS = 6000;
+      let hasBeat = model.get("beat") != null, beatAt = Date.now(), visibleSince = Date.now(), conn = "";
+      const beatAge = () => Date.now() - beatAt;
+      const isLost = () => hasBeat && beatAge() >= LOST_MS;
+      const post = (s, batch) => {
+        try { model.set("command", { n: Date.now() + Math.random(), sid: s, batch }); model.save_changes(); }
+        catch (e) { /* no connection: the retry sends it again */ }
+      };
       const flush = (retry = false) => {
         flushTimer = 0;
         if (outbox.length) {
@@ -12084,28 +12253,96 @@ def _():
           const head = b < 0 ? outbox : outbox.slice(0, b + 1);
           if (retry || head.some((o) => !o.sent)) {
             head.forEach((o) => { o.sent = true; });
-            model.set("command", { n: Date.now() + Math.random(), sid, batch: head.map((o) => o.cmd) });
-            model.save_changes();
+            post(sid, head.map((o) => o.cmd));
           }
         }
         armRetry();
       };
-      function armRetry() {
+      // Unanswered commands go again every 2 s while the connection is lost (a big one every 15 s); otherwise after 8 s,
+      // then 16, 32… up to 2 minutes (a big one first after 30 s).
+      function armRetry(now = false) {
         if (!outbox.length) { clearTimeout(retryTimer); retryTimer = 0; retryMs = 0; return; }
-        if (retryTimer) return;
-        retryMs = retryMs ? Math.min(retryMs * 2, 120000) : outbox.some((o) => o.big && o.sent) ? 30000 : 8000;
+        if (retryTimer && !now) return;
+        clearTimeout(retryTimer);
+        const big = outbox.some((o) => o.big);
+        retryMs = isLost() ? (big ? 15000 : 2000)
+          : retryMs ? Math.min(retryMs * 2, 120000) : outbox.some((o) => o.big && o.sent) ? 30000 : 8000;
         retryTimer = setTimeout(() => { retryTimer = 0; flush(true); }, retryMs);
       }
-      // No answer for a while (connection lost, or the kernel busy with a long task): say so above the message box.
+      // The line above the message box: working on it (quiet), connection lost (with Reload), the kernel not answering.
+      // A notebook without a heartbeat gets the old notice after 6 s without an answer.
       function syncConn() {
         const box = $(".qr-conn");
         const age = outbox.length ? Date.now() - outbox[0].t : 0;
+        const was = conn;
+        if (hasBeat) {
+          if (isLost()) { maybeReload(); conn = state.gaveUp ? "dead" : "lost"; }
+          else conn = age >= WORKING_MS ? "working" : "";
+        } else conn = age >= 6000 ? "slow" : "";
+        if (conn === "lost" && was !== "lost" && was !== "dead") armRetry(true);
         if (box) {
-          box.hidden = age < 6000;
-          if (!box.hidden) box.innerHTML = `${icon("warn")}<span>No answer from the notebook for ${Math.round(age / 1000)} s (connection lost, or a long task running). What you did last goes through when it answers.</span>`;
+          const reload = `<button type="button" class="qr-btn qr-sm" data-act="reload-page">Reload</button>`;
+          const html = conn === "working" ? `<i class="qr-conn-dot" aria-hidden="true"></i><span>Working…</span>`
+            : conn === "lost" ? `${icon("warn")}<span>Connection to the notebook lost. Reconnecting…</span>${reload}`
+            : conn === "dead" ? `${icon("warn")}<span>The notebook kernel is not answering. Restart it in Molab.</span>${reload}`
+            : conn === "slow" ? `${icon("warn")}<span>No answer from the notebook for ${Math.round(age / 1000)} s (connection lost, or a long task running). What you did last goes through when it answers.</span>`
+            : "";
+          box.hidden = !html;
+          box.classList.toggle("quiet", conn === "working");
+          if (box._html !== html) { box._html = html; box.innerHTML = html; }
         }
-        if (outbox.length && !connTimer) connTimer = setInterval(syncConn, 1000);
-        if (!outbox.length && connTimer) { clearInterval(connTimer); connTimer = 0; }
+        const need = hasBeat || outbox.length;
+        if (need && !connTimer) connTimer = setInterval(syncConn, 1000);
+        if (!need && connTimer) { clearInterval(connTimer); connTimer = 0; }
+      }
+      // The page reloads itself after a long silence: only while it is on screen (and has been for a moment), never over a
+      // window holding typed text, at most once in 2 minutes; after two reloads within 5 minutes it stops and says so.
+      // Without session storage it cannot count its reloads, so then it never reloads by itself (the Reload button stays).
+      function reloadLog() {
+        const raw = sget("sessionStorage", "qr-reloads");
+        if (raw === null) { if (!sset("sessionStorage", "qr-reloads-probe", "1")) return null; sdel("sessionStorage", "qr-reloads-probe"); }
+        let log = [];
+        try { log = JSON.parse(raw || "[]"); } catch (e) { log = []; }
+        return (Array.isArray(log) ? log : []).filter((t) => typeof t === "number" && Date.now() - t < 300000);
+      }
+      function maybeReload() {
+        if (state.reloading || beatAge() < RELOAD_MS) return;
+        if (document.visibilityState === "hidden" || Date.now() - visibleSince < 10000 || modalDirty()) return;
+        const log = reloadLog();
+        if (!log) return;
+        if (log.length >= 2) { state.gaveUp = true; return; }
+        if (log.length && Date.now() - log[log.length - 1] < 120000) return;
+        if (!sset("sessionStorage", "qr-reloads", JSON.stringify(log.concat([Date.now()])))) return;
+        state.reloading = true;
+        keepForReload();
+        reloadPage();
+      }
+      // What a reload must not lose: the draft of the open chat and the commands not acknowledged yet (big ones are
+      // dropped, a file is too large to keep: the page asks for it again after the reload).
+      function keepForReload() {
+        const cid = get("chat").id;
+        if (cid) saveDraft(cid, input.value);
+        const cmds = outbox.filter((o) => !o.big).map((o) => o.cmd), big = outbox.length - cmds.length;
+        if (cmds.length || big) sset("localStorage", "qr-replay", JSON.stringify({ sid, t: Date.now(), cmds, big }));
+      }
+      function reloadPage() {
+        if (typeof window.__qrReload === "function") { window.__qrReload(); return; }  // a test stands in for the reload
+        try { window.top.location.reload(); } catch (e) { try { window.location.reload(); } catch (e2) { /* nothing left to try */ } }
+      }
+      // After a reload: the commands the page before it had not seen acknowledged go once more, under that page's id
+      // (Python skips what it ran already); a dropped file is asked for again. Cleared on that id's ack, or after 10 min.
+      function replayKept() {
+        const raw = sget("localStorage", "qr-replay");
+        if (!raw) return;
+        let r = null;
+        try { r = JSON.parse(raw); } catch (e) { r = null; }
+        if (!r || typeof r.sid !== "string" || !r.sid || r.sid === sid || !(Date.now() - Number(r.t || 0) < 600000)) { sdel("localStorage", "qr-replay"); return; }
+        const cmds = (Array.isArray(r.cmds) ? r.cmds : []).filter((c) => c && typeof c === "object" && typeof c.action === "string" && Number.isFinite(c._seq));
+        if (r.big) toast("A file you sent just before the page reloaded did not arrive. Please add it again.", "warn", true);
+        if (!cmds.length) { sdel("localStorage", "qr-replay"); return; }
+        if (r.big) sset("localStorage", "qr-replay", JSON.stringify({ ...r, big: 0 }));  // asked once
+        state.replay = { sid: r.sid, last: Math.max(...cmds.map((c) => c._seq)) };
+        post(r.sid, cmds);
       }
       // returns the command's sequence number (its ack says when Python ran it)
       const send = (action, extra = {}) => {
@@ -12115,8 +12352,10 @@ def _():
         syncConn();
         return cmd._seq;
       };
-      model.on("change:ack", () => {
+      const onAck = () => {
         const a = model.get("ack") || {};
+        const r = state.replay;
+        if (r && a.sid === r.sid) { if (a.seq >= r.last) { state.replay = null; sdel("localStorage", "qr-replay"); } return; }
         if (a.sid !== sid) return;
         outbox = outbox.filter((o) => o.cmd._seq > a.seq);
         clearTimeout(retryTimer); retryTimer = 0; retryMs = 0;
@@ -12124,7 +12363,19 @@ def _():
         flush();
         syncConn();
         for (const fn of [...acked]) fn(a.seq);
-      });
+      };
+      model.on("change:ack", onAck);
+      // a beat: the notebook is there. Back after a silence: what is unanswered goes again at once.
+      const onBeat = () => {
+        const wasLost = isLost();
+        hasBeat = true; beatAt = Date.now(); state.gaveUp = false;
+        if (wasLost && outbox.length) { clearTimeout(retryTimer); retryTimer = 0; retryMs = 0; flush(true); }
+        syncConn();
+      };
+      document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState !== "hidden") visibleSince = Date.now();
+        syncConn();
+      }, { signal: ac.signal });
       // A learning request carries a request id (random start: another tab's ids differ); only the answer to the latest
       // request of its kind is shown. kind: the aux kind the answer comes back as.
       let reqN = Math.floor(Math.random() * 1e9);
@@ -12352,6 +12603,33 @@ def _():
           </div>`;
       }
 
+      // ---------- history ----------
+      // The page's copy of the history; everything here reads it (not the trait). Python sends the history whole (a chat
+      // opened, Load earlier, a jump, on request) or as a patch of the last one sent: {patch, base, rev, order (every
+      // item's key), upd (changed items), total, chapters}. A patch that does not fit (one got lost, a new page) is
+      // dropped and the whole history asked for (history_full).
+      let hist = { items: [], total: 0, chapters: [] }, histRev = null, histChat = null, fullAt = 0;
+      const keyOf = (it) => it.key || `${it.kind}-${it.kind === "bot" ? it.root : it.id}`;
+      const sigOf = new WeakMap();  // item -> its JSON
+      function askFull() { if (Date.now() - fullAt < 4000) return; fullAt = Date.now(); send("history_full"); }
+      // takes the trait's history; false when nothing changed on the page (a patch that did not fit)
+      function takeHistory() {
+        const h = model.get("history") || {};
+        if (!h.patch) {
+          hist = { ...h, items: Array.isArray(h.items) ? h.items : [], total: h.total || 0 };
+          histRev = h.rev ?? null; histChat = h.chat_id ?? null; fullAt = 0;
+          return true;
+        }
+        if (histRev === null || h.base !== histRev || (h.chat_id ?? null) !== histChat) { askFull(); return false; }
+        const by = new Map(hist.items.map((it) => [keyOf(it), it]));
+        for (const it of Array.isArray(h.upd) ? h.upd : []) by.set(keyOf(it), it);
+        const items = [];
+        for (const k of Array.isArray(h.order) ? h.order : []) { const it = by.get(k); if (!it) { askFull(); return false; } items.push(it); }
+        hist = { items, total: h.total ?? items.length, chapters: h.chapters || [], rev: h.rev, chat_id: h.chat_id };
+        histRev = h.rev;
+        return true;
+      }
+
       // ---------- messages ----------
       function toolChips(tools, key) {
         if (!tools || !tools.length) return "";
@@ -12394,7 +12672,7 @@ def _():
       // Asked once per version of a reply: Continue or an edit changes the text (and the server drops the old version),
       // so the new text is asked for again. After a failure pointing at it waits a minute; the button asks at once.
       function askTr(root, loud) {
-        const it = ((model.get("history") || {}).items || []).find((x) => x.kind === "bot" && x.root === root);
+        const it = hist.items.find((x) => x.kind === "bot" && x.root === root);
         const key = `${root}:${hashStr(it ? it.content : "")}`;
         if (state.trAsked.get(root) === key) return;
         if (!loud && Date.now() - (state.trFail.get(root) || 0) < 60000) return;
@@ -12531,7 +12809,7 @@ def _():
           ${facts}${choices}${statsLine(it.stats)}${actionsBar(it)}</div>`;
       }
       function renderHistory() {
-        const h = model.get("history") || { items: [] };
+        const h = hist;
         $(".qr-toc-btn").hidden = !(h.chapters || []).length;
         const items = h.items || [];
         const lastBot = [...items].reverse().find((x) => x.kind === "bot");
@@ -12550,9 +12828,12 @@ def _():
         const fa = rootActive(), czKey = fa && fa.classList && fa.classList.contains("cz") && list.contains(fa) ? fa.dataset.k : null;
         const czPos = czKey ? fa.selectionStart : 0;
         for (const it of items) {
-          const key = `${it.kind}-${it.kind === "bot" ? it.root : it.id}`;
+          const key = keyOf(it);
           keep.add(key);
-          const sig = JSON.stringify(it) + (state.learn ? "L" : "") + (state.avSig || "") + (it.root === state.lastBot ? "Z" : "")
+          // an item a patch left alone keeps its object, so its JSON is not made again
+          let js = sigOf.get(it);
+          if (js === undefined) { js = JSON.stringify(it); sigOf.set(it, js); }
+          const sig = js + (state.learn ? "L" : "") + (state.avSig || "") + (it.root === state.lastBot ? "Z" : "")
             + (state.trOpen.has(it.root) ? "T" : "") + state.lsig;
           let node = els.get(key);
           if (!node || node._sig !== sig) {
@@ -12793,7 +13074,7 @@ def _():
         const c = get("chat"), s = c.settings || {}, boot = get("boot"), srv = get("server");
         if (!c.id) return `<p class="qr-muted">Open or create a chat first.</p>`;
         const preset = (boot.presets || []).find((x) => x.name === srv.preset) || (boot.presets || [])[0] || { thinking: [] };
-        const locked = (model.get("history") || {}).total > 1;
+        const locked = hist.total > 1;
         const smp = s.sampling || {};
         const slider = (k, label, min, max, step, def) => `<label class="qr-slider">${label}<input type="range" data-smp="${k}" min="${min}" max="${max}" step="${step}" value="${smp[k] ?? def}"><output>${smp[k] ?? def}</output></label>`;
         return `<section><h4>This chat</h4>
@@ -12892,10 +13173,10 @@ def _():
         state.lsig = lsig;
         return true;
       }
-      const findItem = (id) => ((model.get("history") || {}).items || []).find((x) => x.id === id);
+      const findItem = (id) => hist.items.find((x) => x.id === id);
       const itemOf = (n) => {
         const root = Number(((n && n.closest(".qr-msg")) || {}).dataset?.root);
-        return root ? ((model.get("history") || {}).items || []).find((x) => x.kind === "bot" && x.root === root) : null;
+        return root ? hist.items.find((x) => x.kind === "bot" && x.root === root) : null;
       };
 
       // ---------- learning: listening (speechSynthesis) ----------
@@ -13859,6 +14140,24 @@ def _():
       });
       const grow = () => { input.style.height = "auto"; input.style.height = `${Math.min(input.scrollHeight, 240)}px`; };
       input.addEventListener("input", grow);
+      // Drafts, per chat: kept as they are typed (in memory, and in this browser's storage when there is some), put back
+      // when the chat opens again or the page reloads.
+      const drafts = new Map();
+      let draftTimer = 0;
+      function saveDraft(cid, text) {
+        if (!cid) return;
+        const t = String(text || "");
+        drafts.set(String(cid), t);
+        if (t.trim()) sset("localStorage", `qr-draft:${cid}`, t); else sdel("localStorage", `qr-draft:${cid}`);
+      }
+      const loadDraft = (cid) => (!cid ? "" : drafts.has(String(cid)) ? drafts.get(String(cid)) : sget("localStorage", `qr-draft:${cid}`) || "");
+      input.addEventListener("input", () => {
+        const cid = get("chat").id, t = input.value;
+        if (!cid) return;
+        drafts.set(String(cid), t);
+        clearTimeout(draftTimer);
+        draftTimer = setTimeout(() => saveDraft(cid, t), 400);
+      });
       input.addEventListener("keydown", (e) => {
         if (e.key !== "Enter" || e.shiftKey || e.isComposing || e.keyCode === 229) return;  // 229: Enter that ends IME input
         e.preventDefault();
@@ -13878,13 +14177,15 @@ def _():
         if (state.hw && !state.hw.loading) { state.hw = null; renderHw(); }
         if (state.rec && state.rec.purpose === "dictate") stopRec(true);
         dropDictation();
+        const cid = get("chat").id;
         state.sending = true; input.value = ""; state.pending = []; renderPending(); grow();
+        clearTimeout(draftTimer); saveDraft(cid, "");
         try {
           const files = await Promise.all(pending.map(async (f) => ({ name: f.name, mime: f.type || "", b64: await readB64(f) })));
           send("send", { text, files });
           fol.jump();
         } catch (err) {
-          input.value = text; state.pending = pending; renderPending(); grow();
+          input.value = text; state.pending = pending; renderPending(); grow(); saveDraft(cid, text);
           toast(`Could not read the attachment: ${err}`, "error");
         } finally { state.sending = false; }
       });
@@ -13901,9 +14202,9 @@ def _():
         if (!(d instanceof HTMLDetailsElement) || !d.dataset.key) return;
         d.open ? state.open.add(d.dataset.key) : state.open.delete(d.dataset.key);
       }, true);
-      $(".qr-file-db").addEventListener("change", async (e) => {
+      $(".qr-file-db").addEventListener("change", (e) => {
         const f = e.target.files?.[0]; e.target.value = "";
-        if (f && confirm("Load this file? Every current chat, card and memory is replaced by its contents.")) send("load_db", { b64: await readB64(f) });
+        if (f && confirm("Load this file? Every current chat, card and memory is replaced by its contents.")) upStart(f);
       });
       $(".qr-file-att").addEventListener("change", (e) => {
         addFiles([...(e.target.files || [])]);
@@ -14034,7 +14335,8 @@ def _():
           case "toggle-side": el.classList.toggle("side-open"); break;
           case "rename-chat": { e.stopPropagation(); const t = prompt("Chat name:", (model.get("chats") || []).find((c) => c.id === id)?.title || ""); if (t) send("rename", { chat_id: id, title: t }); break; }
           case "delete-chat": e.stopPropagation(); if (confirm("Delete this chat and all its messages? This cannot be undone.")) send("delete_chat", { chat_id: id }); break;
-          case "save-db": send("save_db"); break;
+          case "save-db": downStart(); break;
+          case "reload-page": keepForReload(); reloadPage(); break;
           case "load-db": $(".qr-file-db").click(); break;
           case "attach": $(".qr-file-att").click(); break;
           case "unpend": state.pending.splice(Number(btn.dataset.i), 1); renderPending(); break;
@@ -14050,10 +14352,10 @@ def _():
             if (p.gm_view || confirm("GM mode shows every character's plans, attitudes and thoughts (spoilers). Show them?")) send("settings", { gm_view: !p.gm_view }); break; }
           case "toggle-world": state.open.has("world") ? state.open.delete("world") : state.open.add("world"); renderPanels(); break;
           case "time-skip": if (confirm(`Skip ahead ${skipLabel(btn.dataset.label)}?`)) send("time_skip", { label: btn.dataset.label }); break;
-          case "copy": { const it = (model.get("history").items || []).find((x) => x.id === mid || (x.ids || []).includes(mid));
+          case "copy": { const it = hist.items.find((x) => x.id === mid || (x.ids || []).includes(mid));
             copyText(it ? it.content : "").then((ok) => (ok ? toast("Copied.") : toast("Could not copy here. Select the text and press Ctrl+C.", "warn"))); break; }
           case "edit": {
-            const it = (model.get("history").items || []).find((x) => x.id === mid || x.answer_id === mid);
+            const it = hist.items.find((x) => x.id === mid || x.answer_id === mid);
             const text = it ? (it.kind === "bot" ? (it.edit_text ?? it.content) : it.content) : "";
             openModal("Edit message", `<textarea class="qr-edit-text" rows="10" dir="auto" aria-label="Message text">${esc(text)}</textarea>
               <div class="qr-help">${it && it.kind === "user" ? "Creates a new branch and regenerates the reply from here." : "Saves a new version of this message."}</div>
@@ -14074,7 +14376,7 @@ def _():
           case "swipe": send("swipe", { mid: id, dir: Number(btn.dataset.dir) }); break;
           case "delete": if (confirm("Delete this message and every reply after it on this branch?")) send("delete_msg", { mid }); break;
           case "branch": send("branch", { mid }); break;
-          case "pin": { const it = (model.get("history").items || []).find((x) => x.id === mid || x.answer_id === mid); send("pin", { mid, on: !(it && it.pinned) }); break; }
+          case "pin": { const it = hist.items.find((x) => x.id === mid || x.answer_id === mid); send("pin", { mid, on: !(it && it.pinned) }); break; }
           case "chapter": { const t = prompt("Chapter title:"); if (t) send("chapter", { mid, title: t }); break; }
           case "fact-check": send("fact_check", { mid }); break;
           case "continuity": send("continuity", { mid }); break;
@@ -14088,7 +14390,7 @@ def _():
             const msg = btn.closest(".qr-msg");
             if (msg) msg.classList.toggle("tr-open", state.trOpen.has(id));
             btn.classList.toggle("on", state.trOpen.has(id));
-            const it = ((model.get("history") || {}).items || []).find((x) => x.root === id);
+            const it = hist.items.find((x) => x.root === id);
             if (state.trOpen.has(id) && it && !it.tr_id) askTr(id, true);
             break; }
           case "wordorder": {
@@ -14223,7 +14525,7 @@ def _():
           case "detach": send("story_detach", { card_id: id, role: btn.dataset.role }); break;
           case "canon-save": { const box = btn.closest(".qr-canon"), ta = box.querySelector("textarea"), sec = box.dataset.sec || box.querySelector(".qr-canon-new").value.trim();
             if (sec) { send("canon", { section: sec, text: ta.value }); ta.defaultValue = ta.value; if (!box.dataset.sec) { ta.value = ta.defaultValue = ""; box.querySelector(".qr-canon-new").value = ""; } } break; }
-          case "toc": { const h = model.get("history") || {}, cid = get("chat").id;
+          case "toc": { const h = hist, cid = get("chat").id;
             openModal("Chapters", (h.chapters || []).map((c) => `<button class="qr-libitem" data-act="jump-to" data-chat="${cid}" data-id="${c.id}">${icon("bookmark")}<b>${esc(c.title)}</b><span class="qr-muted">message ${c.n}</span></button>`).join("") || "No chapters yet. Mark one with /chapter or the chapter button on a reply."); break; }
           case "speaker": send("settings", { speaker: btn.dataset.name || null }); break;
           case "props-make": send("proposals_make"); break;
@@ -14249,7 +14551,7 @@ def _():
               truth: row.querySelector(".qr-know-truth").value });
             ta.defaultValue = ta.value; break; }
           case "know-del": if (!state.know) break;
-            if (!(model.get("history") || {}).total && !confirm("This chat has no messages yet, so this memory is deleted for good. Continue?")) break;
+            if (!hist.total && !confirm("This chat has no messages yet, so this memory is deleted for good. Continue?")) break;
             send("knowledge_delete", { kid: Number(btn.closest("[data-kid]").dataset.kid), holder: state.know.holder }); break;
           case "know-restore": if (state.know) send("knowledge_restore", { kid: Number(btn.closest("[data-kid]").dataset.kid), holder: state.know.holder }); break;
           case "nf-save": { const ta = dbody.querySelector(".qr-nf"); send("never_forget", { items: ta.value.split("\n") }); ta.defaultValue = ta.value; break; }
@@ -14366,6 +14668,13 @@ def _():
           if (failed) failToast(String(d.error)); else showLate("Switch the subject", () => openModal("Switch the subject", switchHTML(d || {})));
         }
         else if (a.kind === "stt") sttDone(d || {});
+        else if (a.kind === "load") {  // the database upload: begun (its id), failed, or loaded
+          const u = state.up, x = d || {};
+          if (!u || (x.id && u.id && x.id !== u.id)) return;
+          if (failed) { upFail(String(x.error)); return; }
+          if (!u.id && x.id) { u.id = x.id; renderXfer(); upNext(); }
+          else if (x.done && u.finishing) { state.up = null; renderXfer(); }
+        }
         else if (a.kind === "translate") {  // a translation asked for that failed: it can be asked again
           const root = Number((d || {}).root);
           if (!root) return;
@@ -14421,14 +14730,102 @@ def _():
             <textarea class="qr-schema-text" rows="22">${esc(JSON.stringify(d, null, 2))}</textarea><button class="qr-btn qr-primary" data-act="schema-save">Save schema</button>`));
         else if (a.kind === "scroll_to") setTimeout(() => { const n = list.querySelector(`[data-id="${Number(d)}"]`); if (n) { fol.release(); n.scrollIntoView({ block: "center" }); n.classList.add("flash"); } }, 100);
       };
+      function saveBlob(blob, name) {
+        const url = URL.createObjectURL(blob);
+        const a = Object.assign(document.createElement("a"), { href: url, download: name || "export" });
+        document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 30000);
+      }
+      const b64Bytes = (b64) => { const s = atob(b64), out = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i); return out; };
       const onExport = () => {
         const ex = model.get("export") || {};
         if (!ex.b64) return;
-        const bytes = Uint8Array.from(atob(ex.b64), (c) => c.charCodeAt(0));
-        const url = URL.createObjectURL(new Blob([bytes], { type: "application/octet-stream" }));
-        const a = Object.assign(document.createElement("a"), { href: url, download: ex.name || "export" });
-        document.body.appendChild(a); a.click(); a.remove();
-        setTimeout(() => URL.revokeObjectURL(url), 5000);
+        saveBlob(new Blob([b64Bytes(ex.b64)], { type: "application/octet-stream" }), ex.name || "export");
+      };
+
+      // ---------- database Save and Load, in pieces ----------
+      // Load: load_begin answers an id, then one piece of about 1 MB per command, each after the ack of the one before,
+      // then load_finish. Save: Python sends a consistent copy through "xfer" one piece at a time and waits for this page's
+      // xfer_ack of each; the pieces become one file here. A bar under the buttons shows how far it is.
+      const CHUNK = 1024 * 1024;
+      function renderXfer() {
+        const box = $(".qr-xfer"), u = state.up, d = state.down;
+        let text = "", pct = -1;
+        if (u) {
+          if (!u.id) text = "Loading the database: starting…";
+          else if (u.finishing) text = "Loading the database: importing…";
+          else { pct = Math.round((u.i / u.n) * 100); text = `Loading the database: ${pct}%`; }
+        } else if (d) {
+          if (!d.n) text = "Saving the database: making a copy…";
+          else { pct = Math.round((d.got / d.n) * 100); text = `Saving the database: ${pct}%`; }
+        }
+        box.hidden = !text;
+        box.querySelector(".qr-xfer-t").textContent = text;
+        const bar = box.querySelector(".qr-xfer-bar");
+        bar.classList.toggle("busy", pct < 0);
+        bar.querySelector("i").style.width = pct < 0 ? "" : `${pct}%`;
+        if (pct < 0) bar.removeAttribute("aria-valuenow"); else bar.setAttribute("aria-valuenow", String(pct));
+        const sb = el.querySelector('[data-act="save-db"]'), lb = el.querySelector('[data-act="load-db"]');
+        if (sb) sb.disabled = !!d;
+        if (lb) lb.disabled = !!u;
+      }
+      function upStart(f) {
+        if (state.up) { toast("A database is already being loaded.", "warn"); return; }
+        if (!f.size) { toast("That file is empty.", "warn"); return; }
+        const n = Math.max(1, Math.ceil(f.size / CHUNK));
+        state.up = { file: f, size: f.size, n, i: 0, id: null, seq: 0, finishing: false };
+        ask("load_begin", "load", { name: f.name, size: f.size, chunks: n });
+        renderXfer();
+      }
+      async function upNext() {
+        const u = state.up;
+        if (!u || !u.id || u.seq || u.finishing) return;
+        if (u.i >= u.n) { u.finishing = true; ask("load_finish", "load", { id: u.id }); renderXfer(); return; }
+        const i = u.i;
+        u.seq = -1;  // reading this piece
+        let b64;
+        try { b64 = await readB64(u.file.slice(i * CHUNK, Math.min(u.size, (i + 1) * CHUNK))); }
+        catch (err) { if (state.up === u) upFail(`Could not read the file: ${err}`); return; }
+        if (state.up !== u) return;  // given up meanwhile
+        u.seq = send("load_chunk", { id: u.id, i, b64 });
+      }
+      function upFail(text) { state.up = null; renderXfer(); failToast(text); }
+      // a piece was taken (its ack; a failure answers before it): the next one goes
+      acked.add((s) => { const u = state.up; if (!u || !(u.seq > 0) || s < u.seq) return; u.seq = 0; u.i++; renderXfer(); upNext(); });
+      function downStart() {
+        if (state.down) return;
+        const d = state.down = { id: null, n: 0, got: 0, parts: null, name: "" };
+        d.timer = setTimeout(() => { if (state.down === d && !d.n) { state.down = null; renderXfer(); toast("The database copy did not arrive. Try Save again.", "warn"); } }, 120000);
+        send("save_db");
+        renderXfer();
+      }
+      // one piece of a database download (only this page's: sid); with the last one the file is put together and saved
+      const onXfer = () => {
+        const x = model.get("xfer") || {};
+        if (!x.id || x.sid !== sid) return;
+        const d = state.down;
+        if (x.error) {
+          if (d) { clearTimeout(d.timer); state.down = null; renderXfer(); }
+          failToast(String(x.error)); return;
+        }
+        if (!Number.isInteger(x.i) || !Number.isInteger(x.n) || x.i < 0 || x.i >= x.n || typeof x.b64 !== "string") return;
+        let dd = d;
+        if (!dd || dd.id !== x.id) {
+          if (x.i !== 0) return;  // a download this page did not see begin
+          if (dd) clearTimeout(dd.timer);
+          dd = state.down = { id: x.id, n: x.n, got: 0, parts: new Array(x.n), name: String(x.name || "qwen-chat.sqlite") };
+        } else if (!dd.n) { clearTimeout(dd.timer); Object.assign(dd, { id: x.id, n: x.n, parts: new Array(x.n), name: String(x.name || "qwen-chat.sqlite") }); }
+        if (!dd.parts[x.i]) {
+          try { dd.parts[x.i] = b64Bytes(x.b64); } catch (err) { state.down = null; renderXfer(); toast("The database download arrived damaged. Try Save again.", "error"); return; }
+          dd.got++;
+        }
+        send("xfer_ack", { id: x.id, i: x.i });
+        renderXfer();
+        if (dd.got === dd.n) {
+          state.down = null; renderXfer();
+          saveBlob(new Blob(dd.parts, { type: "application/octet-stream" }), dd.name);
+          toast("Database saved.");
+        }
       };
       const onNotice = () => {
         const n = model.get("notice") || {}, box = $(".qr-notice");
@@ -14451,6 +14848,10 @@ def _():
         if (learn !== state.learn) { state.learn = learn; el.classList.toggle("learn", learn); els.clear(); list.innerHTML = ""; }
         el.classList.toggle("trhover", (c.settings || {}).tr_hover !== false);
         if (state.lastChat !== c.id) {
+          // the draft stays with its chat: kept for the old one, the new one's put back
+          const prev = state.lastChat;
+          if (prev) { clearTimeout(draftTimer); saveDraft(prev, input.value); }
+          if (prev !== undefined || !input.value) { input.value = loadDraft(c.id); grow(); }
           state.lastChat = c.id; state.studioCard = null; state.imageIntent = false; state.know = null; state.threads = null; state.props = null; els.clear(); list.innerHTML = ""; fol.jump();
           closeCard(); stopRec(true); stopSpeech(); state.playing = null; dropDictation();
           // what was asked in the old chat no longer has a place to go
@@ -14485,7 +14886,8 @@ def _():
       let raf = 0;
       const onLive = () => { if (!raf) raf = requestAnimationFrame(() => { raf = 0; renderLive(); }); };
       const handlers = {
-        "change:chats": renderChats, "change:chat": onChat, "change:history": () => { renderHistory(); refreshStory(); if (get("chat").kind === "studio" && state.studioCard) send("card_open", { card_id: state.studioCard }); },
+        "change:chats": renderChats, "change:chat": onChat,
+        "change:history": () => { if (!takeHistory()) return; renderHistory(); refreshStory(); if (get("chat").kind === "studio" && state.studioCard) send("card_open", { card_id: state.studioCard }); },
         "change:live": onLive, "change:busy": renderBusy, "change:status": renderStatusLine, "change:queue": renderStatusLine,
         "change:toast": onToast, "change:ctx": renderTop, "change:panels": () => { renderPanels(); renderTop(); renderSpeakerBar(); },
         "change:server": () => {
@@ -14511,6 +14913,7 @@ def _():
           if (state.tab === "story" && state.props) send("proposals");
         },
         "change:aux": onAux, "change:notice": onNotice, "change:export": onExport, "change:compose": onCompose, "change:boot": renderDrawer,
+        "change:beat": onBeat, "change:xfer": onXfer,
       };
       for (const [ev, fn] of Object.entries(handlers)) model.on(ev, fn);
       const timer = setInterval(renderBackup, 30000);
@@ -14518,11 +14921,15 @@ def _():
       const onVoices = () => state.noVoice.clear();
       const ssv = synth();
       if (ssv && ssv.addEventListener) { try { ssv.getVoices(); ssv.addEventListener("voiceschanged", onVoices); } catch (e) { /* no voices */ } }
-      onChat(); renderBusy(); renderLive(); renderPanels(); renderBackup(); renderStatusLine();
+      takeHistory();
+      onChat(); renderBusy(); renderLive(); renderPanels(); renderBackup(); renderStatusLine(); renderXfer();
+      replayKept(); syncConn();
       const cleanup = () => {
         for (const [ev, fn] of Object.entries(handlers)) model.off(ev, fn);
+        model.off("change:ack", onAck);
         clearInterval(timer); themeObs.disconnect(); ac.abort(); ro1.disconnect(); ro2.disconnect();
-        clearTimeout(retryTimer); clearInterval(connTimer); clearTimeout(woTimer); acked.clear();
+        clearTimeout(retryTimer); clearInterval(connTimer); clearTimeout(woTimer); clearTimeout(draftTimer); acked.clear();
+        if (state.down) clearTimeout(state.down.timer);
         stopRec(true); stopSpeech(); clearTimeout(lcTimer);
         if (ssv && ssv.removeEventListener) ssv.removeEventListener("voiceschanged", onVoices);
         if (el.__qrCleanup === cleanup) el.__qrCleanup = null;
@@ -14763,6 +15170,16 @@ def _(UI_APP_JS, UI_BASE_JS, UI_PURIFY_JS):
     .qr-conn { max-width:800px; margin:0 auto 6px; display:flex; align-items:flex-start; gap:8px; font-size:13px; color:var(--warn);
       border:1px solid color-mix(in srgb, var(--warn) 45%, var(--line)); border-radius:12px; padding:7px 10px; background:var(--panel); }
     .qr-conn .qi { width:15px; height:15px; margin-top:2px; }
+    .qr-conn span { flex:1; }
+    .qr-conn .qr-btn { flex:none; align-self:center; }
+    .qr-conn.quiet { color:var(--muted); border-color:var(--line); align-items:center; }
+    .qr-conn-dot { flex:none !important; width:8px; height:8px; border-radius:50%; background:var(--warn); animation:qr-pulse 1.4s infinite; }
+    .qr-xfer { display:flex; flex-direction:column; gap:5px; font-size:12px; color:var(--muted); }
+    .qr-xfer-bar { height:5px; border-radius:999px; background:var(--raise); overflow:hidden; }
+    .qr-xfer-bar i { display:block; height:100%; width:0; background:var(--accent); transition:width .3s ease; }
+    .qr-xfer-bar.busy i { width:35%; animation:qr-slide 1.3s ease-in-out infinite; }
+    @keyframes qr-slide { 0% { transform:translateX(-100%); } 100% { transform:translateX(290%); } }
+    @media (prefers-reduced-motion: reduce) { .qr-conn-dot, .qr-xfer-bar.busy i { animation:none; } }
     .qr-speaker-bar { display:flex; flex-wrap:wrap; align-items:center; gap:6px; max-width:800px; margin:0 auto 6px; font-size:13px; }
     .qr-speaker-bar .qr-chip { display:inline-flex; align-items:center; gap:6px; }
     .qr-speaker-bar .qr-chip.on { outline:1px solid var(--text); }
@@ -15036,6 +15453,7 @@ def _(
     Engine,
     EngineView,
     KNOW,
+    LLM,
     LLM_CLIENT,
     LearnError,
     Learner,
@@ -15062,12 +15480,15 @@ def _(
     fame_level,
     json,
     mo,
+    os,
     re,
+    secrets,
     sys,
     threading,
     time,
 ):
     import anywidget as _aw
+    import queue as _queue
     import traitlets as _tl
 
 
@@ -15097,6 +15518,62 @@ def _(
         queue = _tl.Int(0).tag(sync=True)
         notice = _tl.Dict({}).tag(sync=True)
         rev = _tl.Int(0).tag(sync=True)  # bumped when data shown on request (memory list) may have changed
+        beat = _tl.Int(0).tag(sync=True)  # bumped every 2 s by a thread of its own: the page sees the notebook is there
+        xfer = _tl.Dict({}).tag(sync=True)  # a database download, one piece at a time: {id, sid, i, n, name, size, b64}
+
+
+    class _Throttle:
+        """Calls fn at most once per `gap` seconds. A call when nothing ran lately runs at once, in the caller's thread;
+        calls during the gap, or while fn runs, fold into one more run at the end of the gap (the trailing edge), so the
+        newest state always shows. gap <= 0: every call runs at once."""
+
+        def __init__(self, fn, gap):
+            self.fn, self.gap = fn, gap
+            self.lock = threading.Lock()
+            self.last = -1e9
+            self.timer = None
+            self.running = False
+            self.again = False
+
+        def __call__(self):
+            if self.gap <= 0:
+                return self.fn()
+            with self.lock:
+                if self.running or self.timer is not None:
+                    self.again = True
+                    return
+                wait = self.last + self.gap - time.monotonic()
+                if wait > 0:
+                    self._arm(wait)
+                    return
+                self.running = True
+            self._run()
+
+        def _arm(self, wait):  # with the lock held
+            self.timer = threading.Timer(wait, self._fire)
+            self.timer.daemon = True
+            self.timer.start()
+
+        def _fire(self):
+            with self.lock:
+                self.timer = None
+                self.running = True
+            self._run()
+
+        def _run(self):
+            with self.lock:
+                self.again = False
+                self.last = time.monotonic()
+            try:
+                self.fn()
+            except Exception:
+                pass
+            finally:
+                with self.lock:
+                    self.running = False
+                    if self.again and self.timer is None:
+                        self.again = False
+                        self._arm(max(0.0, self.last + self.gap - time.monotonic()))
 
 
     class ChatApp:
@@ -15120,7 +15597,21 @@ def _(
             self._view_gen = 0
             self._view_n = 0
             self._view_shown = {}  # trait -> ticket of the newest view shown
+            # The history the page has (the last one sent: chat, rev, items by key, order): what changed goes as a patch.
+            # Revs start from the clock, so a page of an earlier run never matches one by chance.
+            self._hist_rev = int(time.time() * 1000)
+            self._hist_state = None
+            self._hist_chats = set()  # chats with a history event not shown yet
+            self._hist_soon = _Throttle(self._history_now, float(os.environ.get("QCHAT_HIST_GAP", "0.25")))
+            self._sid = None  # the page (its session id) whose command runs now
+            self._early = set()  # (sid, seq) of commands acted on at once on arrival (see _act_now)
+            self._cmd_q = None
+            self._up_lock, self._up = threading.Lock(), None  # a database upload: its pieces go into a temp file
+            self._xfer_lock, self._xfer = threading.Lock(), None  # a database download under way
             reg = sys.modules.setdefault("_qchat_runtime", SimpleNamespace(engines=[]))
+            # commands already run, per page: kept across re-runs of this cell, so a reloaded page that sends again what it
+            # had not seen acknowledged never runs anything twice
+            self._seen = reg.__dict__.setdefault("seen", {})
             old = getattr(reg, "app", None)
             if old is not None:
                 old.dead = True
@@ -15136,12 +15627,16 @@ def _(
             TOOLS.on_call = lambda chat_id, name: self._cards_changed("tool")
             self._scrub_secrets()
             self.w.boot = self.boot()
+            # QCHAT_CMD_THREAD=0: commands run in the thread that receives them (the tests); otherwise in a worker
+            if os.environ.get("QCHAT_CMD_THREAD", "1") != "0":
+                self._start_commands()
             self.w.observe(self.on_command, names="command")
             self.refresh_chats()
             chats = self.w.chats
             if chats:
                 self.select(chats[0]["id"])
             threading.Thread(target=self._ticker, daemon=True).start()
+            threading.Thread(target=self._beat_loop, daemon=True, name="qchat-beat").start()
 
         # ---------- state out ----------
 
@@ -15162,21 +15657,24 @@ def _(
                 chat = STORE.chat(chat_id) if chat_id else None
                 self.engine.active_chat = chat_id or 0
                 if not chat:
-                    self.w.chat, self.w.history, self.w.panels, self.w.story = {}, {"items": [], "total": 0}, {}, {}
+                    self.w.chat = {}
+                    self._put_history(None, {"items": [], "total": 0}, full=True)
+                    self.w.panels, self.w.story = {}, {}
                     return
                 self.limit = EngineView.DISPLAY_LIMIT
                 last = getattr(self, "_last_live", {}) or {}
                 self.w.live = last if last.get("active") and last.get("chat_id") == chat_id else {}
                 self.w.chat = self.chat_info(chat)
                 self.w.story = self.story_info(chat)  # before the history: speaker avatars come from the story's cards
-                self.w.history = self.engine.display(chat_id, self.limit)
+                self._put_history(chat_id, self.engine.display(chat_id, self.limit), full=True)
                 self.w.panels = self.engine.panels(chat_id)
             self.w.ctx = {"used": self.engine.last_used.get(chat_id, 0), "max": LLM_CLIENT.max_context() if SERVERS.ready() else 0}
 
-        def _view(self, cur, history=False, chat=False, story=False, panels=False):
+        def _view(self, cur, history=False, chat=False, story=False, panels=False, full=False):
             """Fresh data of chat `cur` for the screen. It is made outside the lock (a long story takes a while), then
             shown only while `cur` is still the open chat and nothing newer was shown: otherwise a late event of chat A
-            would put A's header back while the history shows chat B, and the next message would go to A."""
+            would put A's header back while the history shows chat B, and the next message would go to A.
+            full: the history goes whole (Load earlier, a jump), not as a patch of what the page has."""
             with self._view_lock:
                 gen = self._view_gen
                 self._view_n += 1
@@ -15199,8 +15697,56 @@ def _(
                 for k in ("chat", "story", "history", "panels"):
                     if k in out and ticket > self._view_shown.get(k, 0):
                         self._view_shown[k] = ticket
-                        setattr(self.w, k, out[k])
+                        if k == "history":
+                            self._put_history(cur, out[k], full)
+                        else:
+                            setattr(self.w, k, out[k])
+                    elif k == "history" and k in out and full:  # a newer view went out meanwhile: send that one whole
+                        self._history_full(cur)
             return True
+
+        def _put_history(self, cid, data, full=False):
+            """Send a history of chat cid (EngineView.display) to the page. Whole when asked (a chat opened, Load earlier,
+            a jump, the page asked) or when the page has another chat; otherwise only what changed since the last one sent:
+            {patch, base (the rev it applies to), rev, order (every item's key), upd (the changed items), total, chapters}.
+            Nothing changed: nothing goes. Call with the view lock held: the sends make one chain of revs."""
+            with self._view_lock:
+                items = data.get("items") or []
+                keys = [it.get("key") or f"{it['kind']}-{it['root'] if it['kind'] == 'bot' else it['id']}" for it in items]
+                meta = {"total": data.get("total", len(items)), "chapters": data.get("chapters") or []}
+                st = self._hist_state
+                if not full and st and st["chat"] == cid:
+                    upd = [it for k, it in zip(keys, items) if st["items"].get(k) != it]
+                    if not upd and keys == st["order"] and meta == st["meta"]:
+                        return
+                    self._hist_rev += 1
+                    payload = {"patch": True, "base": st["rev"], "rev": self._hist_rev, "chat_id": cid, "order": keys,
+                               "upd": upd, **meta}
+                else:
+                    self._hist_rev += 1
+                    payload = {**data, **meta, "items": items, "rev": self._hist_rev, "chat_id": cid}
+                self._hist_state = {"chat": cid, "rev": self._hist_rev, "items": dict(zip(keys, items)), "order": keys,
+                                    "meta": meta}
+                self.w.history = payload
+
+        def _history_full(self, cid):
+            """The history the page should have, whole again (from the last one sent, nothing is rebuilt)."""
+            with self._view_lock:
+                st = self._hist_state
+                if not st or st["chat"] != cid:
+                    return False
+                self._put_history(cid, {"items": [st["items"][k] for k in st["order"]], **st["meta"]}, full=True)
+                return True
+
+        def _history_now(self):
+            """The coalesced history events (see on_event): the chats list, and the open chat when it had one."""
+            with self._view_lock:
+                chats, self._hist_chats = self._hist_chats, set()
+            cur = self._cur()
+            if cur and cur in chats:
+                # building the display takes time: the user may open another chat meanwhile
+                self._view(cur, history=True, chat=True, story=True)
+            self.refresh_chats()
 
         def chat_info(self, chat):
             return {"id": chat["id"], "title": chat["title"], "kind": chat["kind"], "story_id": chat["story_id"],
@@ -15313,10 +15859,12 @@ def _(
                 self._live_t = now
                 w.live = snap
             elif kind == "history":
+                # They come in bursts (a reply, its translation, corrections, breakdowns): at most about four views a
+                # second go out, and the last change always does (_Throttle, _history_now)
                 if payload == cur:
-                    # building the display takes time: the user may open another chat meanwhile
-                    self._view(cur, history=True, chat=True, story=True)
-                self.refresh_chats()
+                    with self._view_lock:
+                        self._hist_chats.add(cur)
+                self._hist_soon()
             elif kind == "panels":
                 if payload == cur:
                     self._view(cur, panels=True)
@@ -15403,18 +15951,44 @@ def _(
                     last_phase = info["phase"]
                     self.w.server = info
                     self.w.backup = {**BACKUP.status, "dirty": BACKUP.dirty()}
+                    self._upload_gc()
                 except Exception:
                     pass
                 time.sleep(3)
+            self._upload_gc(0)
+
+        BEAT_S = 2.0
+
+        def _beat_loop(self):
+            """The heartbeat: a thread of its own (a slow command or a stuck ticker never holds it), so the page can tell a
+            busy notebook (beat goes on) from a lost connection (beat stops)."""
+            while not self.dead:
+                try:
+                    self.w.beat = (self.w.beat + 1) % 1_000_000_000
+                except Exception:
+                    pass
+                time.sleep(self.BEAT_S)
 
         # ---------- commands in ----------
 
         def on_command(self, change):
+            """A message of the page. It arrives on the kernel's message thread, which must stay free (a slow command there
+            holds up every other message, Stop included): the message only goes into the queue of the command worker,
+            which runs the commands one at a time in order (_run_batch). Stop and download acks act at once too."""
+            cmd = dict(change["new"] or {})
+            q = self.__dict__.get("_cmd_q")
+            if q is None:  # QCHAT_CMD_THREAD=0
+                return ChatApp._run_batch(self, cmd)
+            self._act_now(cmd)
+            q.put(cmd)
+
+        def _run_batch(self, cmd):
             """A message repeats every command the page has not seen acknowledged (marimo can merge queued updates and
             deliver only the last): run the new ones, skip those already run, then acknowledge."""
-            cmd = dict(change["new"] or {})
             sid = cmd.get("sid")
             seen = self.__dict__.setdefault("_seen", {})
+            early = self.__dict__.get("_early")
+            self._sid = sid
             try:
                 for one in cmd.get("batch") or [cmd]:
                     one = dict(one)
@@ -15423,10 +15997,52 @@ def _(
                         if s <= seen.get(sid, 0):
                             continue
                         seen[sid] = s  # before it runs: a command that fails is not run again
+                        if early:
+                            early.discard((sid, s))
                     self._run_command(one)
             finally:
+                self._sid = None
                 if sid:
                     self.w.ack = {"sid": sid, "seq": seen.get(sid, 0), "n": time.time()}
+
+        # Acted on in the receiving thread as soon as they arrive, then run again in order (both harmless twice): Stop must
+        # not wait behind a slow command (and still stops what a command queued before it starts), and a download waits
+        # for its acks, which must never queue behind the worker.
+        AT_ONCE = {"stop", "xfer_ack"}
+
+        def _act_now(self, cmd):
+            sid, seen = cmd.get("sid"), self._seen
+            for one in cmd.get("batch") or [cmd]:
+                if not isinstance(one, dict) or one.get("action") not in self.AT_ONCE:
+                    continue
+                s = one.get("_seq")
+                if sid and s is not None:
+                    if s <= seen.get(sid, 0) or (sid, s) in self._early:
+                        continue  # already run, or acted on when an earlier message carried it
+                    self._early.add((sid, s))
+                try:
+                    if one["action"] == "stop":
+                        self.engine.stop_now()
+                    else:
+                        self.c_xfer_ack(one.get("id"), one.get("i"))
+                except Exception:
+                    pass
+
+        def _start_commands(self):
+            """The command worker: commands of the page run there, one at a time, in the order they came."""
+            q = self._cmd_q = _queue.Queue()
+            threading.Thread(target=self._cmd_loop, args=(q,), daemon=True, name="qchat-commands").start()
+
+        def _cmd_loop(self, q):
+            while not self.dead and self._cmd_q is q:  # ends when the app is retired (a re-run made a new one)
+                try:
+                    cmd = q.get(timeout=0.5)
+                except _queue.Empty:
+                    continue
+                try:
+                    self._run_batch(cmd)
+                except Exception:
+                    pass
 
         def _run_command(self, cmd):
             """Run one command of the page. Its "req" (the page's request id) is kept as self._req while it runs, for the
@@ -15523,7 +16139,15 @@ def _(
         def c_load_more(self):
             self.limit += 150
             if self._cur():
-                self._view(self._cur(), history=True)
+                self._view(self._cur(), history=True, full=True)
+
+        def c_history_full(self):
+            """The page's history does not fit a patch (one got lost, or the page is new): it gets the history whole."""
+            cur = self._cur()
+            if not cur:
+                return self._put_history(None, {"items": [], "total": 0}, full=True)
+            if not self._history_full(cur):
+                self._view(cur, history=True, full=True)
 
         def c_settings(self, **updates):
             cid = self._cur()
@@ -15579,7 +16203,7 @@ def _(
                 except Exception as e:
                     return fail(f"Speech recognition failed: {type(e).__name__}: {e}", "error")
                 self._aux("stt", {"text": text, "lang": lang, "purpose": purpose, "ref": ref}, req, cid)
-            threading.Thread(target=job, daemon=True).start()
+            ChatApp._spawn(job)
 
         def c_stt_install(self):
             if STT.start():
@@ -15642,7 +16266,7 @@ def _(
                 self.on_event("status", "")
                 self.on_event("history", cid)
                 self.on_event("ctx", {"used": used, "max": LLM_CLIENT.max_context()})
-            self.engine.run(job)
+            self.engine.run(ChatApp._laned(job))
 
         def c_apply_now(self):
             PROMPT.new_epoch(self._cur())
@@ -15666,7 +16290,7 @@ def _(
                 STORE.set_head(chat_id, STORE.deepest(chat_id, mid))
             self.select(chat_id)
             self.limit = 100000
-            self._view(chat_id, history=True)
+            self._view(chat_id, history=True, full=True)
             self._aux("scroll_to", mid, self._req, chat_id)
 
         def _asking(self, kind):
@@ -15704,12 +16328,170 @@ def _(
             name, data = self.engine.export_story(self._cur(), fmt)
             self.w.export = {"n": time.time(), "name": name, "b64": base64.b64encode(data).decode()}
 
+        # ---------- database download and upload, in pieces ----------
+
+        XFER_CHUNK = 1 << 20     # bytes per piece of a download
+        XFER_RESEND = 10.0       # a piece without an ack for this long goes again
+        XFER_TIMEOUT = 60.0      # no ack for this long: the download is given up
+        UPLOAD_MAX = 4 << 30     # the largest database the page may upload
+        UPLOAD_PIECE_MAX = 8 << 20
+        UPLOAD_IDLE = 600.0      # an upload without a piece for this long is dropped (its temp file deleted)
+
         def c_save_db(self):
-            # A local download is not the Hugging Face backup: it must not mark the backup as up to date.
-            self.w.export = {"n": time.time(), "name": time.strftime("qwen-chat-%Y%m%d-%H%M%S.sqlite"),
-                             "b64": base64.b64encode(STORE.export_bytes()).decode()}
+            """Download the database. A thread makes a consistent copy (SQLite backup API) and sends it through the xfer
+            trait one piece at a time, each after the page acknowledged the one before (xfer_ack, acted on as it arrives:
+            the command worker never waits for it). Only the page that asked takes the pieces (sid).
+            A local download is not the Hugging Face backup: it must not mark the backup as up to date."""
+            with self._xfer_lock:
+                if self._xfer:
+                    return self._toast("A database download is already under way.", "warn")
+                x = self._xfer = {"id": secrets.token_hex(8), "sid": self._sid, "acked": -1, "cond": threading.Condition()}
+            threading.Thread(target=self._save_job, args=(x,), daemon=True, name="qchat-save").start()
+
+        def _save_job(self, x):
+            path = CFG.WORK / f"qchat-save-{x['id']}.sqlite"
+            name = time.strftime("qwen-chat-%Y%m%d-%H%M%S.sqlite")
+            try:
+                STORE.backup_to(path)
+                size = path.stat().st_size
+                n = max(1, -(-size // self.XFER_CHUNK))
+                with open(path, "rb") as f:
+                    for i in range(n):
+                        piece = {"id": x["id"], "sid": x["sid"], "i": i, "n": n, "name": name, "size": size,
+                                 "b64": base64.b64encode(f.read(self.XFER_CHUNK)).decode()}
+                        self.w.xfer = {**piece, "t": time.time()}
+                        start = sent = time.time()
+                        with x["cond"]:
+                            while x["acked"] < i:
+                                if self.dead:
+                                    raise RuntimeError("the notebook cell was run again")
+                                now = time.time()
+                                if now - start > self.XFER_TIMEOUT:
+                                    raise TimeoutError("the page stopped answering")
+                                if now - sent > self.XFER_RESEND:  # lost on the way: once more (t makes it a change)
+                                    self.w.xfer = {**piece, "t": now}
+                                    sent = now
+                                x["cond"].wait(0.25)
+                self.w.xfer = {}  # done: the page has every piece (and the trait lets go of the last one)
+            except Exception as e:
+                why = str(e) if isinstance(e, (TimeoutError, RuntimeError)) else f"{type(e).__name__}: {str(e)[:300]}"
+                text = f"The database download failed: {why}"
+                try:
+                    self.w.xfer = {"id": x["id"], "sid": x["sid"], "error": text, "t": time.time()}
+                    self._toast(text, "error")
+                except Exception:
+                    pass
+            finally:
+                path.unlink(missing_ok=True)
+                with self._xfer_lock:
+                    if self._xfer is x:
+                        self._xfer = None
+
+        def c_xfer_ack(self, id, i):
+            """The page has piece i of download id."""
+            x = self._xfer
+            if not x or x["id"] != id:
+                return
+            with x["cond"]:
+                x["acked"] = max(x["acked"], int(i))
+                x["cond"].notify_all()
+
+        def _upload_drop(self):
+            with self._up_lock:
+                u, self._up = self._up, None
+            if u:
+                u["path"].unlink(missing_ok=True)
+
+        def _upload_gc(self, idle=None):
+            u = self._up
+            if u and time.time() - u["t"] > (self.UPLOAD_IDLE if idle is None else idle):
+                self._upload_drop()
+
+        def _upload_fail(self, uid, req, e):
+            """An upload command failed: that upload is dropped (not a newer one) and the page leaves its loading state."""
+            with self._up_lock:
+                u = self._up if uid and self._up and self._up["id"] == uid else None
+                if u:
+                    self._up = None
+            if u:
+                u["path"].unlink(missing_ok=True)
+            self._aux("load", {"id": uid, "error": f"{type(e).__name__}: {str(e)[:300]}"}, req)
+
+        def c_load_begin(self, name="", size=0, chunks=0):
+            """Load a database, in pieces: load_begin {name, size, chunks} answers aux "load" {id}; then load_chunk
+            {id, i, b64} for i = 0..chunks-1, each after the ack of the one before; then load_finish {id} imports it. The
+            pieces go into a temp file, deleted on success, on failure and when a new upload begins. Every failure answers
+            {id, error}. (A command field "n" never reaches a method: _run_command drops it.)"""
+            req = self._req
+            self._upload_drop()
+            try:
+                size, n = int(size), int(chunks)
+                if size <= 0 or n <= 0:
+                    raise ValueError("The file is empty.")
+                if size > self.UPLOAD_MAX:
+                    raise ValueError(f"The file is too large (over {self.UPLOAD_MAX >> 30} GB).")
+                if self.engine.busy:
+                    raise RuntimeError("Wait for the reply to finish (or click Stop) before loading a database.")
+                uid = secrets.token_hex(8)
+                path = CFG.WORK / f"qchat-upload-{uid}.part"
+                path.write_bytes(b"")
+                with self._up_lock:
+                    self._up = {"id": uid, "path": path, "name": str(name)[:200], "size": size, "n": n, "next": 0,
+                                "written": 0, "t": time.time()}
+            except Exception as e:
+                self._upload_fail(None, req, e)
+                raise
+            self._aux("load", {"id": uid, "next": 0}, req)
+
+        def c_load_chunk(self, id, i, b64):
+            req = self._req
+            try:
+                with self._up_lock:
+                    u = self._up
+                    if not u or u["id"] != id:
+                        raise ValueError("This upload is no longer running (a newer one began, or the notebook restarted). "
+                                         "Load the file again.")
+                    i = int(i)
+                    if i < u["next"]:
+                        return  # written already (the message came twice)
+                    if i != u["next"]:
+                        raise ValueError("A piece of the upload went missing. Load the file again.")
+                    b64 = "".join(str(b64 or "").split())
+                    if len(b64) > (self.UPLOAD_PIECE_MAX + 2) // 3 * 4:
+                        raise ValueError("A piece of the upload is too large.")
+                    data = base64.b64decode(b64, validate=True)
+                    if u["written"] + len(data) > u["size"]:
+                        raise ValueError("The upload is larger than the file announced.")
+                    with open(u["path"], "ab") as f:
+                        f.write(data)
+                    u["written"] += len(data)
+                    u["next"], u["t"] = i + 1, time.time()
+            except Exception as e:
+                self._upload_fail(id, req, e)
+                raise
+
+        def c_load_finish(self, id):
+            req = self._req
+            try:
+                with self._up_lock:
+                    u = self._up
+                    if not u or u["id"] != id:
+                        raise ValueError("This upload is no longer running. Load the file again.")
+                    if u["next"] != u["n"] or u["written"] != u["size"]:
+                        raise ValueError("The upload is incomplete. Load the file again.")
+                    self._up = None  # taken: from here on this command deletes the temp file
+                try:
+                    STORE.import_bytes(u["path"].read_bytes())  # the import hook resets chats, cards and the library view
+                finally:
+                    u["path"].unlink(missing_ok=True)
+            except Exception as e:
+                self._upload_fail(id, req, e)
+                raise
+            self.w.toast = {"n": time.time(), "text": "Database loaded. The old file was kept as .before-import."}
+            self._aux("load", {"id": id, "done": True}, req)
 
         def c_load_db(self, b64):
+            """A database in one piece (the page uploads in pieces: load_begin)."""
             STORE.import_bytes(base64.b64decode(b64))  # the import hook resets chats, cards and the library view
             self.w.toast = {"n": time.time(), "text": "Database loaded. The old file was kept as .before-import."}
 
@@ -15749,14 +16531,31 @@ def _(
         def _toast(self, text, kind="info"):
             self.w.toast = {"n": time.time(), "text": text, "kind": kind}
 
+        @staticmethod
+        def _laned(fn):
+            """fn, run on the reader's lane: model requests it makes go to the server ahead of background work (they are
+            what the reader waits for: word order, writing help, a challenge, a check asked for)."""
+            def run(*args, **kw):
+                with LLM_CLIENT.lane(LLM.ASKED):
+                    return fn(*args, **kw)
+            return run
+
+        @staticmethod
+        def _spawn(fn):
+            """A thread of its own for work the reader asked for, on the reader's lane (_laned). Static, as the command
+            handlers it serves also run on stand-ins for the app."""
+            t = threading.Thread(target=ChatApp._laned(fn), daemon=True)
+            t.start()
+            return t
+
         def c_continuity(self, mid):
             if (STORE.chat(self._cur()) or {}).get("kind") not in ("rp", "group"):
                 return self._toast("The continuity check is only for story chats.", "warn")
-            if self.engine.run(self.engine._continuity_check, self._cur(), int(mid), True):
+            if self.engine.run(ChatApp._laned(self.engine._continuity_check), self._cur(), int(mid), True):
                 self._toast("Checking continuity…")
 
         def c_fact_check(self, mid):
-            if self.engine.run(self.engine._fact_check, self._cur(), int(mid), True):
+            if self.engine.run(ChatApp._laned(self.engine._fact_check), self._cur(), int(mid), True):
                 self._toast("Checking facts…")
 
         # memory
@@ -15842,7 +16641,7 @@ def _(
             def job():
                 self.engine.propose_cards(cid)
                 self._aux("proposals", self.engine.proposals(cid), req, cid)
-            if self.engine.run(job):
+            if self.engine.run(ChatApp._laned(job)):
                 self._toast("Drafting proposals…")
 
         def c_proposal(self, pid, accept):
@@ -15908,7 +16707,7 @@ def _(
                     self._aux("wordorder", {"text": text, "error": fail}, req, cid)
                     if getattr(self, "_wo_next", None) is None:
                         self._toast(fail, "warn")
-            threading.Thread(target=job, daemon=True).start()
+            ChatApp._spawn(job)
 
         # learning pack (German and English, explained in Indonesian)
         def _learn_job(self, kind, fn, fail, echo=None):
@@ -15928,7 +16727,7 @@ def _(
                 else:
                     self._toast(fail, "warn")
                     self._aux(kind, {"error": fail, **echo}, req, cid)
-            threading.Thread(target=job, daemon=True).start()
+            ChatApp._spawn(job)
 
         def c_help_write(self, text, lang=None):
             cid = self._cur()
@@ -15979,7 +16778,7 @@ def _(
             def job():
                 rows = self.engine.suggest_fame(cid)
                 self._aux("fame", {"chat_id": cid, "rows": rows}, req, cid)
-            if self.engine.run(job):
+            if self.engine.run(ChatApp._laned(job)):
                 self._toast("Drafting fame suggestions…")
 
         def c_fame_save(self, items):
