@@ -52,6 +52,15 @@ const ICONS = {
   more: '<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
   flag: '<path d="M5 21V4h11l-2 4 2 4H5"/>', skip: '<path d="M5 5l9 7-9 7V5zM17 5v14"/>',
   map: '<path d="M9 4l6 2 5-2v14l-5 2-6-2-5 2V6l5-2zM9 4v14M15 6v14"/>',
+  volume: '<path d="M4 9v6h4l5 4V5L8 9H4z"/><path d="M16.5 8.5a5 5 0 0 1 0 7M19 6a8.5 8.5 0 0 1 0 12"/>',
+  mic: '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/>',
+  headphones: '<path d="M4 15v-3a8 8 0 0 1 16 0v3"/><rect x="3" y="14" width="4" height="7" rx="1.5"/><rect x="17" y="14" width="4" height="7" rx="1.5"/>',
+  pen: '<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4 12.5-12.5z"/>',
+  repeat: '<path d="M17 2l4 4-4 4"/><path d="M3 11V9a3 3 0 0 1 3-3h15M7 22l-4-4 4-4"/><path d="M21 13v2a3 3 0 0 1-3 3H3"/>',
+  swap: '<path d="M7 4L3 8l4 4M3 8h14M17 20l4-4-4-4M21 16H7"/>',
+  target: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1"/>',
+  timer: '<circle cx="12" cy="13" r="8"/><path d="M12 9v4l2 2M9 2h6"/>',
+  play: '<circle cx="12" cy="12" r="9"/><path d="M10 8.5v7l5.5-3.5z"/>',
 };
 const icon = (n, cls = "") => `<svg class="qi ${cls}" viewBox="0 0 24 24" aria-hidden="true">${ICONS[n] || ""}</svg>`;
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -173,4 +182,95 @@ function follower(box, onState) {
     release() { leave(); },
   };
 }
+
+// ---------- learning helpers ----------
+// A line as the server keys it (word order cache, saved cards): spaces collapsed, at most 400 characters.
+const normLine = (s) => String(s ?? "").replace(/\s+/g, " ").trim().slice(0, 400);
+const hashStr = (s) => { let h = 2166136261; for (const ch of String(s ?? "")) { h ^= ch.codePointAt(0); h = Math.imul(h, 16777619); } return h >>> 0; };
+const reEsc = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const WORD_RE = /[\p{L}\p{N}]+(?:['’-][\p{L}\p{N}]+)*/gu;
+const wordKey = (w) => String(w ?? "").toLowerCase().replace(/ß/g, "ss").replace(/’/g, "'");
+// Any of the terms as a whole word (letters on either side do not count as a match), longest first.
+function termRe(terms, flags = "") {
+  const t = [...new Set(terms.map((x) => String(x ?? "").trim()).filter(Boolean))].sort((a, b) => b.length - a.length);
+  return t.length ? new RegExp("(?<![\\p{L}\\p{N}])(" + t.map(reEsc).join("|") + ")(?![\\p{L}\\p{N}])", "gu" + flags) : null;
+}
+// Wraps each match of re in the text nodes under root with the element mk(match) returns; text under skip stays as it is.
+function wrapText(root, re, mk, skip) {
+  if (!root || !re) return;
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+    acceptNode: (n) => (skip && n.parentElement && n.parentElement.closest(skip) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT) });
+  const nodes = [];
+  while (walker.nextNode()) nodes.push(walker.currentNode);
+  for (const n of nodes) {
+    const t = n.nodeValue, frag = document.createDocumentFragment();
+    let m, last = 0, hit = false;
+    re.lastIndex = 0;
+    while ((m = re.exec(t))) {
+      if (!m[0].length) { re.lastIndex++; continue; }
+      hit = true;
+      if (m.index > last) frag.appendChild(document.createTextNode(t.slice(last, m.index)));
+      frag.appendChild(mk(m[0]));
+      last = m.index + m[0].length;
+    }
+    if (!hit) continue;
+    if (last < t.length) frag.appendChild(document.createTextNode(t.slice(last)));
+    n.replaceWith(frag);
+  }
+}
+// Word-by-word comparison of what the reader said with the line (longest common subsequence). Score 0-100.
+function compareWords(ref, said) {
+  const a = String(ref ?? "").match(WORD_RE) || [], b = String(said ?? "").match(WORD_RE) || [];
+  const A = a.map(wordKey), B = b.map(wordKey), n = A.length, m = B.length;
+  const L = Array.from({ length: n + 1 }, () => new Uint16Array(m + 1));
+  for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) L[i][j] = A[i] === B[j] ? L[i + 1][j + 1] + 1 : Math.max(L[i + 1][j], L[i][j + 1]);
+  const ops = [];
+  let i = 0, j = 0;
+  while (i < n && j < m) {
+    if (A[i] === B[j]) { ops.push({ op: "same", text: a[i] }); i++; j++; }
+    else if (L[i + 1][j] >= L[i][j + 1]) ops.push({ op: "miss", text: a[i++] });
+    else ops.push({ op: "extra", text: b[j++] });
+  }
+  while (i < n) ops.push({ op: "miss", text: a[i++] });
+  while (j < m) ops.push({ op: "extra", text: b[j++] });
+  const same = ops.filter((o) => o.op === "same").length;
+  return { ops, same, score: n + m ? Math.round((200 * same) / (n + m)) : 0 };
+}
+// Quoted speech in story text; a translation in brackets right after it marks a foreign (German) line.
+const SPEECH_RE = /(["“„«])([^\n"“”„«»]{1,600}?)(["”“»])(\s*\(([^()\n]{1,400})\))?/g;
+const stripMd = (s) => String(s ?? "").replace(/\[([^\]\n]+)\]\([^)\s]+\)/g, "$1").replace(/[*_`#>]+/g, "").replace(/\s+/g, " ").trim();
+// The spoken part of a line in story format: the quoted speech when there is any, else the whole line.
+const speechOf = (s) => { const q = [...String(s ?? "").matchAll(SPEECH_RE)].map((m) => m[2]); return stripMd(q.length ? q.join(" ") : s); };
+// A reply in reading order for the audio drama: narration in English, quoted speech in its language, each **Name**
+// speaker with a pitch of their own (kept in pitchMap so a speaker keeps it across replies).
+const PITCHES = [1.3, 0.78, 1.15, 0.9, 1.42, 0.7];
+function dramaSegs(text, pitchMap = new Map()) {
+  const segs = [];
+  String(text ?? "").replace(/\r\n/g, "\n").split(/\n\s*\n/).map((p) => p.trim()).filter(Boolean).forEach((p, pi) => {
+    let who = "";
+    const m = p.match(/^\*\*([^*\n]{1,60})\*\*\s*[:：]?\s*/);
+    if (m) { who = m[1].replace(/[:：]\s*$/, "").trim(); p = p.slice(m[0].length); }
+    const pitch = () => {
+      if (!who) return 1;
+      const k = who.toLowerCase();
+      if (!pitchMap.has(k)) pitchMap.set(k, PITCHES[pitchMap.size % PITCHES.length]);
+      return pitchMap.get(k);
+    };
+    const narr = (s) => { const t = stripMd(s); if (/\p{L}/u.test(t)) segs.push({ text: t, lang: "en", pitch: 1, pi, who: "" }); };
+    let last = 0;
+    for (const q of p.matchAll(SPEECH_RE)) {
+      narr(p.slice(last, q.index));
+      const t = stripMd(q[2]);
+      if (/\p{L}/u.test(t)) segs.push({ text: t, lang: q[5] ? "de" : "en", pitch: pitch(), pi, who });
+      last = q.index + q[0].length;
+    }
+    narr(p.slice(last));
+  });
+  return segs;
+}
+// Short German words a cloze gap would make trivial.
+const STOP_DE = new Set(("aber alle allem allen aller alles also auch auf aus bei beim bin bis bist dann das dass dein deine dem den denn der des "
+  + "dich die dies diese diesem diesen dieser dir doch dort durch ein eine einem einen einer eines euch euer eure für gegen habe haben hast hat "
+  + "hier ich ihm ihn ihr ihre ihren im in ist jetzt kann kein keine mal man mein meine mich mir mit muss nach nicht noch nun nur oder ohne "
+  + "schon sehr sein seine sich sie sind so über um und uns unser unter vom von vor war waren was weil wenn wer wie wir wird wo zu zum zur").split(" "));
 """

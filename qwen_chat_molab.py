@@ -10392,6 +10392,15 @@ def _():
       more: '<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
       flag: '<path d="M5 21V4h11l-2 4 2 4H5"/>', skip: '<path d="M5 5l9 7-9 7V5zM17 5v14"/>',
       map: '<path d="M9 4l6 2 5-2v14l-5 2-6-2-5 2V6l5-2zM9 4v14M15 6v14"/>',
+      volume: '<path d="M4 9v6h4l5 4V5L8 9H4z"/><path d="M16.5 8.5a5 5 0 0 1 0 7M19 6a8.5 8.5 0 0 1 0 12"/>',
+      mic: '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/>',
+      headphones: '<path d="M4 15v-3a8 8 0 0 1 16 0v3"/><rect x="3" y="14" width="4" height="7" rx="1.5"/><rect x="17" y="14" width="4" height="7" rx="1.5"/>',
+      pen: '<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4 12.5-12.5z"/>',
+      repeat: '<path d="M17 2l4 4-4 4"/><path d="M3 11V9a3 3 0 0 1 3-3h15M7 22l-4-4 4-4"/><path d="M21 13v2a3 3 0 0 1-3 3H3"/>',
+      swap: '<path d="M7 4L3 8l4 4M3 8h14M17 20l4-4-4-4M21 16H7"/>',
+      target: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1"/>',
+      timer: '<circle cx="12" cy="13" r="8"/><path d="M12 9v4l2 2M9 2h6"/>',
+      play: '<circle cx="12" cy="12" r="9"/><path d="M10 8.5v7l5.5-3.5z"/>',
     };
     const icon = (n, cls = "") => `<svg class="qi ${cls}" viewBox="0 0 24 24" aria-hidden="true">${ICONS[n] || ""}</svg>`;
     const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -10513,6 +10522,97 @@ def _():
         release() { leave(); },
       };
     }
+
+    // ---------- learning helpers ----------
+    // A line as the server keys it (word order cache, saved cards): spaces collapsed, at most 400 characters.
+    const normLine = (s) => String(s ?? "").replace(/\s+/g, " ").trim().slice(0, 400);
+    const hashStr = (s) => { let h = 2166136261; for (const ch of String(s ?? "")) { h ^= ch.codePointAt(0); h = Math.imul(h, 16777619); } return h >>> 0; };
+    const reEsc = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const WORD_RE = /[\p{L}\p{N}]+(?:['’-][\p{L}\p{N}]+)*/gu;
+    const wordKey = (w) => String(w ?? "").toLowerCase().replace(/ß/g, "ss").replace(/’/g, "'");
+    // Any of the terms as a whole word (letters on either side do not count as a match), longest first.
+    function termRe(terms, flags = "") {
+      const t = [...new Set(terms.map((x) => String(x ?? "").trim()).filter(Boolean))].sort((a, b) => b.length - a.length);
+      return t.length ? new RegExp("(?<![\\p{L}\\p{N}])(" + t.map(reEsc).join("|") + ")(?![\\p{L}\\p{N}])", "gu" + flags) : null;
+    }
+    // Wraps each match of re in the text nodes under root with the element mk(match) returns; text under skip stays as it is.
+    function wrapText(root, re, mk, skip) {
+      if (!root || !re) return;
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+        acceptNode: (n) => (skip && n.parentElement && n.parentElement.closest(skip) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT) });
+      const nodes = [];
+      while (walker.nextNode()) nodes.push(walker.currentNode);
+      for (const n of nodes) {
+        const t = n.nodeValue, frag = document.createDocumentFragment();
+        let m, last = 0, hit = false;
+        re.lastIndex = 0;
+        while ((m = re.exec(t))) {
+          if (!m[0].length) { re.lastIndex++; continue; }
+          hit = true;
+          if (m.index > last) frag.appendChild(document.createTextNode(t.slice(last, m.index)));
+          frag.appendChild(mk(m[0]));
+          last = m.index + m[0].length;
+        }
+        if (!hit) continue;
+        if (last < t.length) frag.appendChild(document.createTextNode(t.slice(last)));
+        n.replaceWith(frag);
+      }
+    }
+    // Word-by-word comparison of what the reader said with the line (longest common subsequence). Score 0-100.
+    function compareWords(ref, said) {
+      const a = String(ref ?? "").match(WORD_RE) || [], b = String(said ?? "").match(WORD_RE) || [];
+      const A = a.map(wordKey), B = b.map(wordKey), n = A.length, m = B.length;
+      const L = Array.from({ length: n + 1 }, () => new Uint16Array(m + 1));
+      for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) L[i][j] = A[i] === B[j] ? L[i + 1][j + 1] + 1 : Math.max(L[i + 1][j], L[i][j + 1]);
+      const ops = [];
+      let i = 0, j = 0;
+      while (i < n && j < m) {
+        if (A[i] === B[j]) { ops.push({ op: "same", text: a[i] }); i++; j++; }
+        else if (L[i + 1][j] >= L[i][j + 1]) ops.push({ op: "miss", text: a[i++] });
+        else ops.push({ op: "extra", text: b[j++] });
+      }
+      while (i < n) ops.push({ op: "miss", text: a[i++] });
+      while (j < m) ops.push({ op: "extra", text: b[j++] });
+      const same = ops.filter((o) => o.op === "same").length;
+      return { ops, same, score: n + m ? Math.round((200 * same) / (n + m)) : 0 };
+    }
+    // Quoted speech in story text; a translation in brackets right after it marks a foreign (German) line.
+    const SPEECH_RE = /(["“„«])([^\n"“”„«»]{1,600}?)(["”“»])(\s*\(([^()\n]{1,400})\))?/g;
+    const stripMd = (s) => String(s ?? "").replace(/\[([^\]\n]+)\]\([^)\s]+\)/g, "$1").replace(/[*_`#>]+/g, "").replace(/\s+/g, " ").trim();
+    // The spoken part of a line in story format: the quoted speech when there is any, else the whole line.
+    const speechOf = (s) => { const q = [...String(s ?? "").matchAll(SPEECH_RE)].map((m) => m[2]); return stripMd(q.length ? q.join(" ") : s); };
+    // A reply in reading order for the audio drama: narration in English, quoted speech in its language, each **Name**
+    // speaker with a pitch of their own (kept in pitchMap so a speaker keeps it across replies).
+    const PITCHES = [1.3, 0.78, 1.15, 0.9, 1.42, 0.7];
+    function dramaSegs(text, pitchMap = new Map()) {
+      const segs = [];
+      String(text ?? "").replace(/\r\n/g, "\n").split(/\n\s*\n/).map((p) => p.trim()).filter(Boolean).forEach((p, pi) => {
+        let who = "";
+        const m = p.match(/^\*\*([^*\n]{1,60})\*\*\s*[:：]?\s*/);
+        if (m) { who = m[1].replace(/[:：]\s*$/, "").trim(); p = p.slice(m[0].length); }
+        const pitch = () => {
+          if (!who) return 1;
+          const k = who.toLowerCase();
+          if (!pitchMap.has(k)) pitchMap.set(k, PITCHES[pitchMap.size % PITCHES.length]);
+          return pitchMap.get(k);
+        };
+        const narr = (s) => { const t = stripMd(s); if (/\p{L}/u.test(t)) segs.push({ text: t, lang: "en", pitch: 1, pi, who: "" }); };
+        let last = 0;
+        for (const q of p.matchAll(SPEECH_RE)) {
+          narr(p.slice(last, q.index));
+          const t = stripMd(q[2]);
+          if (/\p{L}/u.test(t)) segs.push({ text: t, lang: q[5] ? "de" : "en", pitch: pitch(), pi, who });
+          last = q.index + q[0].length;
+        }
+        narr(p.slice(last));
+      });
+      return segs;
+    }
+    // Short German words a cloze gap would make trivial.
+    const STOP_DE = new Set(("aber alle allem allen aller alles also auch auf aus bei beim bin bis bist dann das dass dein deine dem den denn der des "
+      + "dich die dies diese diesem diesen dieser dir doch dort durch ein eine einem einen einer eines euch euer eure für gegen habe haben hast hat "
+      + "hier ich ihm ihn ihr ihre ihren im in ist jetzt kann kein keine mal man mein meine mich mir mit muss nach nicht noch nun nur oder ohne "
+      + "schon sehr sein seine sich sie sind so über um und uns unser unter vom von vor war waren was weil wenn wer wie wir wird wo zu zum zur").split(" "));
     """
     return UI_BASE_JS, UI_PURIFY_JS
 
@@ -10598,11 +10698,14 @@ def _():
           <div class="qr-speaker-bar" hidden></div>
           <div class="qr-pending" hidden></div>
           <div class="qr-statusline" hidden></div>
+          <div class="qr-hw" hidden aria-live="polite"></div>
           <form class="qr-form">
-            <button type="button" class="qr-icon" data-act="attach" title="Attach files">${icon("clip")}</button>
-            <button type="button" class="qr-icon" data-act="impersonate" title="Draft my reply (impersonate)">${icon("wand")}</button>
-            <textarea class="qr-input" rows="1" placeholder="Send a message · Enter to send · Shift+Enter for a new line · /ooc /note /chapter /remember /studio"></textarea>
+            <button type="button" class="qr-icon" data-act="attach" title="Attach files" aria-label="Attach files">${icon("clip")}</button>
+            <button type="button" class="qr-icon" data-act="impersonate" title="Draft my reply (impersonate)" aria-label="Draft my reply (impersonate)">${icon("wand")}</button>
+            <textarea class="qr-input" rows="1" aria-label="Message" placeholder="Send a message · Enter to send · Shift+Enter for a new line · /ooc /note /chapter /remember /studio"></textarea>
             <button type="button" class="qr-note-chip" data-act="open-tab" data-tab="chat" hidden></button>
+            <button type="button" class="qr-icon qr-hw-btn" data-act="help-write" title="Help me write: turn your draft into German or English" aria-label="Help me write">${icon("pen")}</button>
+            <button type="button" class="qr-icon qr-mic" data-act="dictate" title="Dictate" aria-label="Dictate" aria-pressed="false">${icon("mic")}</button>
             <button type="submit" class="qr-send" aria-label="Send">${icon("send")}</button>
           </form>
         </div>
@@ -10624,11 +10727,15 @@ def _():
       const scroll = $(".qr-scroll"), list = $(".qr-list"), liveBox = $(".qr-live"), input = $(".qr-input");
       const drawer = $(".qr-drawer"), dbody = $(".qr-drawer-body"), modal = $(".qr-modal");
       const state = { tab: "chat", pending: [], open: new Set(), trOpen: new Set(), trAsked: new Set(), cardView: null, learn: false, studioCard: null, libFilter: "",
-        cards: new Map() };
+        cards: new Map(),
+        // learning: settings changed here before the server echoes them, lines heard (listen first), cloze answers, word
+        // orders by line, the open line card, deck filter, challenge, session, skills, writing help, recorder, voices
+        setOv: {}, heard: new Set(), cloze: new Map(), wo: new Map(), woAsk: new Map(), lc: null, deckKind: "all", ch: null, sess: null,
+        skills: null, hw: null, rec: null, sttWait: new Map(), noVoice: new Set(), playing: null, pitches: new Map(), lsig: "" };
       const rootActive = () => el.getRootNode().activeElement || document.activeElement;
       const els = new Map();
       const fol = follower(scroll, (on) => { $(".qr-jump").hidden = on; });
-      const ro1 = new ResizeObserver(() => fol.stick());
+      const ro1 = new ResizeObserver(() => { fol.stick(); placeCard(); });
       ro1.observe($(".qr-col"));
 
       // Commands carry a sequence number and stay in the outbox until Python acknowledges them. The command traitlet is
@@ -10693,7 +10800,19 @@ def _():
         setTimeout(() => t.remove(), long ? 12000 : 4500);
       };
       const openModal = (title, html, wizard = false) => { state.wizard = wizard; $(".qr-modal-title").textContent = title; $(".qr-modal-body").innerHTML = html; modal.hidden = false; };
-      const closeModal = () => { state.wizard = false; modal.hidden = true; $(".qr-modal-body").innerHTML = ""; };
+      const closeModal = () => {
+        state.wizard = false; state.sess = null;
+        if (state.rec && state.rec.box && modal.contains(state.rec.box)) stopRec(true);  // a shadow recording in the modal ends with it
+        modal.hidden = true; $(".qr-modal-body").innerHTML = "";
+      };
+      // Chat settings as the server has them, with the ones changed here applied until the server answers.
+      const sets = () => ({ ...(get("chat").settings || {}), ...state.setOv });
+      // Preferences of this browser only (not chat settings): the line card, the dictation language.
+      const pref = (k, d) => { try { const v = localStorage.getItem(k); return v === null ? d : v; } catch (e) { return d; } };
+      const setPref = (k, v) => { try { localStorage.setItem(k, v); } catch (e) { /* private window: this session only */ } state.prefs = { ...(state.prefs || {}), [k]: v }; };
+      const prefNow = (k, d) => (state.prefs && k in state.prefs ? state.prefs[k] : pref(k, d));
+      const cardOn = () => prefNow("qr-lc", "1") !== "0";
+      const dictLang = () => (prefNow("qr-dlang", "de") === "en" ? "en" : "de");
 
       // theme follows marimo (dark class on the page) or the OS
       const syncTheme = () => {
@@ -10835,14 +10954,15 @@ def _():
         send("translate", { mid: root });
         if (loud) toast("Translating into Indonesian…");
       }
-      const trBtn = (it) => storyChat() && !it.ooc ? `<button class="qr-icon qr-xs ${state.trOpen.has(it.root) ? "on" : ""}" data-act="tr-toggle" data-id="${it.root}" title="Indonesian translation">${icon("learn")}</button>` : "";
+      const trBtn = (it) => storyChat() && !it.ooc ? `<button class="qr-icon qr-xs ${state.trOpen.has(it.root) ? "on" : ""}" data-act="tr-toggle" data-id="${it.root}" title="Indonesian translation" aria-label="Indonesian translation">${icon("learn")}</button>` : "";
       function actionsBar(it) {
         const sw = it.swipe && it.swipe[1] > 1
           ? `<span class="qr-swipe"><button class="qr-icon qr-xs" data-act="swipe" data-id="${it.id}" data-dir="-1">${icon("left")}</button>${it.swipe[0]}/${it.swipe[1]}<button class="qr-icon qr-xs" data-act="swipe" data-id="${it.id}" data-dir="1">${icon("right")}</button></span>` : "";
-        const b = (act, ic, title, id = it.id) => `<button class="qr-icon qr-xs" data-act="${act}" data-id="${id}" title="${title}">${icon(ic)}</button>`;
+        const b = (act, ic, title, id = it.id) => `<button class="qr-icon qr-xs" data-act="${act}" data-id="${id}" title="${title}" aria-label="${title}">${icon(ic)}</button>`;
         const ba = (act, ic, title) => b(act, ic, title, it.answer_id || it.id);
         if (it.kind === "user") return `<div class="qr-actions">${sw}${it.has_note ? b("note-view", "eye", "System note for this turn") : ""}${b("copy", "copy", "Copy")}${b("edit", "edit", "Edit (creates a branch)")}${b("pin", "pin", it.pinned ? "Unpin" : "Pin")}${b("branch", "branch", "Branch from here")}${b("delete", "trash", "Delete")}</div>`;
-        return `<div class="qr-actions">${sw}${trBtn(it)}${b("copy", "copy", "Copy")}${b("reroll", "refresh", "Regenerate")}${b("continue", "forward", "Continue")}${ba("edit", "edit", "Edit")}${ba("pin", "pin", it.pinned ? "Unpin" : "Pin")}${ba("chapter", "bookmark", "Mark chapter")}${ba("fact-check", "flag", "Fact-check")}${ba("continuity", "users", "Check continuity")}${b("branch", "branch", "Branch from here")}${b("delete", "trash", "Delete")}</div>`;
+        const drama = storyChat() && !it.ooc ? `<button class="qr-icon qr-xs qr-drama ${state.playing === it.root ? "on" : ""}" data-act="drama" data-id="${it.id}" title="Audio drama: read this reply aloud" aria-label="Audio drama: read this reply aloud" aria-pressed="${state.playing === it.root}">${icon("headphones")}</button>` : "";
+        return `<div class="qr-actions">${sw}${drama}${trBtn(it)}${b("copy", "copy", "Copy")}${b("reroll", "refresh", "Regenerate")}${b("continue", "forward", "Continue")}${ba("edit", "edit", "Edit")}${ba("pin", "pin", it.pinned ? "Unpin" : "Pin")}${ba("chapter", "bookmark", "Mark chapter")}${ba("fact-check", "flag", "Fact-check")}${ba("continuity", "users", "Check continuity")}${b("branch", "branch", "Branch from here")}${b("delete", "trash", "Delete")}</div>`;
       }
       function statsLine(st) {
         if (!st) return "";
@@ -10941,7 +11061,7 @@ def _():
           return `${chap}<div class="qr-msg qr-user ${it.ooc ? "ooc" : ""} ${it.pinned ? "pinned" : ""}" data-id="${it.id}">
             ${atts ? `<div class="qr-atts">${atts}</div>` : ""}
             <div class="qr-bubble">${it.ooc ? '<span class="qr-ooc">OOC</span>' : ""}${esc(it.content).replace(/\n/g, "<br>")}</div>
-            ${actionsBar(it)}</div>`;
+            ${corrHTML(it)}${actionsBar(it)}</div>`;
         }
         const k = `m${it.root}`;
         const think = it.reasoning ? thinkBlock(`${k}-th`, it.reasoning, `Thought${it.stats && it.stats.think_s ? ` for ${it.stats.think_s.toFixed(0)} s` : ""}`) : "";
@@ -10978,11 +11098,14 @@ def _():
           : `<h2>What do you want to talk about?</h2><p>Attach or drop images, videos, PDFs and documents here.</p>`;
         const keep = new Set();
         let prev = null;
+        // a cloze gap being typed in keeps its focus when its reply is redrawn
+        const fa = rootActive(), czKey = fa && fa.classList && fa.classList.contains("cz") && list.contains(fa) ? fa.dataset.k : null;
+        const czPos = czKey ? fa.selectionStart : 0;
         for (const it of items) {
           const key = `${it.kind}-${it.kind === "bot" ? it.root : it.id}`;
           keep.add(key);
           const sig = JSON.stringify(it) + (state.learn ? "L" : "") + (state.avSig || "") + (it.root === state.lastBot ? "Z" : "")
-            + (state.trOpen.has(it.root) ? "T" : "");
+            + (state.trOpen.has(it.root) ? "T" : "") + state.lsig;
           let node = els.get(key);
           if (!node || node._sig !== sig) {
             const tmp = document.createElement("div");
@@ -10991,6 +11114,7 @@ def _():
             fresh.className = "qr-item";
             fresh.dataset.key = key;
             while (tmp.firstChild) fresh.appendChild(tmp.firstChild);
+            decorate(fresh, it);
             fresh._sig = sig;
             if (node) node.replaceWith(fresh); else list.appendChild(fresh);
             node = fresh;
@@ -11001,6 +11125,11 @@ def _():
           prev = node;
         }
         for (const [k, node] of els) if (!keep.has(k)) { node.remove(); els.delete(k); }
+        if (czKey) {
+          const n = [...list.querySelectorAll("input.cz")].find((x) => x.dataset.k === czKey);
+          if (n && n !== fa) { n.focus(); try { n.setSelectionRange(czPos, czPos); } catch (e) { /* not a text field */ } }
+        }
+        reanchorCard();
         fol.stick();
       }
 
@@ -11188,7 +11317,7 @@ def _():
         if (state.tab === "story") refreshStory();
         if (state.tab === "cards" || state.tab === "story") send("library");
         if (state.tab === "memory") send("memory", { q: "" });
-        if (state.tab === "learn") send("vocab");
+        if (state.tab === "learn") { send("vocab"); send("skills"); }
         renderDrawer();
       }
       function renderDrawer() {
@@ -11196,7 +11325,7 @@ def _():
         $(".qr-tabs").innerHTML = Object.keys(TAB_NAMES).map((t) => `<button class="qr-tabbtn ${t === state.tab ? "on" : ""}" data-act="tab" data-tab="${t}">${icon(TAB_ICONS[t])}${TAB_NAMES[t]}</button>`).join("");
         const fn = { chat: tabChat, story: tabStory, cards: tabCards, memory: tabMemory, model: tabModel, learn: tabLearn }[state.tab];
         if (state.tab === "cards" && state.cardView && state.formDirty === state.cardView && dbody.querySelector(".qr-card-form")) return;
-        redraw(dbody, fn, state.tab === "story");
+        redraw(dbody, fn, state.tab === "story" || state.tab === "learn");
       }
       function tabChat() {
         const c = get("chat"), s = c.settings || {}, boot = get("boot"), srv = get("server");
@@ -11212,7 +11341,7 @@ def _():
           <label>Author's note (temporary, below the prompt)<textarea data-set="note" rows="2" placeholder="For example: this scene is tense, short sentences">${esc(s.note || "")}</textarea></label>
           <label>Fact checker<select data-set="fact_mode">${[["mati", "Off"], ["latar", "In the background"], ["ketat", "Strict (before the reply ends)"]].map(([v, l]) => `<option value="${v}" ${(s.fact_mode || "latar") === v ? "selected" : ""}>${l}</option>`).join("")}</select></label>
           ${c.kind === "group" ? `<label>Group mode<select data-set="group_mode"><option value="narrator" ${s.group_mode !== "single" ? "selected" : ""}>GM narrator (several characters per reply)</option><option value="single" ${s.group_mode === "single" ? "selected" : ""}>One character per reply</option></select></label>` : ""}
-          <label class="qr-check"><input type="checkbox" data-set="learn" ${s.learn ? "checked" : ""}> Language learning mode (translations hidden, click dialogue for an explanation)</label>
+          <label class="qr-check"><input type="checkbox" data-set="learn" ${s.learn ? "checked" : ""}> Language learning mode (inline translations blurred; Explain on a German line gives the grammar)</label>
           <label class="qr-check"><input type="checkbox" data-set="tr_hover" ${s.tr_hover !== false ? "checked" : ""}> Show dialogue translations on hover instead of inline</label>
           <label>Indonesian version of the story<select data-set="tr_id">${[["auto", "Made in the background"], ["demand", "Only when I hover or open it"], ["off", "Off"]].map(([v, l]) => `<option value="${v}" ${(s.tr_id || "auto") === v ? "selected" : ""}>${l}</option>`).join("")}</select></label>
         </section>
@@ -11286,6 +11415,678 @@ def _():
           <div class="wo-h">English (natural)</div><div class="wo-row">${(d.en || []).map((x) => chip(x.text, roleOf(x.chunk), x.chunk)).join("")}</div>
           <div class="wo-h">Indonesian (natural)</div><div class="wo-row">${(d.id || []).map((x) => chip(x.text, roleOf(x.chunk), x.chunk)).join("")}</div>
           <div class="wo-row wo-legend">${WO_ROLES.map((r) => `<span class="wo-chip wo-${r} wo-key">${r}</span>`).join("")}</div>`;
+      }
+
+      // ---------- learning: settings ----------
+      const LEARN_KEYS = new Set(["learn_wo", "learn_correct", "learn_vocab", "cloze", "listen_first", "tts_rate", "stt_engine"]);
+      const LANG_NAMES = { de: "German", en: "English", id: "Indonesian" };
+      // Root classes for listen first and the line card; true when the cloze setting changed (replies need a redraw).
+      function applyLearn() {
+        const s = sets();
+        el.classList.toggle("lf", !!s.listen_first);
+        el.classList.toggle("lcard", cardOn());
+        const lsig = s.cloze && storyChat() ? "C" : "";
+        if (lsig === state.lsig) return false;
+        state.lsig = lsig;
+        return true;
+      }
+      const findItem = (id) => ((model.get("history") || {}).items || []).find((x) => x.id === id);
+      const itemOf = (n) => {
+        const root = Number(((n && n.closest(".qr-msg")) || {}).dataset?.root);
+        return root ? ((model.get("history") || {}).items || []).find((x) => x.kind === "bot" && x.root === root) : null;
+      };
+
+      // ---------- learning: listening (speechSynthesis) ----------
+      const TTS_TAGS = { de: ["de-DE", "de"], en: ["en-US", "en-GB", "en"], id: ["id-ID", "in-ID", "id", "in"] };
+      const synth = () => (window.speechSynthesis && typeof window.SpeechSynthesisUtterance === "function" ? window.speechSynthesis : null);
+      function voiceFor(lang) {
+        const ss = synth();
+        let vs = [];
+        try { vs = (ss && ss.getVoices()) || []; } catch (e) { vs = []; }
+        const tag = (v) => String(v.lang || "").replace(/_/g, "-").toLowerCase();
+        for (const t of TTS_TAGS[lang] || []) {
+          const w = t.toLowerCase();
+          const hit = vs.filter((v) => (w.includes("-") ? tag(v) === w : tag(v).split("-")[0] === w));
+          if (hit.length) return hit.find((v) => /google|natural|premium|enhanced/i.test(v.name || "")) || hit.find((v) => v.default) || hit[0];
+        }
+        // voices load late in some browsers: only a loaded list without the language counts as missing
+        if (vs.length && !state.noVoice.has(lang)) {
+          state.noVoice.add(lang);
+          toast(`No ${LANG_NAMES[lang] || lang} voice on this device, so the default voice reads it.`, "warn");
+        }
+        return null;
+      }
+      let ttsRun = 0, ttsEnd = null;
+      // Reads the segments ({text, lang, pitch}) one after another at the chat's speech speed. onSeg runs as each one
+      // starts; onEnd(true) after the last, onEnd(false) when other speech starts or it is stopped.
+      function speak(segs, { onSeg, onEnd } = {}) {
+        const ss = synth();
+        if (!ss) { toast("This browser cannot read aloud.", "warn"); return false; }
+        const my = ++ttsRun, prev = ttsEnd;
+        ttsEnd = onEnd || null;
+        if (prev) prev(false);
+        try { ss.cancel(); } catch (e) { /* nothing was playing */ }
+        const rate = Number(sets().tts_rate) || 1;
+        let i = 0;
+        const next = () => {
+          if (my !== ttsRun) return;
+          if (i >= segs.length) { const end = ttsEnd; ttsEnd = null; if (end) end(true); return; }
+          const s = segs[i++];
+          const u = new window.SpeechSynthesisUtterance(s.text);
+          u.lang = (TTS_TAGS[s.lang] || TTS_TAGS.en)[0];
+          const v = voiceFor(s.lang);
+          if (v) { u.voice = v; u.lang = v.lang || u.lang; }
+          u.rate = rate;
+          u.pitch = s.pitch || 1;
+          u.onend = next;
+          u.onerror = next;
+          if (onSeg) onSeg(s, i - 1);
+          ss.speak(u);
+        };
+        next();
+        return true;
+      }
+      function stopSpeech() {
+        ttsRun++;
+        const end = ttsEnd;
+        ttsEnd = null;
+        try { const ss = synth(); if (ss) ss.cancel(); } catch (e) { /* nothing was playing */ }
+        if (end) end(false);
+      }
+      const lineText = (q) => normLine(q.dataset.q || q.textContent.replace(/^["“„«]|["”“»]$/g, ""));
+      function trOf(q) {
+        let n = q.nextElementSibling;
+        while (n && n.classList.contains("qr-say")) n = n.nextElementSibling;
+        return n && n.classList.contains("qtr") ? n : null;
+      }
+      // Listen first: a line stays blurred until it was played or tapped (every copy of it).
+      function markHeard(text) {
+        const k = normLine(text);
+        if (!k) return;
+        state.heard.add(k);
+        list.querySelectorAll(".qq").forEach((q) => {
+          if (lineText(q) !== k) return;
+          q.classList.add("heard");
+          const t = trOf(q);
+          if (t) t.classList.remove("lf-hide");
+        });
+      }
+      function sayLine(q) {
+        const text = lineText(q);
+        markHeard(text);
+        speak([{ text, lang: "de" }], { onSeg: () => q.classList.add("speaking"), onEnd: () => q.classList.remove("speaking") });
+      }
+      function setDramaBtn(root, on) {
+        const b = list.querySelector(`.qr-msg[data-root="${root}"] .qr-drama`);
+        if (!b) return;
+        b.classList.toggle("on", on);
+        b.setAttribute("aria-pressed", String(on));
+        const label = on ? "Stop the audio drama" : "Audio drama: read this reply aloud";
+        b.setAttribute("aria-label", label);
+        b.title = label;
+      }
+      // The whole reply in order: narration with an English voice, German speech with a German voice, a pitch per speaker.
+      function playDrama(it) {
+        if (state.playing === it.root) { stopSpeech(); return; }
+        const segs = dramaSegs(it.content, state.pitches);
+        if (!segs.length) return;
+        const root = it.root;
+        const paras = () => [...list.querySelectorAll(`.qr-msg[data-root="${root}"] .qr-para`)];
+        const ok = speak(segs, {
+          onSeg: (s) => { paras().forEach((p, i) => p.classList.toggle("reading", i === s.pi)); if (s.lang === "de") markHeard(s.text); },
+          onEnd: () => { if (state.playing === root) state.playing = null; paras().forEach((p) => p.classList.remove("reading")); setDramaBtn(root, false); },
+        });
+        if (ok) { state.playing = root; setDramaBtn(root, true); }
+      }
+
+      // ---------- learning: what a rendered reply gets ----------
+      // German lines (.qq): a speaker button, gender colors for the nouns the server found, a cloze gap, the listen-first
+      // veil. Story paragraphs and their Indonesian version: a speaker button. Hard English words: their Indonesian meaning.
+      // Everything works on the sanitized DOM, after md(), so the markup of md() and the .qq spans stay as they are.
+      function decorate(node, it) {
+        if (it.kind !== "bot") return;
+        const s = sets(), story = storyChat() && !it.ooc;
+        const nouns = it.nouns && typeof it.nouns === "object" && !Array.isArray(it.nouns) ? it.nouns : null;
+        const nre = nouns ? termRe(Object.keys(nouns)) : null;
+        node.querySelectorAll(".qr-md .qq").forEach((q) => {
+          const text = lineText(q);
+          if (story && s.cloze) clozeLine(q, text, nouns);
+          if (nre) wrapText(q, nre, (w) => {
+            const g = String(nouns[w] || "").toLowerCase(), sp = document.createElement("span");
+            sp.className = `g-${["m", "f", "n"].includes(g) ? g : "x"}`;
+            sp.dataset.g = g;
+            sp.textContent = w;
+            return sp;
+          }, ".cz-ans");
+          const heard = state.heard.has(text), t = trOf(q);
+          q.classList.toggle("heard", heard);
+          if (t && !heard) t.classList.add("lf-hide");
+          const b = document.createElement("button");
+          b.type = "button"; b.className = "qr-say"; b.dataset.act = "say-line"; b.title = "Listen";
+          b.setAttribute("aria-label", "Listen to this line");
+          b.innerHTML = icon("volume");
+          q.after(b);
+        });
+        if (story) node.querySelectorAll(".qr-para").forEach((p, i) => {
+          const blocks = [...p.querySelectorAll("p, li, blockquote, h3, h4, h5, h6")].filter((x) => !x.closest(".qr-trid"));
+          (blocks[blocks.length - 1] || p).insertAdjacentHTML("beforeend", `<button type="button" class="qr-say qr-say-p" data-act="say-para" data-pi="${i}" title="Read this paragraph aloud" aria-label="Read this paragraph aloud">${icon("play")}</button>`);
+          const tr = p.querySelector(".qr-trid");
+          if (tr) tr.insertAdjacentHTML("beforeend", `<button type="button" class="qr-say qr-say-id" data-act="say-id" title="Read aloud" aria-label="Read the Indonesian aloud">${icon("volume")}</button>`);
+        });
+        if (Array.isArray(it.hard) && it.hard.length) {
+          const mean = new Map(it.hard.filter((h) => h && h.word).map((h) => [String(h.word).toLowerCase(), String(h.id || "")]));
+          const re = termRe([...mean.keys()], "i");
+          node.querySelectorAll(".qr-md").forEach((m) => wrapText(m, re, (w) => {
+            const sp = document.createElement("span"), meaning = mean.get(w.toLowerCase()) || "";
+            sp.className = "qr-hard"; sp.tabIndex = 0; sp.dataset.mean = meaning; sp.textContent = w;
+            sp.setAttribute("role", "button");
+            sp.setAttribute("aria-label", `${w}, in Indonesian: ${meaning}`);
+            return sp;
+          }, ".qq, .qtr, code, pre, a, .qr-trid, button, .qr-hard, .qr-ooc"));
+        }
+      }
+      // Cloze: one content word of the line (a noun when the server named some) becomes a small field.
+      function clozeLine(q, text, nouns) {
+        const toks = [], walker = document.createTreeWalker(q, NodeFilter.SHOW_TEXT);
+        while (walker.nextNode()) { const n = walker.currentNode; for (const m of n.nodeValue.matchAll(WORD_RE)) toks.push({ n, i: m.index, w: m[0] }); }
+        if (toks.length < 2) return;
+        const cand = toks.filter((t) => t.w.length >= 4 && !STOP_DE.has(t.w.toLowerCase()) && !/^\p{N}+$/u.test(t.w));
+        if (!cand.length) return;
+        const nn = nouns ? cand.filter((t) => Object.prototype.hasOwnProperty.call(nouns, t.w)) : [];
+        const pool = nn.length ? nn : cand, pick = pool[hashStr(text) % pool.length];
+        const st = state.cloze.get(text) || {};
+        const word = pick.n.splitText(pick.i);
+        word.splitText(pick.w.length);
+        word.replaceWith(st.done ? clozeAns(pick.w, st.v, st.ok) : clozeInput(pick.w, text, st.v));
+      }
+      function clozeInput(answer, key, value) {
+        const inp = document.createElement("input");
+        inp.className = "cz"; inp.type = "text"; inp.dataset.a = answer; inp.dataset.k = key; inp.value = value || "";
+        inp.autocomplete = "off"; inp.spellcheck = false;
+        inp.setAttribute("autocapitalize", "off"); inp.setAttribute("enterkeyhint", "done");
+        inp.setAttribute("aria-label", "Missing word: type it, then press Enter");
+        inp.style.width = `${Math.max(4, answer.length) + 1}ch`;
+        return inp;
+      }
+      function clozeAns(answer, typed, ok) {
+        const sp = document.createElement("span");
+        sp.className = `cz-ans ${ok ? "ok" : "bad"}`;
+        if (!ok && typed) { const x = document.createElement("s"); x.textContent = typed; sp.appendChild(x); }
+        sp.appendChild(document.createTextNode(answer));
+        return sp;
+      }
+      function checkCloze(inp) {
+        const a = inp.dataset.a, v = inp.value.trim(), k = inp.dataset.k, q = inp.closest(".qq");
+        const ok = !!v && wordKey(v.replace(/[.,!?;:"“”„«»]+$/g, "")) === wordKey(a);
+        state.cloze.set(k, { v, done: true, ok });
+        inp.replaceWith(clozeAns(a, v, ok));
+        if (ok) send("skill_add", { lang: "de", skill: "read", points: 1 });
+        if (q) { q.focus({ preventScroll: true }); if (state.lc && state.lc.q === q) renderCard(); }
+      }
+      // Tooltips (English of a line, meaning of a hard word) shift so they stay inside the column on a phone.
+      function tipFix(n) {
+        const col = $(".qr-col"), cr = col.getBoundingClientRect(), r = n.getClientRects()[0] || n.getBoundingClientRect();
+        const w = Math.max(120, Math.min(420, cr.width - 16));
+        const est = Math.min(w, (n.dataset.tr || n.dataset.mean || "").length * (n.classList.contains("qq") ? 8.6 : 7.6) + 26);
+        let x = 0;
+        if (r.left + est > cr.right - 8) x = cr.right - 8 - est - r.left;
+        if (r.left + x < cr.left + 8) x = cr.left + 8 - r.left;
+        n.style.setProperty("--tipx", `${Math.round(x)}px`);
+        n.style.setProperty("--tipw", `${Math.round(w)}px`);
+      }
+
+      // ---------- learning: line card ----------
+      // Pointing at a German line (or tapping it) opens a small card with its meanings, word order and practice buttons.
+      // It sits above the line when there is room, so the next paragraph stays readable.
+      const lcBox = document.createElement("div");
+      lcBox.className = "qr-lc";
+      lcBox.hidden = true;
+      lcBox.setAttribute("role", "dialog");
+      lcBox.setAttribute("aria-label", "German line");
+      $(".qr-col").appendChild(lcBox);
+      let lcTimer = 0;
+      const inChat = (q) => list.contains(q) || liveBox.contains(q);
+      const clozeGap = (q) => { const i = q && q.querySelector("input.cz"); return i ? i.dataset.a : ""; };
+      const lfBlocked = (q) => !!sets().listen_first && !q.classList.contains("heard");
+      const GENDER_ART = { m: "der", f: "die", n: "das" };
+      function askWo(text, explicit) {
+        const k = normLine(text);
+        if (!k || state.wo.has(k)) return;
+        const t = state.woAsk.get(k);
+        if (t && Date.now() - t < 30000) return;
+        if (!explicit && sets().learn_wo === false) return;  // without the background breakdowns only a click asks the model
+        state.woAsk.set(k, Date.now());
+        send("wordorder", { text: k });
+      }
+      function openCard(q, pinned, focus) {
+        clearTimeout(lcTimer);
+        if (state.lc && state.lc.q !== q) { state.lc.q.classList.remove("lc-on"); state.lc.q.removeAttribute("aria-expanded"); }
+        const root = Number(((q.closest(".qr-msg") || {}).dataset || {}).root) || null;
+        state.lc = { q, text: lineText(q), en: q.dataset.tr || "", root, pinned: !!pinned };
+        q.classList.add("lc-on");
+        q.setAttribute("aria-expanded", "true");
+        askWo(state.lc.text, false);
+        lcBox.hidden = false;
+        renderCard();
+        if (focus) focusCard();
+      }
+      function focusCard() { const b = lcBox.querySelector('.qr-lc-btns button'); if (b) b.focus({ preventScroll: true }); }
+      function closeCard(refocus) {
+        clearTimeout(lcTimer);
+        const c = state.lc;
+        state.lc = null;
+        lcBox.hidden = true;
+        lcBox.innerHTML = "";
+        if (!c) return;
+        c.q.classList.remove("lc-on");
+        c.q.removeAttribute("aria-expanded");
+        if (refocus && c.q.isConnected) c.q.focus({ preventScroll: true });
+      }
+      function renderCard() {
+        const c = state.lc;
+        if (!c) return;
+        const wo = state.wo.get(c.text), gap = clozeGap(c.q);
+        const shown = gap ? c.text.replace(termRe([gap]), "____") : c.text;
+        const idText = wo ? (wo.id || []).map((x) => x.text).join(" ") : "";
+        const nouns = gap ? [] : [...new Map([...c.q.querySelectorAll("[data-g]")].map((n) => [n.textContent, n.dataset.g])).entries()];
+        const woPart = gap ? '<div class="qr-muted">Fill the gap first; the word order shows after that.</div>'
+          : wo ? `<div class="wo-row qr-lc-chunks">${(wo.chunks || []).map((ch) => `<span class="wo-chip wo-${esc(ch.role || "other")}${ch.gender ? ` g-${esc(ch.gender)}` : ""}"><span>${esc(ch.text)}</span><small>${esc(ch.gloss || "")}${ch.article ? ` · ${esc(ch.article)}` : ""}</small></span>`).join("")}</div>
+            <button type="button" class="qr-linkbtn" data-act="lc-wo-full">Full breakdown with English and Indonesian order</button>`
+          : state.woAsk.has(c.text) ? '<div class="qr-muted">Breaking the line down…</div>'
+          : `<button type="button" class="qr-btn qr-sm" data-act="lc-wo" aria-label="Show the word order">${icon("learn")}Word order</button>`;
+        lcBox.innerHTML = `<div class="qr-lc-head"><span class="qr-lc-de" lang="de">${esc(shown)}</span>
+            <button type="button" class="qr-icon qr-xs" data-act="lc-close" title="Close" aria-label="Close">${icon("x")}</button></div>
+          ${c.en ? `<div class="qr-lc-mean"><span class="qr-lc-tag">EN</span><span>${esc(c.en)}</span></div>` : ""}
+          ${idText ? `<div class="qr-lc-mean"><span class="qr-lc-tag">ID</span><span lang="id">${esc(idText)}</span></div>`
+            : state.woAsk.has(c.text) ? '<div class="qr-lc-mean"><span class="qr-lc-tag">ID</span><span class="qr-muted">…</span></div>' : ""}
+          ${nouns.length ? `<div class="qr-lc-nouns">${nouns.map(([w, g]) => `<span class="g-${esc(g)}">${GENDER_ART[g] || ""} ${esc(w)}</span>`).join(" · ")}</div>` : ""}
+          <div class="qr-lc-wo">${woPart}</div>
+          <div class="qr-lc-btns">
+            <button type="button" class="qr-btn qr-sm" data-act="lc-say" aria-label="Listen to the line">${icon("volume")}Listen</button>
+            <button type="button" class="qr-btn qr-sm" data-act="lc-switch" aria-label="Switch the subject">${icon("swap")}Subject</button>
+            <button type="button" class="qr-btn qr-sm" data-act="lc-save" aria-label="Save the sentence to the deck">${icon("bookmark")}Save</button>
+            <button type="button" class="qr-btn qr-sm" data-act="lc-shadow" aria-label="Shadow: say the line after it">${icon("repeat")}Shadow</button>
+            <button type="button" class="qr-btn qr-sm" data-act="lc-explain" aria-label="Explain the grammar">${icon("learn")}Explain</button></div>`;
+        placeCard();
+      }
+      function placeCard() {
+        const c = state.lc;
+        if (!c || lcBox.hidden) return;
+        if (!c.q.isConnected) { closeCard(); return; }
+        const col = $(".qr-col"), cr = col.getBoundingClientRect(), sr = scroll.getBoundingClientRect();
+        const rects = c.q.getClientRects(), first = rects[0] || c.q.getBoundingClientRect(), last = rects[rects.length - 1] || first;
+        const w = Math.max(220, Math.min(440, col.clientWidth - 16));
+        lcBox.style.width = `${w}px`;
+        const h = lcBox.offsetHeight;
+        const above = first.top - sr.top >= h + 10;
+        lcBox.style.left = `${Math.round(Math.max(8, Math.min(first.left - cr.left, col.clientWidth - w - 8)))}px`;
+        lcBox.style.top = `${Math.round(above ? first.top - cr.top - h - 6 : last.bottom - cr.top + 6)}px`;
+        lcBox.classList.toggle("below", !above);
+      }
+      // after a redraw the card follows its line into the new markup, or closes when the line is gone
+      function reanchorCard() {
+        const c = state.lc;
+        if (!c) return;
+        if (c.q.isConnected) { placeCard(); return; }
+        const all = [...list.querySelectorAll(".qq")].filter((q) => lineText(q) === c.text);
+        const q = all.find((x) => Number((x.closest(".qr-msg") || {}).dataset?.root) === c.root) || all[0];
+        if (!q) { closeCard(); return; }
+        c.q = q;
+        q.classList.add("lc-on");
+        q.setAttribute("aria-expanded", "true");
+        renderCard();
+      }
+      // A click or tap on a German line: listen first reveals it, else the card opens (pinned) or closes.
+      function lineClick(q, fromKey) {
+        if (lfBlocked(q)) { markHeard(lineText(q)); return; }
+        if (cardOn()) {
+          if (state.lc && state.lc.q === q) {
+            if (state.lc.pinned && !fromKey) closeCard();
+            else { state.lc.pinned = true; if (fromKey) focusCard(); }
+          } else openCard(q, true, fromKey);
+          return;
+        }
+        if (state.learn) send("learn", { text: q.textContent.replace(/^["“„«]|["”“»]$/g, "") });
+      }
+
+      // ---------- learning: corrections ----------
+      const diffHTML = (diff) => (Array.isArray(diff) ? diff : []).map((d) => (d.op === "del" ? `<del class="df-del">${esc(d.text)}</del>`
+        : d.op === "add" ? `<ins class="df-add">${esc(d.text)}</ins>` : `<span>${esc(d.text)}</span>`)).join(" ");
+      const sayBtn = (text, lang, label = "Listen") => (text ? `<button type="button" class="qr-say" data-act="say-text" data-lang="${lang}" data-text="${esc(text)}" title="${label}" aria-label="${label}">${icon("volume")}</button>` : "");
+      // corrected, natural with its meanings, why, and Save mistake (src: "msg" for a message, "ch" for the challenge)
+      function corrBody(c, src, id) {
+        const lang = c.lang === "en" ? "en" : "de";
+        const row = (k, v, extra = "", vlang = "") => (v ? `<div class="qr-corr-row"><span class="qr-corr-k">${k}</span><span${vlang ? ` lang="${vlang}"` : ""}>${esc(v)}${extra}</span></div>` : "");
+        const nat = c.natural && normLine(c.natural) !== normLine(c.corrected || c.original) ? c.natural : "";
+        return `${c.ok ? "" : row("Corrected", c.corrected, sayBtn(speechOf(c.corrected), lang), lang)}
+          ${row(c.ok ? "More natural" : "Natural", nat, sayBtn(speechOf(nat), lang), lang)}
+          ${lang === "de" ? row("English", c.natural_tr) : ""}${row("Indonesian", c.natural_id, "", "id")}
+          ${Array.isArray(c.why) && c.why.length ? `<ul class="qr-corr-why">${c.why.map((w) => `<li>${esc(w)}</li>`).join("")}</ul>` : ""}
+          ${c.ok ? "" : `<button type="button" class="qr-btn qr-sm" data-act="save-mistake" data-src="${src}" ${id ? `data-id="${id}"` : ""} aria-label="Save this mistake to the deck">${icon("bookmark")}Save mistake</button>`}`;
+      }
+      function corrHTML(it) {
+        const c = it.correction;
+        if (!c || typeof c !== "object") return "";
+        const k = `corr-${it.id}`;
+        const sum = c.ok ? `${icon("check")}<span>Looks right</span>`
+          : `${icon("edit")}<span class="qr-corr-diff">${diffHTML(c.diff) || esc(c.corrected)}</span>`;
+        return `<details class="qr-corr ${c.ok ? "ok" : "fix"}" data-key="${k}" ${state.open.has(k) ? "open" : ""}>
+          <summary title="${c.ok ? "Your message looks right" : "Correction: open for details"}">${sum}</summary><div class="qr-corr-body">${corrBody(c, "msg", it.id)}</div></details>`;
+      }
+
+      // ---------- learning: writing help ----------
+      function renderHw() {
+        const box = $(".qr-hw"), h = state.hw;
+        box.hidden = !h;
+        if (!h) { box.innerHTML = ""; return; }
+        const head = (lang) => `<div class="qr-hw-head"><b>${icon("pen")}Help me write</b>${lang ? `<span class="qr-muted">${LANG_NAMES[lang]}</span>` : ""}
+          <button type="button" class="qr-icon qr-xs" data-act="hw-close" title="Close" aria-label="Close the writing help">${icon("x")}</button></div>`;
+        if (h.loading) {
+          box.innerHTML = `${head("")}<div class="qr-muted">Writing options for “${esc(h.input.length > 80 ? `${h.input.slice(0, 80)}…` : h.input)}”…</div>`;
+          return;
+        }
+        const lang = h.lang === "en" ? "en" : "de";
+        box.innerHTML = `${head(lang)}${h.action ? `<div class="qr-hw-action"><span class="qr-lc-tag">ACTION</span><span>${esc(h.action)}</span></div>` : ""}
+          ${(h.options || []).map((o, i) => `<div class="qr-hw-opt"><div class="qr-hw-top"><span class="qr-badge">${esc(o.level || "")}</span><b>${esc(o.label || "")}</b></div>
+            <div class="qr-hw-line" lang="${lang}">${esc(o.text)}</div>
+            ${o.en ? `<div class="qr-hw-mean"><span class="qr-lc-tag">EN</span><span>${esc(o.en)}</span></div>` : ""}
+            ${o.id ? `<div class="qr-hw-mean"><span class="qr-lc-tag">ID</span><span lang="id">${esc(o.id)}</span></div>` : ""}
+            <div class="qr-row"><button type="button" class="qr-btn qr-sm" data-act="say-text" data-lang="${lang}" data-text="${esc(speechOf(o.text))}" aria-label="Listen to this option">${icon("volume")}Listen</button>
+              <button type="button" class="qr-btn qr-sm qr-primary" data-act="hw-insert" data-i="${i}" aria-label="Insert this option into the message box">${icon("check")}Insert</button></div></div>`).join("")
+            || '<div class="qr-muted">No options came back. Try again.</div>'}`;
+      }
+
+      // ---------- learning: speaking (recording, dictation, shadowing) ----------
+      function stopRec(cancel) { const r = state.rec; if (r) { state.rec = null; r.stop(!!cancel); } }
+      // One recording at a time. o: {lang, purpose, ref, maxMs, onState(idle|starting|rec|wait), onText(text), onPartial?}
+      function record(o) {
+        stopRec(true);
+        return sets().stt_engine === "whisper" ? recWhisper(o) : recBrowser(o);
+      }
+      function recBrowser(o) {
+        const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+        if (!SR) { toast("This browser has no speech recognition. Choose Whisper under Listening and speaking in the Learn tab.", "warn", true); o.onState("idle"); return false; }
+        let r;
+        try { r = new SR(); } catch (e) { toast(`Speech recognition did not start: ${e.message || e}`, "warn"); o.onState("idle"); return false; }
+        r.lang = o.lang === "en" ? "en-US" : "de-DE";
+        r.interimResults = !!o.onPartial;
+        r.continuous = o.purpose === "dictate";
+        r.maxAlternatives = 1;
+        let fin = "", cancelled = false, ended = false;
+        const timer = setTimeout(() => { try { r.stop(); } catch (e) { /* already stopped */ } }, o.maxMs || 15000);
+        r.onresult = (e) => {
+          let f = "", tmp = "";
+          for (let i = 0; i < e.results.length; i++) { const x = e.results[i]; if (x.isFinal) f += `${x[0].transcript} `; else tmp += x[0].transcript; }
+          fin = f.trim();
+          if (o.onPartial) o.onPartial(`${f}${tmp}`.trim());
+        };
+        r.onerror = (e) => {
+          const msg = { "not-allowed": "Microphone access was blocked.", "service-not-allowed": "Speech recognition is blocked in this browser.",
+            "no-speech": "I heard nothing. Try again.", "audio-capture": "No microphone found.",
+            network: "Browser speech recognition needs an internet connection." }[e.error];
+          if (msg && !cancelled) toast(msg, "warn");
+        };
+        r.onend = () => {
+          if (ended) return;
+          ended = true;
+          clearTimeout(timer);
+          if (state.rec && state.rec.r === r) state.rec = null;
+          o.onState("idle");
+          if (!cancelled) o.onText(fin);
+        };
+        state.rec = { purpose: o.purpose, r, stop: (cancel) => { cancelled = cancel; try { r.stop(); } catch (e) { /* already stopped */ } } };
+        try { r.start(); } catch (e) {
+          clearTimeout(timer); state.rec = null;
+          toast(`Speech recognition did not start: ${e.message || e}`, "warn"); o.onState("idle"); return false;
+        }
+        o.onState("rec");
+        return true;
+      }
+      // Whisper: record with MediaRecorder, send the audio with stt; the text comes back as aux "stt".
+      async function recWhisper(o) {
+        const st = (get("server").stt || {}).state;
+        if (st && st !== "ready") {
+          toast(st === "installing" ? "Whisper is still installing. Try again in a moment." : "Whisper is not ready. Install it under Listening and speaking in the Learn tab.", "warn", true);
+          o.onState("idle");
+          return false;
+        }
+        const md = navigator.mediaDevices;
+        if (!md || !md.getUserMedia || typeof window.MediaRecorder !== "function") { toast("This browser cannot record audio.", "warn"); o.onState("idle"); return false; }
+        const token = { stopped: false, cancel: false };
+        let mr = null, stream = null, timer = 0;
+        const me = { purpose: o.purpose, token, stop: (cancel) => { token.stopped = true; token.cancel = cancel; if (mr && mr.state !== "inactive") mr.stop(); } };
+        state.rec = me;
+        o.onState("starting");
+        try { stream = await md.getUserMedia({ audio: true }); } catch (e) {
+          if (state.rec === me) state.rec = null;
+          toast("Microphone access was blocked.", "warn"); o.onState("idle"); return false;
+        }
+        const release = () => stream.getTracks().forEach((t) => t.stop());
+        if (token.stopped) { release(); o.onState("idle"); return false; }
+        const types = ["audio/webm;codecs=opus", "audio/webm", "audio/ogg;codecs=opus", "audio/mp4"];
+        const mime = types.find((t) => window.MediaRecorder.isTypeSupported && window.MediaRecorder.isTypeSupported(t)) || "";
+        try { mr = new window.MediaRecorder(stream, mime ? { mimeType: mime } : undefined); } catch (e) {
+          release(); if (state.rec === me) state.rec = null;
+          toast("This browser cannot record audio.", "warn"); o.onState("idle"); return false;
+        }
+        const parts = [];
+        mr.ondataavailable = (e) => { if (e.data && e.data.size) parts.push(e.data); };
+        mr.onstop = async () => {
+          clearTimeout(timer);
+          release();
+          if (state.rec === me) state.rec = null;
+          if (token.cancel || !parts.length) { o.onState("idle"); return; }
+          const type = mr.mimeType || mime || parts[0].type || "audio/webm";
+          o.onState("wait");
+          let b64 = "";
+          try { b64 = await readB64(new Blob(parts, { type })); } catch (e) { toast("Could not read the recording.", "warn"); o.onState("idle"); return; }
+          const key = `${o.purpose}|${o.ref || ""}`;
+          const w = { ...o, timer: setTimeout(() => { if (state.sttWait.get(key) === w) { state.sttWait.delete(key); o.onState("idle"); } }, 120000) };
+          state.sttWait.set(key, w);
+          send("stt", { b64, mime: type, lang: o.lang, purpose: o.purpose, ref: o.ref || "" });
+        };
+        mr.start();
+        o.onState("rec");
+        timer = setTimeout(() => { if (mr.state !== "inactive") mr.stop(); }, o.maxMs || 15000);
+        return true;
+      }
+      function sttDone(d) {
+        const key = `${d.purpose}|${d.ref || ""}`, w = state.sttWait.get(key);
+        if (w) { state.sttWait.delete(key); clearTimeout(w.timer); w.onState("idle"); w.onText(String(d.text || "").trim()); return; }
+        if (d.purpose === "dictate" && d.text) insertText(String(d.text).trim());
+      }
+      function insertText(t) { const cur = input.value; input.value = cur + (cur && !/\s$/.test(cur) ? " " : "") + t; grow(); }
+      function setMic(st) {
+        const m = $(".qr-mic");
+        m.classList.toggle("rec", st === "rec");
+        m.classList.toggle("wait", st === "wait" || st === "starting");
+        m.setAttribute("aria-pressed", String(st === "rec"));
+        const label = st === "rec" ? "Stop dictation" : st === "wait" ? "Turning your recording into text…" : `Dictate in ${LANG_NAMES[dictLang()]}`;
+        m.setAttribute("aria-label", label);
+        m.title = label;
+      }
+      const syncMic = () => { if (!(state.rec && state.rec.purpose === "dictate")) setMic("idle"); };
+      function dictate() {
+        if (state.rec && state.rec.purpose === "dictate") { stopRec(false); return; }
+        const base = input.value, sep = base && !/\s$/.test(base) ? " " : "";
+        let live = false;
+        record({ lang: dictLang(), purpose: "dictate", ref: "", maxMs: 60000, onState: setMic,
+          onPartial: (t) => { live = true; input.value = base + sep + t; grow(); },
+          onText: (t) => { if (!t) return; if (live) { input.value = base + sep + t; grow(); } else insertText(t); input.focus(); } });
+      }
+      function shadowHTML(text, lang, en) {
+        return `<div class="qr-shadow" data-text="${esc(text)}" data-lang="${lang}">
+          <div class="qr-sh-line" lang="${lang}">${esc(text)}</div>${en ? `<div class="qr-muted">${esc(en)}</div>` : ""}
+          <div class="qr-row qr-wrap"><button type="button" class="qr-btn qr-sm" data-act="sh-play" aria-label="Play the line">${icon("volume")}Play</button>
+            <button type="button" class="qr-btn qr-sm qr-primary qr-sh-go" data-act="sh-go" aria-label="Play the line, then record yourself saying it">${icon("mic")}Shadow it</button></div>
+          <div class="qr-sh-status qr-muted" aria-live="polite">The line plays, then the microphone records you saying it.</div>
+          <div class="qr-sh-out"></div></div>`;
+      }
+      // Shadow: play the line, record the reader, compare word by word, score, speaking points.
+      function shadowGo(box) {
+        if (state.rec && state.rec.box === box) { stopRec(false); return; }
+        const lang = box.dataset.lang === "en" ? "en" : "de", ref = speechOf(box.dataset.text);
+        const btn = box.querySelector(".qr-sh-go"), status = box.querySelector(".qr-sh-status");
+        const show = (s, msg) => {
+          box.classList.toggle("rec", s === "rec");
+          btn.innerHTML = s === "rec" ? `${icon("stop")}Stop` : `${icon("mic")}Shadow it`;
+          btn.setAttribute("aria-label", s === "rec" ? "Stop recording" : "Play the line, then record yourself saying it");
+          btn.disabled = ["play", "starting", "wait"].includes(s);
+          status.textContent = msg;
+        };
+        const go = () => {
+          if (!box.isConnected) return;
+          record({ lang, purpose: "shadow", ref, maxMs: Math.min(25000, 4000 + words(ref) * 700),
+            onState: (s) => show(s, { rec: "Recording: say the line now, then tap Stop.", wait: "Turning your recording into text…", starting: "Starting the microphone…" }[s] || ""),
+            onText: (said) => shadowResult(box, ref, lang, said) });
+          if (state.rec) state.rec.box = box;
+        };
+        show("play", "Listen…");
+        if (lang === "de") markHeard(ref);
+        if (!speak([{ text: ref, lang }], { onEnd: (done) => { if (done) go(); else show("idle", ""); } })) go();
+      }
+      function shadowResult(box, ref, lang, said) {
+        if (!box.isConnected) return;
+        const out = box.querySelector(".qr-sh-out"), status = box.querySelector(".qr-sh-status");
+        if (!said) { status.textContent = "I heard nothing. Try again."; return; }
+        const r = compareWords(ref, said);
+        status.textContent = "";
+        out.innerHTML = `<div class="qr-score ${r.score >= 80 ? "ok" : r.score >= 50 ? "mid" : "low"}"><b>${r.score}</b><span>/100</span></div>
+          <div class="qr-sh-words" lang="${lang}">${r.ops.map((o) => `<span class="sh-${o.op}">${esc(o.text)}</span>`).join(" ")}</div>
+          <div class="qr-muted">You said: “${esc(said)}”</div>
+          <div class="qr-muted"><span class="sh-miss">missed</span> · <span class="sh-extra">extra</span></div>`;
+        box.dataset.score = String(r.score);
+        const pts = r.score >= 90 ? 3 : r.score >= 70 ? 2 : r.score >= 40 ? 1 : 0;
+        if (pts) send("skill_add", { lang, skill: "speak", points: pts });
+        if (state.sess && modal.contains(box)) state.sess.score = r.score;
+      }
+
+      // ---------- learning: switch the subject ----------
+      // Every subject's version of the line; words keep the word-order colors of the original, changed words are bold.
+      function switchHTML(d) {
+        const orig = d.text || "", wo = state.wo.get(normLine(orig));
+        const otoks = orig.match(WORD_RE) || [], roles = [];
+        if (wo) for (const ch of wo.chunks || []) for (const w of String(ch.text || "").match(WORD_RE) || []) roles.push([wordKey(w), ch.role || "other"]);
+        const byIdx = roles.length && roles.length === otoks.length ? roles.map((r) => r[1]) : null, byWord = new Map(roles);
+        const rows = (d.rows || []).map((r) => {
+          const changed = new Set((r.changed || []).map(wordKey));
+          const parts = String(r.sentence || "").split(/([\p{L}\p{N}]+(?:['’-][\p{L}\p{N}]+)*)/u);
+          const n = (parts.length - 1) / 2;
+          let wi = 0;
+          const html = parts.map((p, i) => {
+            if (!(i % 2)) return esc(p);
+            const k = wordKey(p), role = (byIdx && n === byIdx.length ? byIdx[wi] : byWord.get(k)) || "", ch = changed.has(k);
+            wi++;
+            const cls = `${role ? `wo-t wo-${esc(role)}` : ""}${ch ? " sw-ch" : ""}`.trim();
+            return cls ? `<${ch ? "b" : "span"} class="${cls}">${esc(p)}</${ch ? "b" : "span"}>` : esc(p);
+          }).join("");
+          return `<div class="qr-sw-row"><span class="wo-chip wo-subject wo-key">${esc(r.subject)}</span>
+            <div class="qr-sw-body"><div class="qr-sw-de" lang="de">${html}${sayBtn(r.sentence, "de")}</div>
+            ${r.en ? `<div class="qr-muted">${esc(r.en)}</div>` : ""}${r.id ? `<div class="qr-muted" lang="id">${esc(r.id)}</div>` : ""}</div></div>`;
+        }).join("");
+        return `<div class="qr-help">The same sentence for each subject. Changed words are bold${wo ? "; colors follow the word order" : ""}.</div>
+          <div class="qr-sw-orig" lang="de">${esc(orig)}</div>${rows || '<div class="qr-muted">No forms came back. Try again.</div>'}
+          ${wo ? `<div class="wo-row wo-legend">${WO_ROLES.map((r) => `<span class="wo-chip wo-${r} wo-key">${r}</span>`).join("")}</div>` : ""}`;
+      }
+
+      // ---------- learning: Learn tab pieces ----------
+      const kindOf = (x) => (["word", "sentence", "mistake"].includes(x.kind) ? x.kind : "word");
+      function flashHTML(card, act = "review") {
+        const k = kindOf(card), lang = ["de", "en", "id"].includes(card.lang) ? card.lang : "de";
+        const sayTxt = k === "mistake" ? card.translation : card.term;
+        return `<div class="qr-flash ${k}"><div class="qr-flash-kind">${k === "mistake" ? "Fix this" : k === "sentence" ? "Sentence" : "Word"}</div>
+          <div class="qr-flash-term" lang="${lang}">${esc(card.term)}</div>
+          <details><summary>${k === "mistake" ? "Show the fix" : "Show meaning"}</summary><div>${esc(card.translation)}</div>${card.note ? `<div class="qr-muted">${esc(card.note)}</div>` : ""}${card.example ? `<div class="qr-muted">${esc(card.example)}</div>` : ""}</details>
+          <div class="qr-row qr-wrap">${[["Forgot", 0], ["Hard", 1], ["Good", 2], ["Easy", 3]].map(([l, g]) => `<button class="qr-btn qr-sm" data-act="${act}" data-id="${card.id}" data-grade="${g}">${l}</button>`).join("")}
+            ${sayTxt ? sayBtn(speechOf(sayTxt), lang) : ""}</div></div>`;
+      }
+      function skillsHTML() {
+        const sk = state.skills;
+        if (!sk) return '<div class="qr-muted">Loading…</div>';
+        const names = { listen: "Listening", speak: "Speaking", read: "Reading", write: "Writing" };
+        return ["de", "en"].map((l) => {
+          const x = sk[l] || {}, L = LANG_NAMES[l];
+          return `<div class="qr-skillset"><div class="qr-skill-head"><b>${L}</b><span class="qr-badge" title="Level">${esc(x.level || "-")}</span></div>
+            ${Object.entries(names).map(([k, n]) => { const v = Math.max(0, Math.min(100, Math.round(Number(x[k]) || 0)));
+              return `<div class="qr-skill"><span>${n}</span><div class="qr-sbar" role="progressbar" aria-label="${n} (${L})" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${v}"><i style="width:${v}%"></i></div><b>${v}</b></div>`; }).join("")}</div>`;
+        }).join("");
+      }
+      function chHTML() {
+        const ch = state.ch;
+        if (!ch) return "";
+        if (ch.loading) return '<div class="qr-ch qr-muted">Picking a line from the story…</div>';
+        const q = ch.q || {}, lang = q.lang === "en" ? "en" : "de", L = LANG_NAMES[lang], r = ch.result;
+        if (!r) return `<div class="qr-ch"><div class="qr-help">Write this in ${L}:</div><div class="qr-ch-prompt" lang="id">${esc(q.prompt_id)}</div>
+          <textarea class="qr-ch-answer" rows="2" lang="${lang}" placeholder="Your ${L} version" aria-label="Your answer in ${L}">${esc(ch.answer || "")}</textarea>
+          <div class="qr-row qr-wrap"><button class="qr-btn qr-sm qr-primary" data-act="ch-check" ${ch.checking ? "disabled" : ""}>${ch.checking ? "Checking…" : "Check"}</button>
+            <button class="qr-btn qr-sm" data-act="ch-start" data-lang="${lang}">Another line</button></div></div>`;
+        const sc = Math.max(0, Math.min(100, Math.round(Number(r.score) || 0)));
+        return `<div class="qr-ch qr-ch-result"><div class="qr-help">${L}, from the Indonesian:</div><div class="qr-ch-prompt" lang="id">${esc(q.prompt_id)}</div>
+          <div class="qr-score ${sc >= 80 ? "ok" : sc >= 50 ? "mid" : "low"}"><b>${sc}</b><span>/100</span></div>
+          <div class="qr-corr-row"><span class="qr-corr-k">You wrote</span><span lang="${lang}">${Array.isArray(r.diff) && r.diff.length ? diffHTML(r.diff) : esc(r.original || ch.answer || "")}</span></div>
+          ${corrBody(r, "ch", 0)}
+          ${r.ref ? `<div class="qr-corr-row"><span class="qr-corr-k">In the story</span><span lang="${lang}">${esc(r.ref)}${sayBtn(speechOf(r.ref), lang)}</span></div>` : ""}
+          <div class="qr-row"><button class="qr-btn qr-sm qr-primary" data-act="ch-start" data-lang="${lang}">${icon("target")}Next challenge</button></div></div>`;
+      }
+      function sttStatusHTML() {
+        const st = get("server").stt || {}, s = st.state || "missing";
+        if (s === "ready") return `<i class="qr-dot ok"></i><span>Whisper ready${st.model ? ` · ${esc(st.model)}` : ""}${st.device ? ` · ${esc(st.device)}` : ""}</span>`;
+        if (s === "installing") return '<i class="qr-dot wait"></i><span>Installing Whisper…</span>';
+        if (s === "error") return `<i class="qr-dot bad"></i><span>Whisper failed${st.error ? `: ${esc(st.error)}` : ""}</span><button class="qr-btn qr-sm" data-act="stt-install">${icon("download")}Try again</button>`;
+        return `<i class="qr-dot"></i><span>Whisper is not installed.</span><button class="qr-btn qr-sm" data-act="stt-install">${icon("download")}Install</button>`;
+      }
+      function learnSettingsHTML(s) {
+        const rate = Number(s.tts_rate) || 1, eng = s.stt_engine === "whisper" ? "whisper" : "browser";
+        const rates = [[0.7, "Slow (0.7×)"], [1, "Normal (1×)"]];
+        if (!rates.some(([r]) => r === rate)) rates.push([rate, `${rate}×`]);
+        const chk = (k, on, label) => `<label class="qr-check"><input type="checkbox" data-set="${k}" ${on ? "checked" : ""}> ${label}</label>`;
+        return `<section><h4>Listening and speaking</h4>
+          <label>Speech speed<select data-set="tts_rate" data-num>${rates.map(([r, l]) => `<option value="${r}" ${r === rate ? "selected" : ""}>${l}</option>`).join("")}</select></label>
+          ${chk("listen_first", !!s.listen_first, "Listen first: German lines stay blurred until you play or tap them")}
+          <label class="qr-check"><input type="checkbox" class="qr-lc-pref" ${cardOn() ? "checked" : ""}> Line card: point at or tap a German line for its meaning, word order and practice</label>
+          <label>Speech recognition<select data-set="stt_engine"><option value="browser" ${eng === "browser" ? "selected" : ""}>Browser</option><option value="whisper" ${eng === "whisper" ? "selected" : ""}>Whisper (runs next to the model)</option></select></label>
+          ${eng === "browser" ? `<div class="qr-help qr-stt-note">${icon("globe")}<span>Browser speech recognition (Chrome, Edge) sends your recording to Google to turn it into text. Whisper keeps it on your own server.</span></div>` : ""}
+          <div class="qr-stt">${sttStatusHTML()}</div>
+          <label>Dictation language (the microphone by the message box)<select class="qr-dlang"><option value="de" ${dictLang() === "de" ? "selected" : ""}>German</option><option value="en" ${dictLang() === "en" ? "selected" : ""}>English</option></select></label></section>
+          <section><h4>While you play</h4>
+          ${chk("learn_correct", s.learn_correct !== false, "Correct my German and English messages")}
+          ${chk("learn_wo", s.learn_wo !== false, "Prepare the word order of new German lines in the background")}
+          ${chk("learn_vocab", s.learn_vocab !== false, "Add new German words to the deck")}
+          ${chk("cloze", !!s.cloze, "Cloze: hide one word in each German line to fill in")}</section>`;
+      }
+
+      // ---------- learning: 5-minute session ----------
+      // Due cards, then up to 3 story lines (listen, read, shadow), then the shadow line.
+      function sessStart(d) {
+        const steps = [];
+        (d.due || []).forEach((c) => steps.push({ t: "card", c }));
+        (d.lines || []).forEach((l) => steps.push({ t: "line", l }));
+        if (d.shadow && d.shadow.text) steps.push({ t: "shadow", s: d.shadow });
+        state.sess = { steps, i: 0, show: false, graded: 0, heard: new Set(), score: null, cards: (d.due || []).length };
+        sessRender();
+      }
+      function sessRender() {
+        const S = state.sess;
+        if (!S) return;
+        if (state.rec && state.rec.box && modal.contains(state.rec.box)) stopRec(true);
+        const n = S.steps.length, st = S.steps[S.i];
+        const prog = `<div class="qr-sess-prog"><div class="qr-sbar" role="progressbar" aria-label="Session progress" aria-valuemin="0" aria-valuemax="${n}" aria-valuenow="${S.i}"><i style="width:${n ? Math.round((100 * S.i) / n) : 100}%"></i></div>
+          <span class="qr-muted">${st ? `${S.i + 1} / ${n}` : "Done"}</span></div>`;
+        const mean = (l) => `${l.en ? `<div class="qr-lc-mean"><span class="qr-lc-tag">EN</span><span>${esc(l.en)}</span></div>` : ""}${l.id ? `<div class="qr-lc-mean"><span class="qr-lc-tag">ID</span><span lang="id">${esc(l.id)}</span></div>` : ""}`;
+        let body;
+        if (!n) body = '<p>Nothing to practise yet: no cards are due and the story has no German lines. Play a few turns first.</p>';
+        else if (!st) body = `<p><b>Session done.</b></p><p class="qr-muted">${S.graded} ${S.graded === 1 ? "card" : "cards"} reviewed · ${S.heard.size} ${S.heard.size === 1 ? "line" : "lines"} listened to${S.score !== null ? ` · shadowing ${S.score}/100` : ""}</p>
+          <button type="button" class="qr-btn qr-primary" data-act="close-modal">Close</button>`;
+        else if (st.t === "card") body = `<div class="qr-help">Card ${S.i + 1} of ${S.cards}</div>${flashHTML(st.c, "ss-grade")}`;
+        else if (st.t === "line") body = `<div class="qr-help">Listen first. Then show the text and its meaning, and shadow it.</div>
+          <div class="qr-sess-line ${S.show ? "" : "veil"}" lang="de" ${S.show ? "" : 'aria-hidden="true"'}>${esc(st.l.text)}</div>
+          <div class="qr-row qr-wrap"><button type="button" class="qr-btn qr-sm qr-primary" data-act="ss-listen" aria-label="Listen to the line">${icon("volume")}Listen</button>
+            <button type="button" class="qr-btn qr-sm" data-act="ss-show" aria-label="${S.show ? "Hide the text" : "Show the text"}">${S.show ? "Hide text" : "Show text"}</button>
+            <button type="button" class="qr-btn qr-sm" data-act="ss-next" aria-label="Next step">Next${icon("right")}</button></div>
+          ${S.show ? `${mean(st.l)}${shadowHTML(st.l.text, "de", "")}` : ""}`;
+        else body = `<div class="qr-help">Last step: shadow this line.</div>${shadowHTML(st.s.text, st.s.lang === "en" ? "en" : "de", "")}
+          <div class="qr-row"><button type="button" class="qr-btn qr-sm" data-act="ss-next" aria-label="Finish the session">Finish${icon("right")}</button></div>`;
+        openModal("5-minute session", prog + body);
       }
 
       // ---------- pamor (fame) ----------
@@ -11391,14 +12192,28 @@ def _():
           <div class="qr-row"><button class="qr-btn qr-primary" data-act="model-start">${icon("cpu")}Start</button><button class="qr-btn qr-danger" data-act="model-stop">Stop</button></div></section>`;
       }
       function tabLearn() {
-        const v = state.vocab || { due: [], all: [] };
-        const card = v.due[0];
-        return `<section><h4>Flashcards (${v.due.length} due)</h4>${card ? `<div class="qr-flash"><div class="qr-flash-term">${esc(card.term)}</div>
-            <details><summary>Show meaning</summary><div>${esc(card.translation)}</div><div class="qr-muted">${esc(card.note)}</div><div class="qr-muted">${esc(card.example)}</div></details>
-            <div class="qr-row">${[["Forgot", 0], ["Hard", 1], ["Good", 2], ["Easy", 3]].map(([l, g]) => `<button class="qr-btn qr-sm" data-act="review" data-id="${card.id}" data-grade="${g}">${l}</button>`).join("")}</div></div>`
-            : '<div class="qr-muted">Nothing due.</div>'}</section>
-          <section><h4>Vocabulary (${v.all.length})</h4>${v.all.map((x) => `<div class="qr-memrow"><b>${esc(x.term)}</b><span>${esc(x.translation)}</span>
-            <button class="qr-icon qr-xs" data-act="vocab-del" data-id="${x.id}">${icon("trash")}</button></div>`).join("") || '<div class="qr-muted">Click dialogue in the chat (learning mode), then add words.</div>'}</section>`;
+        const v = state.vocab || { due: [], all: [] }, c = get("chat"), K = state.deckKind;
+        const vdue = v.due || [], vall = v.all || [];
+        const pick = (arr) => (K === "all" ? arr : arr.filter((x) => kindOf(x) === K));
+        const due = pick(vdue), all = pick(vall), card = due[0];
+        const dueN = (k) => (k === "all" ? vdue.length : vdue.filter((x) => kindOf(x) === k).length);
+        const kinds = [["all", "All"], ["word", "Words"], ["sentence", "Sentences"], ["mistake", "Mistakes"]];
+        const practice = c.id && storyChat() ? `<section><h4>Practice</h4>
+            <div class="qr-row qr-wrap"><button class="qr-btn qr-primary" data-act="session">${icon("timer")}5-minute session</button>
+              <button class="qr-btn" data-act="ch-start" data-lang="de">${icon("target")}Challenge: German</button>
+              <button class="qr-btn" data-act="ch-start" data-lang="en">${icon("target")}Challenge: English</button></div>${chHTML()}</section>`
+          : '<section><h4>Practice</h4><p class="qr-muted">Open a story chat for the 5-minute session and the challenges.</p></section>';
+        const empty = { mistake: "Mistakes you save from corrections land here.", sentence: "Save sentences from the line card: point at or tap a German line.",
+          word: "New German words from the story land here.", all: "New German words from the story land here; save sentences and mistakes as you play." }[K];
+        return `${practice}
+          <section><h4>Flashcards (${due.length} due)</h4>
+            <div class="qr-deck-kinds" role="group" aria-label="Deck">${kinds.map(([k, l]) => `<button class="qr-chip ${K === k ? "on" : ""}" data-act="deck-kind" data-kind="${k}" aria-pressed="${K === k}" aria-label="${l}: ${dueN(k)} due">${l}<span class="qr-muted">${dueN(k)}</span></button>`).join("")}</div>
+            ${card ? flashHTML(card) : `<div class="qr-muted">Nothing due${K === "all" ? "" : " in this deck"}.</div>`}</section>
+          <section><h4>Skills</h4>${skillsHTML()}</section>
+          <section><h4>Deck (${all.length})</h4>${all.map((x) => `<div class="qr-deckrow">${K === "all" ? `<span class="qr-badge">${kindOf(x)}</span>` : ""}
+            <div class="qr-deck-txt"><b lang="${esc(x.lang || "de")}">${esc(x.term)}</b><span class="qr-muted">${esc(x.translation)}</span></div>
+            <button class="qr-icon qr-xs" data-act="vocab-del" data-id="${x.id}" title="Delete" aria-label="Delete ${esc(x.term)}">${icon("trash")}</button></div>`).join("") || `<div class="qr-muted">${empty}</div>`}</section>
+          ${c.id ? learnSettingsHTML(sets()) : ""}`;
       }
 
       // ---------- story wizard ----------
@@ -11447,7 +12262,46 @@ def _():
       const LONG_PH = input.placeholder;
       const ro2 = new ResizeObserver(() => { input.placeholder = el.clientWidth < 640 ? "Send a message" : LONG_PH; });
       ro2.observe(el);
-      listen("keydown", (e) => { if (e.key === "Escape" && !modal.hidden) closeModal(); });
+      listen("keydown", (e) => {
+        if (e.key !== "Escape") return;
+        if (!modal.hidden) closeModal();
+        else if (state.lc) closeCard(true);
+        else if (state.hw) { state.hw = null; renderHw(); input.focus(); }
+      });
+      // German lines: Enter or Space opens the line card; a cloze gap checks on Enter; a hard word shows its meaning
+      listen("keydown", (e) => {
+        const t = e.target;
+        if (!t.classList) return;
+        if (t.classList.contains("cz")) { if (e.key === "Enter") { e.preventDefault(); checkCloze(t); } return; }
+        if ((e.key === "Enter" || e.key === " ") && t.classList.contains("qq") && inChat(t)) { e.preventDefault(); lineClick(t, true); return; }
+        if ((e.key === "Enter" || e.key === " ") && t.classList.contains("qr-hard")) { e.preventDefault(); tipFix(t); t.classList.toggle("on"); }
+      });
+      listen("input", (e) => { const t = e.target; if (t.classList && t.classList.contains("cz")) state.cloze.set(t.dataset.k, { v: t.value }); });
+      listen("focusin", (e) => { const t = e.target; if (t.matches && t.matches(".qq[data-tr], .qr-hard")) tipFix(t); });
+      // the line card opens after a short pause on a German line (mouse and pen; touch opens it with a tap) and closes
+      // shortly after the pointer leaves both the line and the card, unless it was pinned by a click
+      const hoverPtr = (e) => !e.pointerType || e.pointerType === "mouse" || e.pointerType === "pen";
+      listen("pointerover", (e) => {
+        if (!hoverPtr(e) || !e.target.closest) return;
+        const t = e.target, tip = t.closest(".qq[data-tr], .qr-hard");
+        if (tip) tipFix(tip);
+        if (t.closest(".qr-lc")) { clearTimeout(lcTimer); return; }
+        const q = t.closest(".qq");
+        if (!q || !cardOn() || !inChat(q) || t.closest("input.cz")) return;
+        if (state.lc && state.lc.q === q) { clearTimeout(lcTimer); return; }
+        if ((state.lc && state.lc.pinned) || lfBlocked(q)) return;
+        clearTimeout(lcTimer);
+        lcTimer = setTimeout(() => { if (q.isConnected) openCard(q, false); }, 280);
+      });
+      listen("pointerout", (e) => {
+        if (!hoverPtr(e) || !e.target.closest) return;
+        const from = e.target.closest(".qq, .qr-lc");
+        if (!from) return;
+        const to = e.relatedTarget;
+        if (to && to.closest && (from.contains(to) || to.closest(".qr-lc") || (state.lc && to.closest(".qq") === state.lc.q))) return;
+        clearTimeout(lcTimer);
+        if (state.lc && !state.lc.pinned) lcTimer = setTimeout(() => { if (state.lc && !state.lc.pinned) closeCard(); }, 300);
+      });
       const grow = () => { input.style.height = "auto"; input.style.height = `${Math.min(input.scrollHeight, 240)}px`; };
       input.addEventListener("input", grow);
       input.addEventListener("keydown", (e) => {
@@ -11465,6 +12319,8 @@ def _():
         if (state.sending) return;
         // clear first: a second Enter while big files are read must not send the same message twice
         const pending = state.pending;
+        if (state.hw && !state.hw.loading) { state.hw = null; renderHw(); }
+        if (state.rec && state.rec.purpose === "dictate") stopRec(true);
         state.sending = true; input.value = ""; state.pending = []; renderPending(); grow();
         try {
           const files = await Promise.all(pending.map(async (f) => ({ name: f.name, mime: f.type || "", b64: await readB64(f) })));
@@ -11547,11 +12403,18 @@ def _():
       dbody.addEventListener("change", (e) => {
         const t = e.target;
         if (t.dataset.set) {
-          const v = t.type === "checkbox" ? t.checked : t.type === "number" ? (t.value === "" ? null : Number(t.value)) : t.value || null;
+          const v = t.type === "checkbox" ? t.checked : t.type === "number" || "num" in t.dataset ? (t.value === "" ? null : Number(t.value)) : t.value || null;
           send("settings", { [t.dataset.set]: v });
           if (t.dataset.set === "learn") { state.learn = !!v; el.classList.toggle("learn", state.learn); els.clear(); list.innerHTML = ""; renderHistory(); }
           if (t.dataset.set === "tr_hover") el.classList.toggle("trhover", !!v);
-        } else if (t.dataset.smp) {
+          if (LEARN_KEYS.has(t.dataset.set)) {
+            state.setOv[t.dataset.set] = v;  // takes effect now; the server's copy arrives with the next chat update
+            if (applyLearn()) renderHistory();
+            if (t.dataset.set === "stt_engine") renderDrawer();
+          }
+        } else if (t.classList.contains("qr-lc-pref")) { setPref("qr-lc", t.checked ? "1" : "0"); applyLearn(); if (!t.checked) closeCard(); }
+        else if (t.classList.contains("qr-dlang")) { setPref("qr-dlang", t.value); syncMic(); }
+        else if (t.dataset.smp) {
           const s = { ...((get("chat").settings || {}).sampling || {}) };
           if (t.value === "") delete s[t.dataset.smp]; else s[t.dataset.smp] = Number(t.value);
           send("settings", { sampling: s });
@@ -11564,8 +12427,15 @@ def _():
       listen("click", (e) => {
         const chatRow = e.target.closest(".qr-chat");
         const btn = e.target.closest("[data-act]");
-        if (!btn && chatRow) { send("select", { chat_id: Number(chatRow.dataset.chat) }); el.classList.remove("side-open"); return; }
         const q = e.target.closest(".qq");
+        // the line card closes on a click outside it and its line; an open hard-word meaning closes on any other click
+        if (state.lc && !e.target.closest(".qr-lc") && q !== state.lc.q) closeCard();
+        const hard = e.target.closest(".qr-hard");
+        el.querySelectorAll(".qr-hard.on").forEach((h) => { if (h !== hard) h.classList.remove("on"); });
+        if (hard && !btn) { tipFix(hard); hard.classList.toggle("on"); return; }
+        if (!btn && chatRow) { send("select", { chat_id: Number(chatRow.dataset.chat) }); el.classList.remove("side-open"); return; }
+        if (e.target.closest("input.cz, .cz-ans")) return;
+        if (!btn && q && inChat(q)) { lineClick(q, false); return; }
         if (!btn && q && state.learn) { send("learn", { text: q.textContent.replace(/^["“„«]|["”“»]$/g, "") }); return; }
         if (!btn) return;
         const act = btn.dataset.act, id = btn.dataset.id ? Number(btn.dataset.id) : null;
@@ -11622,7 +12492,72 @@ def _():
             const it = ((model.get("history") || {}).items || []).find((x) => x.root === id);
             if (state.trOpen.has(id) && it && !it.tr_id) askTr(id, true);
             break; }
-          case "wordorder": send("wordorder", { text: btn.dataset.text }); toast("Breaking the sentence down…"); break;
+          case "wordorder": {
+            const k = normLine(btn.dataset.text);
+            if (state.wo.has(k)) { openModal("Word order", woHTML(state.wo.get(k))); break; }
+            state.woModal = k; send("wordorder", { text: btn.dataset.text }); toast("Breaking the sentence down…"); break; }
+          // learning
+          case "say-line": { const p = btn.previousElementSibling; if (p && p.classList.contains("qq")) sayLine(p); break; }
+          case "say-para": {
+            const it = itemOf(btn), p = btn.closest(".qr-para"), pi = Number(btn.dataset.pi);
+            if (!it) break;
+            speak(dramaSegs(it.content, state.pitches).filter((s) => s.pi === pi), {
+              onSeg: (s) => { if (p) p.classList.add("reading"); if (s.lang === "de") markHeard(s.text); },
+              onEnd: () => { if (p) p.classList.remove("reading"); } });
+            break; }
+          case "say-id": { const tr = btn.closest(".qr-trid"); if (tr) speak([{ text: tr.textContent.trim(), lang: "id" }]); break; }
+          case "say-text": { const lang = btn.dataset.lang || "de"; if (lang === "de") markHeard(btn.dataset.text); speak([{ text: btn.dataset.text || "", lang }]); break; }
+          case "drama": { const it = itemOf(btn); if (it) playDrama(it); break; }
+          case "lc-close": closeCard(true); break;
+          case "lc-say": if (state.lc) sayLine(state.lc.q); break;
+          case "lc-switch": if (state.lc) { send("switch_subject", { text: state.lc.text }); toast("Switching the subject…"); } break;
+          case "lc-save": if (state.lc) {
+            const c = state.lc, wo = state.wo.get(c.text);
+            send("save_card", { kind: "sentence", term: c.text, translation: c.en, note: wo ? (wo.id || []).map((x) => x.text).join(" ") : "", example: "" }); }
+            break;
+          case "lc-shadow": if (state.lc) { const c = state.lc; closeCard(); openModal("Shadow", shadowHTML(c.text, "de", c.en)); } break;
+          case "lc-explain": if (state.lc) send("learn", { text: state.lc.text }); break;
+          case "lc-wo": if (state.lc) { askWo(state.lc.text, true); renderCard(); } break;
+          case "lc-wo-full": { const wo = state.lc && state.wo.get(state.lc.text); if (wo) { closeCard(); openModal("Word order", woHTML(wo)); } break; }
+          case "sh-play": { const box = btn.closest(".qr-shadow"), lang = box.dataset.lang === "en" ? "en" : "de"; if (lang === "de") markHeard(speechOf(box.dataset.text)); speak([{ text: speechOf(box.dataset.text), lang }]); break; }
+          case "sh-go": shadowGo(btn.closest(".qr-shadow")); break;
+          case "save-mistake": {
+            const c = btn.dataset.src === "ch" ? state.ch && state.ch.result : (findItem(id) || {}).correction;
+            if (c) send("save_card", { kind: "mistake", term: c.original || "", translation: c.corrected || "", note: (c.why || []).join(" "), example: c.natural || "" });
+            break; }
+          case "help-write": {
+            const t = input.value.trim();
+            if (!t) { toast("Write your idea in the message box first, in any language.", "warn"); input.focus(); break; }
+            state.hw = { loading: true, input: t }; renderHw(); send("help_write", { text: t }); break; }
+          case "hw-close": state.hw = null; renderHw(); break;
+          case "hw-insert": {
+            const h = state.hw, o = h && (h.options || [])[Number(btn.dataset.i)];
+            if (!o) break;
+            input.value = [h.action, o.text].map((x) => String(x || "").trim()).filter(Boolean).join(" ");
+            grow(); input.focus(); state.hw = null; renderHw(); break; }
+          case "dictate": dictate(); break;
+          case "deck-kind": state.deckKind = btn.dataset.kind || "all"; renderDrawer(); break;
+          case "session": send("session"); toast("Preparing the session…"); break;
+          case "ss-grade": { const S = state.sess; if (!S) break; send("vocab_review", { vid: id, grade: Number(btn.dataset.grade) }); S.graded++; S.i++; S.show = false; sessRender(); break; }
+          case "ss-listen": {
+            const S = state.sess, st = S && S.steps[S.i];
+            if (!st || !st.l) break;
+            markHeard(st.l.text); speak([{ text: speechOf(st.l.text), lang: "de" }]);
+            if (!S.heard.has(S.i)) { S.heard.add(S.i); send("skill_add", { lang: "de", skill: "listen", points: 1 }); }
+            break; }
+          case "ss-show": if (state.sess) { state.sess.show = !state.sess.show; sessRender(); } break;
+          case "ss-next": if (state.sess) { state.sess.i++; state.sess.show = false; sessRender(); } break;
+          case "ch-start": state.ch = { loading: true }; send("challenge", { lang: btn.dataset.lang === "en" ? "en" : "de" }); renderDrawer(); break;
+          case "ch-check": {
+            const ch = state.ch, ta = dbody.querySelector(".qr-ch-answer");
+            if (!ch || !ch.q || !ta) break;
+            const ans = ta.value.trim();
+            if (!ans) { toast("Write your answer first.", "warn"); ta.focus(); break; }
+            ch.answer = ans; ch.checking = true;
+            ta.blur();  // the result redraws this section, which waits while the field has focus
+            btn.disabled = true; btn.textContent = "Checking…";
+            send("challenge_check", { answer: ans, ref: ch.q.ref, lang: ch.q.lang, prompt_id: ch.q.prompt_id }); break; }
+          case "stt-install": send("stt_install"); toast("Installing Whisper in the background. This takes a few minutes the first time."); break;
           case "choose-edit": input.value = btn.dataset.text; grow(); input.focus(); break;
           case "think-follow": { const box = btn.parentElement.querySelector(".qr-think-box"); thinkFollow = true; btn.hidden = true; box.scrollTop = box.scrollHeight; break; }
           case "think-full": { const d = btn.closest(".qr-think"); d.classList.toggle("full"); btn.textContent = d.classList.contains("full") ? "Collapse" : "Show full"; break; }
@@ -11772,7 +12707,21 @@ def _():
             if (q !== null) { const n = dbody.querySelector(".qr-mem-q"); n.value = q; n.focus(); n.setSelectionRange(pos, pos); }
           }
         }
-        else if (a.kind === "vocab") { state.vocab = d; if (state.tab === "learn") dbody.innerHTML = tabLearn(); }
+        else if (a.kind === "vocab") { state.vocab = d; if (state.tab === "learn") renderDrawer(); }
+        else if (a.kind === "skills") { state.skills = d; if (state.tab === "learn") renderDrawer(); }
+        else if (a.kind === "challenge") {
+          state.ch = { q: d || {}, result: null };
+          if (state.tab === "learn") { renderDrawer(); const ta = dbody.querySelector(".qr-ch-answer"); if (ta && !drawer.hidden) ta.focus({ preventScroll: true }); }
+        }
+        else if (a.kind === "challenge_result") {
+          if (state.ch && state.ch.q) { state.ch.result = d; state.ch.checking = false; }
+          else state.ch = { q: { lang: d.lang, prompt_id: "", ref: d.ref }, result: d };
+          if (state.tab === "learn") renderDrawer();
+        }
+        else if (a.kind === "session") sessStart(d || {});
+        else if (a.kind === "help_write") { state.hw = d || {}; renderHw(); }
+        else if (a.kind === "switch") openModal("Switch the subject", switchHTML(d || {}));
+        else if (a.kind === "stt") sttDone(d || {});
         else if (a.kind === "branches") openModal("Branch tree", (d.map((b) => `<div class="qr-branch ${b.active ? "on" : ""}"><input type="checkbox" class="qr-cmp" value="${b.id}" title="Select to compare">
             <span class="qr-badge">${b.depth} ${b.depth === 1 ? "message" : "messages"}</span><span>${esc(b.preview)}</span>${b.head ? '<span class="qr-muted">active</span>' : `<button class="qr-btn qr-sm" data-act="goto" data-id="${b.id}">Open</button>`}</div>`).join("") || "No branches yet.")
             + (d.length > 1 ? `<button class="qr-btn qr-primary" data-act="compare">${icon("branch")}Compare 2 branches</button>` : ""));
@@ -11793,7 +12742,15 @@ def _():
             <div class="qr-muted">kwargs ${esc(JSON.stringify(d.kwargs))} · sampler ${esc(JSON.stringify(d.sampling))}</div>
             <h4>System (frozen)</h4><pre class="qr-pre">${esc(d.system)}</pre><h4>Last message + temporary block</h4><pre class="qr-pre">${esc(d.last_user_text)}</pre>`);
         else if (a.kind === "search") openModal(`Results for "${d.q}"`, (d.results || []).map((r) => `<button class="qr-libitem" data-act="jump-to" data-chat="${r.chat_id}" data-id="${r.id}"><b>${esc(r.title)}</b><span>${esc(r.snippet)}</span></button>`).join("") || "Nothing found.");
-        else if (a.kind === "wordorder") openModal("Word order", woHTML(d));
+        else if (a.kind === "wordorder") {
+          // asked by the line card: it goes into the card (and the cache); asked with the Word order button: the modal
+          const k = normLine(d.text);
+          if (k) state.wo.set(k, d);
+          const asked = state.woAsk.has(k);
+          state.woAsk.delete(k);
+          if (state.woModal === k || !asked) { state.woModal = null; openModal("Word order", woHTML(d)); }
+          if (state.lc && state.lc.text === k) renderCard();
+        }
         else if (a.kind === "learn") openModal("Explanation", `<blockquote>${esc(d.text)}</blockquote><p><b>${esc(d.translation || "")}</b></p>
             <button class="qr-btn qr-sm" data-act="wordorder" data-text="${esc(d.text)}">${icon("learn")}Word order</button>
             ${Array.isArray(d.grammar) && d.grammar.length ? `<ul>${d.grammar.map((g) => `<li>${esc(typeof g === "string" ? g : JSON.stringify(g))}</li>`).join("")}</ul>` : ""}
@@ -11823,10 +12780,15 @@ def _():
       const onCompose = () => { const c = model.get("compose") || {}; if (c.text) { input.value = c.text; grow(); input.focus(); } };
       const onChat = () => {
         const c = get("chat");
+        state.setOv = {};
         const learn = !!((c.settings || {}).learn);
         if (learn !== state.learn) { state.learn = learn; el.classList.toggle("learn", learn); els.clear(); list.innerHTML = ""; }
         el.classList.toggle("trhover", (c.settings || {}).tr_hover !== false);
-        if (state.lastChat !== c.id) { state.lastChat = c.id; state.studioCard = null; state.imageIntent = false; state.know = null; state.threads = null; state.props = null; els.clear(); list.innerHTML = ""; fol.jump(); }
+        if (state.lastChat !== c.id) {
+          state.lastChat = c.id; state.studioCard = null; state.imageIntent = false; state.know = null; state.threads = null; state.props = null; els.clear(); list.innerHTML = ""; fol.jump();
+          closeCard(); stopRec(true); stopSpeech(); state.playing = null; state.hw = null; renderHw(); state.ch = null;
+        }
+        applyLearn(); syncMic();
         syncAvatars(); renderSpeakerBar();
         renderTop(); renderChats(); renderStudio(); renderDrawer(); renderHistory();
       };
@@ -11856,6 +12818,10 @@ def _():
         "change:toast": onToast, "change:ctx": renderTop, "change:panels": () => { renderPanels(); renderTop(); renderSpeakerBar(); },
         "change:server": () => {
           renderTop();
+          if (state.tab === "learn" && !drawer.hidden) {  // only the Whisper line follows the server
+            const k = JSON.stringify(get("server").stt || {}), box = dbody.querySelector(".qr-stt");
+            if (k !== state.sttKey) { state.sttKey = k; if (box) box.innerHTML = sttStatusHTML(); }
+          }
           if (state.tab !== "model" || drawer.hidden) return;
           const s = get("server");
           const k = JSON.stringify([s.phase, s.preset, s.ctx, s.mtp, s.embed, s.embed_ready, s.embed_model, s.error, s.warnings, s.installed]);
@@ -11876,10 +12842,16 @@ def _():
       };
       for (const [ev, fn] of Object.entries(handlers)) model.on(ev, fn);
       const timer = setInterval(renderBackup, 30000);
+      // some browsers fill the voice list late: a voice that was missing may turn up
+      const onVoices = () => state.noVoice.clear();
+      const ssv = synth();
+      if (ssv && ssv.addEventListener) { try { ssv.getVoices(); ssv.addEventListener("voiceschanged", onVoices); } catch (e) { /* no voices */ } }
       onChat(); renderBusy(); renderLive(); renderPanels(); renderBackup(); renderStatusLine();
       const cleanup = () => {
         for (const [ev, fn] of Object.entries(handlers)) model.off(ev, fn);
         clearInterval(timer); themeObs.disconnect(); ac.abort(); ro1.disconnect(); ro2.disconnect();
+        stopRec(true); stopSpeech(); clearTimeout(lcTimer);
+        if (ssv && ssv.removeEventListener) ssv.removeEventListener("voiceschanged", onVoices);
         if (el.__qrCleanup === cleanup) el.__qrCleanup = null;
       };
       el.__qrCleanup = cleanup;
@@ -11971,8 +12943,8 @@ def _(UI_APP_JS, UI_BASE_JS, UI_PURIFY_JS):
     .qr-ctxfill { height:100%; width:0; background:var(--accent); transition:width .4s ease; opacity:.7; }
     .qr-ctxfill.warn { background:var(--danger); }
     .qr-body { flex:1; min-height:0; display:flex; position:relative; }
-    .qr-scroll { flex:1; overflow-y:auto; overscroll-behavior:contain; outline:none; }
-    .qr-col { max-width:800px; margin:0 auto; padding:24px 20px 24px; }
+    .qr-scroll { flex:1; overflow-y:auto; overflow-x:hidden; overscroll-behavior:contain; outline:none; }
+    .qr-col { max-width:800px; margin:0 auto; padding:24px 20px 24px; position:relative; }
     .qr-more { display:flex; margin:0 auto 16px; }
     .qr-empty { text-align:center; color:var(--muted); margin:16vh auto 0; max-width:520px; }
     .qr-empty h2 { color:var(--text); font-weight:600; font-size:24px; margin:0 0 8px; letter-spacing:-.01em; }
@@ -11989,7 +12961,7 @@ def _(UI_APP_JS, UI_BASE_JS, UI_PURIFY_JS):
       border-radius:8px; padding:2px 8px; max-width:260px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
     .qr-att.warn { color:var(--warn); }
     .qr-att .qi { width:13px; height:13px; }
-    .qr-actions { display:flex; gap:2px; align-items:center; opacity:0; transition:opacity .15s; margin-top:2px; }
+    .qr-actions { display:flex; flex-wrap:wrap; gap:2px; align-items:center; opacity:0; transition:opacity .15s; margin-top:2px; }
     .qr-msg:hover .qr-actions, .qr-msg:focus-within .qr-actions { opacity:1; }
     @media (hover:none) { .qr-actions { opacity:1; } }
     .qr-swipe { display:inline-flex; align-items:center; font-size:12px; color:var(--muted); margin-right:4px; }
@@ -12009,7 +12981,7 @@ def _(UI_APP_JS, UI_BASE_JS, UI_PURIFY_JS):
     .qr-md code { font-family:ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size:.88em; }
     .qr-md :not(pre) > code { background:var(--raise); padding:1px 6px; border-radius:6px; }
     .qr-md a { color:var(--accent); }
-    .qr-md table { border-collapse:collapse; margin:10px 0; font-size:14px; }
+    .qr-md table { border-collapse:collapse; margin:10px 0; font-size:14px; display:block; max-width:100%; overflow-x:auto; }
     .qr-md th, .qr-md td { border:1px solid var(--line); padding:5px 10px; }
     .qr-md p.qr-speaker { display:block; }
     .qr-md p.qr-speaker .qr-avatar { display:inline-grid; vertical-align:-6px; margin-right:6px; }
@@ -12022,12 +12994,12 @@ def _(UI_APP_JS, UI_BASE_JS, UI_PURIFY_JS):
     .qr-para:hover > .qr-trid { display:block; position:absolute; left:0; right:0; top:calc(100% - 6px); z-index:6;
       box-shadow:0 8px 22px rgba(0,0,0,.18); pointer-events:none; }
     .qr-para:has(.qq:hover) > .qr-trid { display:none; }
-    .qr-msg.tr-open .qr-trid { display:block; position:static; box-shadow:none; margin:2px 0 12px; }
+    .qr-msg.tr-open .qr-trid { display:block; position:static; box-shadow:none; margin:2px 0 12px; pointer-events:auto; }
     .qr.trhover .qr-md .qtr { display:none; }
     .qr.trhover .qr-md .qq[data-tr] { position:relative; cursor:help; text-decoration:underline dotted color-mix(in srgb, var(--accent) 55%, transparent);
       text-underline-offset:4px; outline:none; }
     .qr.trhover .qr-md .qq[data-tr]:hover::after, .qr.trhover .qr-md .qq[data-tr]:focus::after { content:attr(data-tr); position:absolute;
-      left:0; bottom:calc(100% + 6px); width:max-content; max-width:min(420px, 80vw); white-space:normal; font-style:normal;
+      left:var(--tipx, 0px); bottom:calc(100% + 6px); width:max-content; max-width:var(--tipw, min(420px, 80vw)); white-space:normal; font-style:normal;
       color:var(--text); background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:6px 10px; z-index:7;
       box-shadow:0 8px 22px rgba(0,0,0,.18); pointer-events:none; }
     .wo-h { font-size:12px; color:var(--muted); margin:10px 0 4px; }
@@ -12218,6 +13190,135 @@ def _(UI_APP_JS, UI_BASE_JS, UI_PURIFY_JS):
     .qr-toast { background:var(--text); color:var(--bg); border-radius:12px; padding:9px 14px; font-size:13.5px; white-space:pre-wrap; box-shadow:0 4px 16px rgba(0,0,0,.3); cursor:pointer; }
     .qr-toast.qr-error { background:var(--danger); color:#fff; } .qr-toast.qr-warn { background:var(--warn); color:#1a1200; }
 
+    /* learning: listening, line card, nouns, cloze, hard words */
+    .qr { --g-m:#6ea8ff; --g-f:#ff7d7d; --g-n:#5fd08a; }
+    .qr[data-theme="light"] { --g-m:#1b5fc4; --g-f:#c42f2f; --g-n:#14793a; }
+    .qr .g-m { color:var(--g-m); } .qr .g-f { color:var(--g-f); } .qr .g-n { color:var(--g-n); }
+    .qr .wo-chip.g-m { box-shadow:inset 0 -2px 0 var(--g-m); } .qr .wo-chip.g-f { box-shadow:inset 0 -2px 0 var(--g-f); } .qr .wo-chip.g-n { box-shadow:inset 0 -2px 0 var(--g-n); }
+    .qr-say { display:inline-grid; place-items:center; width:24px; height:24px; vertical-align:-6px; margin:0 1px 0 3px; padding:0; border:0;
+      border-radius:6px; background:transparent; color:var(--muted); opacity:.7; }
+    .qr-say .qi { width:15px; height:15px; }
+    .qr-say:hover, .qr-say:focus-visible { opacity:1; color:var(--text); background:var(--raise); }
+    .qr-say-p { opacity:0; }
+    .qr-para:hover .qr-say-p, .qr-say-p:focus-visible { opacity:.75; }
+    .qr-say-id { display:none; }
+    .qr-msg.tr-open .qr-say-id { display:inline-grid; }
+    @media (hover:none) { .qr-say-p { opacity:.55; } }
+    .qr-md .qq.speaking { background:color-mix(in srgb, var(--accent) 20%, transparent); border-radius:4px; }
+    .qr-para.reading { background:color-mix(in srgb, var(--accent) 7%, transparent); border-radius:8px; }
+    .qr-drama.on { color:var(--accent); background:var(--raise); }
+    .qr.lf .qr-md .qq:not(.heard), .qr.lf .qr-md .qtr.lf-hide { filter:blur(5px); cursor:pointer; transition:filter .15s; }
+    .qr.lf.trhover .qr-md .qq[data-tr]:not(.heard):is(:hover, :focus)::after,
+    .qr.lcard.trhover .qr-md .qq[data-tr]:is(:hover, :focus)::after { display:none; }
+    .qr.lcard .qr-md .qq { cursor:pointer; }
+    .qr-md .qq.lc-on { background:color-mix(in srgb, var(--accent) 12%, transparent); border-radius:4px; }
+    .qr-hard { text-decoration:underline dashed color-mix(in srgb, var(--warn) 75%, transparent); text-underline-offset:4px; cursor:help;
+      position:relative; outline:none; }
+    .qr-hard:focus-visible { outline:2px solid var(--accent); outline-offset:2px; border-radius:3px; }
+    .qr-hard:is(:hover, :focus, .on)::after { content:attr(data-mean); position:absolute; left:var(--tipx, 0px); bottom:calc(100% + 6px);
+      width:max-content; max-width:var(--tipw, min(320px, 80vw)); white-space:normal; font-style:normal; font-weight:400; font-size:14px;
+      line-height:1.45; color:var(--text); background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:5px 9px;
+      z-index:7; box-shadow:0 8px 22px rgba(0,0,0,.18); pointer-events:none; }
+    .qr-md input.cz { display:inline-block; padding:0 4px; margin:0 1px; font:inherit; font-size:.95em; line-height:1.3; height:1.6em;
+      border-radius:6px; border:1px dashed var(--accent); background:var(--raise); vertical-align:baseline; filter:none; }
+    .qr-md input.cz:focus { border-style:solid; outline:none; box-shadow:0 0 0 2px color-mix(in srgb, var(--accent) 35%, transparent); }
+    .cz-ans { border-radius:4px; padding:0 3px; font-weight:600; }
+    .cz-ans.ok { color:var(--ok); background:color-mix(in srgb, var(--ok) 14%, transparent); }
+    .cz-ans.bad { color:var(--danger); background:color-mix(in srgb, var(--danger) 12%, transparent); }
+    .cz-ans s { color:var(--muted); font-weight:400; margin-right:4px; }
+    .qr-lc { position:absolute; z-index:7; background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:10px 12px 12px;
+      box-shadow:0 10px 28px rgba(0,0,0,.3); font-size:14px; line-height:1.5; }
+    .qr-lc-head { display:flex; gap:6px; align-items:flex-start; }
+    .qr-lc-de { flex:1; min-width:0; font-weight:600; font-size:15px; overflow-wrap:anywhere; padding-top:2px; }
+    .qr-lc-mean { display:flex; gap:8px; align-items:baseline; margin-top:4px; overflow-wrap:anywhere; }
+    .qr-lc-mean > span:last-child { min-width:0; }
+    .qr-lc-tag { flex:none; font-size:10.5px; font-weight:700; letter-spacing:.04em; color:var(--muted); border:1px solid var(--line);
+      border-radius:5px; padding:0 4px; line-height:1.6; }
+    .qr-lc-nouns { margin-top:6px; font-size:13px; }
+    .qr-lc-wo { margin-top:8px; }
+    .qr-lc .wo-chip { padding:3px 7px; font-size:13px; }
+    .qr-lc-btns { display:flex; flex-wrap:wrap; gap:5px; margin-top:10px; }
+    .qr-lc-btns .qr-btn.qr-sm { padding:4px 8px; gap:5px; }
+    .qr-lc-btns .qr-btn .qi, .qr-hw .qr-btn .qi, .qr-shadow .qr-btn .qi, .qr-modal-body .qr-btn.qr-sm .qi { width:15px; height:15px; }
+    .qr-linkbtn { background:none; border:0; padding:0; margin-top:4px; color:var(--accent); font-size:12.5px; text-decoration:underline; text-underline-offset:3px; }
+
+    /* learning: writing help, corrections, dictation */
+    .qr-hw { max-width:800px; margin:0 auto 6px; background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:8px 12px 10px;
+      max-height:42vh; overflow-y:auto; overscroll-behavior:contain; font-size:14px; }
+    .qr-hw-head { display:flex; align-items:center; gap:8px; }
+    .qr-hw-head b { display:inline-flex; align-items:center; gap:6px; flex:1; }
+    .qr-hw-head b .qi { width:16px; height:16px; color:var(--accent); }
+    .qr-hw-action { display:flex; gap:8px; align-items:baseline; margin:6px 0; font-size:13.5px; overflow-wrap:anywhere; }
+    .qr-hw-opt { border-top:1px solid var(--line); padding:8px 0 6px; }
+    .qr-hw-top { display:flex; align-items:center; gap:8px; }
+    .qr-hw-line { font-size:15px; font-weight:500; margin:4px 0 2px; overflow-wrap:anywhere; }
+    .qr-hw-mean { display:flex; gap:8px; align-items:baseline; color:var(--muted); font-size:13px; overflow-wrap:anywhere; margin-top:2px; }
+    .qr-hw-opt .qr-row { margin-top:6px; flex-wrap:wrap; }
+    .qr-form .qr-icon.rec { color:#fff; background:var(--danger); animation:qr-pulse 1.4s infinite; }
+    .qr-form .qr-icon.wait { color:var(--warn); }
+    .qr-corr { max-width:80%; align-self:flex-end; font-size:13.5px; background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:6px 10px; }
+    .qr-corr.fix { border-color:color-mix(in srgb, var(--warn) 45%, var(--line)); }
+    .qr-corr summary { cursor:pointer; list-style:none; display:flex; gap:6px; align-items:flex-start; }
+    .qr-corr summary::-webkit-details-marker { display:none; }
+    .qr-corr summary .qi { width:15px; height:15px; margin-top:3px; flex:none; color:var(--warn); }
+    .qr-corr.ok summary { color:var(--muted); }
+    .qr-corr.ok summary .qi { color:var(--ok); }
+    .qr-corr-diff { overflow-wrap:anywhere; }
+    .qr-corr-body { padding:2px 0 2px 21px; }
+    .qr del.df-del { color:var(--danger); text-decoration:line-through; }
+    .qr ins.df-add { color:var(--ok); text-decoration:underline; text-underline-offset:3px; font-weight:600; }
+    .qr-corr-row { display:flex; gap:8px; align-items:baseline; margin-top:6px; overflow-wrap:anywhere; }
+    .qr-corr-row > span:last-child { min-width:0; }
+    .qr-corr-k { flex:none; width:82px; font-size:12px; color:var(--muted); }
+    .qr-corr-why { margin:6px 0 4px; padding-left:18px; color:var(--muted); }
+    .qr-corr .qr-btn { margin-top:6px; }
+
+    /* learning: shadowing, switch the subject, Learn tab, session */
+    .qr-shadow { border:1px solid var(--line); border-radius:12px; padding:10px 12px; margin:10px 0; }
+    .qr-sh-line { font-size:16px; font-weight:600; margin-bottom:4px; overflow-wrap:anywhere; }
+    .qr-shadow .qr-row { margin-top:8px; }
+    .qr-sh-status { margin-top:6px; min-height:1em; }
+    .qr-shadow.rec .qr-sh-go { background:var(--danger); color:#fff; }
+    .qr-score { display:flex; align-items:baseline; gap:2px; margin:8px 0 4px; }
+    .qr-score b { font-size:28px; line-height:1; font-variant-numeric:tabular-nums; }
+    .qr-score.ok b { color:var(--ok); } .qr-score.mid b { color:var(--warn); } .qr-score.low b { color:var(--danger); }
+    .qr-sh-words { font-size:15px; line-height:1.8; overflow-wrap:anywhere; }
+    .qr .sh-same { color:var(--ok); }
+    .qr .sh-miss { color:var(--danger); text-decoration:underline 2px; text-underline-offset:3px; font-weight:600; }
+    .qr .sh-extra { color:var(--warn); text-decoration:line-through; font-style:italic; }
+    .qr-sw-orig { font-weight:600; margin:4px 0 6px; overflow-wrap:anywhere; }
+    .qr-sw-row { display:flex; gap:10px; align-items:flex-start; padding:8px 0; border-top:1px solid var(--line); }
+    .qr-sw-row .wo-key { min-width:46px; justify-content:center; flex:none; }
+    .qr-sw-body { flex:1; min-width:0; }
+    .qr-sw-de { font-size:15px; overflow-wrap:anywhere; }
+    .qr-sw-de .wo-t { background:color-mix(in srgb, var(--c, #888780) 22%, transparent); border-radius:4px; padding:0 2px; }
+    .qr-sw-de b.sw-ch { font-weight:700; text-decoration:underline; text-underline-offset:3px; }
+    .qr-deck-kinds { display:flex; flex-wrap:wrap; gap:6px; margin-bottom:10px; }
+    .qr-deck-kinds .qr-chip .qr-muted { font-size:12px; }
+    .qr-deck-kinds .qr-chip.on { border-color:var(--accent); background:color-mix(in srgb, var(--accent) 16%, var(--raise)); }
+    .qr-deckrow { display:flex; align-items:center; gap:8px; padding:6px 0; border-bottom:1px solid color-mix(in srgb, var(--line) 60%, transparent); font-size:13.5px; }
+    .qr-deck-txt { flex:1; min-width:0; display:flex; flex-direction:column; overflow-wrap:anywhere; line-height:1.45; }
+    .qr-flash-kind { font-size:11.5px; color:var(--muted); font-weight:600; letter-spacing:.03em; margin-bottom:2px; }
+    .qr-flash.sentence .qr-flash-term, .qr-flash.mistake .qr-flash-term { font-size:17px; line-height:1.45; }
+    .qr-flash-term { overflow-wrap:anywhere; }
+    .qr-flash .qr-row { margin-top:8px; }
+    .qr-skillset { margin:6px 0 12px; }
+    .qr-skill-head { display:flex; align-items:center; gap:8px; margin-bottom:4px; }
+    .qr-skill { display:grid; grid-template-columns:84px 1fr 32px; gap:8px; align-items:center; font-size:13px; padding:2px 0; }
+    .qr-skill .qr-sbar { width:auto; height:7px; }
+    .qr-skill b { text-align:right; font-variant-numeric:tabular-nums; font-weight:500; }
+    .qr-ch { border:1px solid var(--line); border-radius:12px; padding:10px 12px; margin-top:10px; font-size:14px; }
+    .qr-ch-prompt { font-size:16px; font-weight:600; margin:2px 0 8px; overflow-wrap:anywhere; }
+    .qr-ch .qr-row { margin-top:8px; }
+    .qr-stt { display:flex; flex-wrap:wrap; gap:8px; align-items:center; font-size:13px; margin:6px 0; }
+    .qr-stt-note { display:flex; gap:6px; align-items:flex-start; }
+    .qr-stt-note .qi { width:14px; height:14px; margin-top:1px; }
+    .qr-sess-prog { display:flex; align-items:center; gap:10px; margin-bottom:10px; }
+    .qr-sess-prog .qr-sbar { flex:1; width:auto; height:6px; }
+    .qr-sess-line { font-size:18px; font-weight:600; margin:8px 0; overflow-wrap:anywhere; }
+    .qr-sess-line.veil { filter:blur(7px); user-select:none; }
+    @media (prefers-reduced-motion: reduce) { .qr-form .qr-icon.rec { animation:none; } }
+
     /* narrow screens */
     @media (max-width: 900px) { .qr.studio-on .qr-studio { position:absolute; inset:52px 0 0 auto; width:min(400px, 92%); z-index:4; box-shadow:-6px 0 18px rgba(0,0,0,.25); } }
     @media (max-width: 760px) {
@@ -12228,7 +13329,9 @@ def _(UI_APP_JS, UI_BASE_JS, UI_PURIFY_JS):
       .qr-chips .qr-ghost { display:none; }
       .qr-col { padding:16px 12px; }
       .qr-composer { padding:6px 10px 10px; }
-      .qr-bubble { max-width:92%; }
+      .qr-bubble, .qr-corr { max-width:92%; }
+      .qr-form .qr-icon { width:30px; }
+      .qr-corr-k { width:70px; }
       .qr-grid2 { grid-template-columns:1fr; }
       .qr-tl { grid-template-columns:1fr 1fr; }
     }
