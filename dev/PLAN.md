@@ -802,3 +802,17 @@ dicatat di bawah sebagai usulan.
 - [ ] Dicek di GPU: cuBLAS 12 ada atau perlu dipasang, CTranslate2 4.8.5 jalan di kartu Molab (4.9.1 baru menambah
       target Blackwell), VRAM nyata Whisper di samping vLLM + embedder, kecepatan CPU int8, dan rekaman webm dari
       browser ter-decode.
+
+### Paket belajar trilingual (selesai, belum dites di GPU/browser asli)
+
+- [x] Dengar: speaker di kalimat Jerman, paragraf Inggris, dan versi Indonesia (suara browser, kecepatan 0.7×/1×);
+      drama audio per balasan (narasi suara Inggris, ucapan suara Jerman, nada beda per tokoh); mode "dengar dulu".
+- [x] Kartu kalimat (hover/tap kalimat Jerman): arti Inggris dan Indonesia, der/die/das, blok warna Word order (dibuat
+      di latar), Listen / Subject (pengganti subjek ich…Sie) / Save / Shadow / Explain. Kata benda Jerman berwarna
+      menurut gender; kata Inggris C1+ di narasi bergaris dengan arti Indonesia.
+- [x] Bicara: shadowing (rekam, bandingkan per kata, skor) dan dikte di kotak pesan; suara → teks lewat Chrome
+      (dikirim ke Google) atau Whisper lokal (tombol Install; GPU kalau VRAM cukup, selain itu CPU int8).
+- [x] Tulis: Help me write (A2 / level kamu / gaya lokal, dengan arti EN dan ID, Insert) dan koreksi otomatis kalimat
+      Jerman/Inggris setelah kirim (diff berwarna, versi natural, alasan singkat, simpan ke dek kesalahan).
+- [x] Learn tab: dek kata / kalimat / kesalahan (SM-2), tantangan menulis dari cerita sendiri, sesi 5 menit, level per
+      kemampuan (dengar, bicara, baca, tulis) untuk Jerman dan Inggris, kalimat rumpang, dan semua sakelarnya.
