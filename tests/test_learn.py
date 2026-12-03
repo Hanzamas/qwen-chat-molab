@@ -485,16 +485,21 @@ def test_word_order_requests_run_one_at_a_time_newest_first(nb):
     import threading as _th
     import time as _t
     from types import SimpleNamespace
-    calls, gate = [], _th.Event()
+    calls, gate, answers = [], _th.Event(), []
 
-    def slow(cid, text):
+    def slow(cid, text, stop=None):
         calls.append(text)
         if len(calls) == 1:
             gate.wait(2)
         return {"text": text, "chunks": [{"text": text, "role": "other", "gloss": ""}], "en": [], "id": []}
+
+    def aux(kind, data, req=None, chat_id=None):
+        answers.append((data, req))
+        app.w.aux = {"kind": kind, "data": data, "req": req, "chat_id": chat_id}
     app = SimpleNamespace(_cur=lambda: 1, tr=SimpleNamespace(word_order=slow), w=SimpleNamespace(aux=None),
-                          _toast=lambda *a, **k: None)
-    for t in ("eins", "zwei", "drei", "vier"):
+                          _toast=lambda *a, **k: None, _aux=aux)
+    for i, t in enumerate(("eins", "zwei", "drei", "vier")):
+        app._req = i + 1
         nb["ChatApp"].c_wordorder(app, t)
     gate.set()
     for _ in range(50):
@@ -502,3 +507,6 @@ def test_word_order_requests_run_one_at_a_time_newest_first(nb):
             break
         _t.sleep(0.05)
     assert calls == ["eins", "vier"] and app.w.aux["data"]["text"] == "vier"
+    # the lines skipped for a newer one are answered too, so the page stops waiting for them
+    assert ({"text": "zwei", "skipped": True}, 2) in answers and ({"text": "drei", "skipped": True}, 3) in answers
+    assert app.w.aux["req"] == 4

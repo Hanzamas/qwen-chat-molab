@@ -37,6 +37,7 @@ class EngineView:
                               "attachments": (a["names"].split("|") if a else []), "notes": m["meta"].get("notes") or [],
                               "has_note": bool(m["meta"].get("ephemeral")),
                               "correction": m["meta"].get("correction"),  # the learning pack's check of foreign lines
+                              "correction_error": m["meta"].get("correction_error"),  # that check failed: retryable
                               "swipe": [sib.index(m["id"]) + 1 if m["id"] in sib else 1, max(1, len(sib))]})
             else:
                 if cur is None:

@@ -236,9 +236,13 @@ def test_stt_command_errors_are_toasts(app, nb, monkeypatch):
     t = _toast_after(app, {"action": "stt", "b64": base64.b64encode(b"bad").decode(), "mime": "audio/ogg", "lang": "de",
                            "purpose": "dictate"})
     assert "Speech recognition failed" in t["text"] and "audio/ogg" in t["text"] and t["kind"] == "error"
-    assert app.w.aux == {}  # no answer on errors
-    t = _toast_after(app, {"action": "stt", "lang": "de", "purpose": "dictate"})  # b64 missing
+    # errors answer too (the page stops waiting), with purpose and ref echoed and no text
+    assert _wait(lambda: "Speech recognition failed" in (((app.w.aux or {}).get("data") or {}).get("error") or ""))
+    assert app.w.aux["kind"] == "stt"
+    assert app.w.aux["data"]["purpose"] == "dictate" and "text" not in app.w.aux["data"]
+    t = _toast_after(app, {"action": "stt", "lang": "de", "purpose": "dictate", "ref": "r9"})  # b64 missing
     assert t["kind"] == "error"
+    assert app.w.aux["kind"] == "stt" and app.w.aux["data"]["ref"] == "r9" and app.w.aux["data"]["error"]
 
 
 def test_stt_command_before_whisper_is_ready(app, nb, monkeypatch):
@@ -258,7 +262,7 @@ def test_stt_command_before_whisper_is_ready(app, nb, monkeypatch):
     monkeypatch.delitem(sys.modules, "faster_whisper")
     t = _toast_after(app, {"action": "stt", "b64": audio, "lang": "de", "purpose": "dictate"})
     assert "isn't set up" in t["text"] and started == [False]  # not installed: never installs on its own
-    assert app.w.aux == {}
+    assert app.w.aux["kind"] == "stt" and "isn't set up" in app.w.aux["data"]["error"]  # an answer, not a text
 
 
 def test_stt_install_command(app, nb, monkeypatch):

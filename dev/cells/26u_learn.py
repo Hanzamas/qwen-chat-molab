@@ -96,6 +96,10 @@ Passage:
 {text}"""
 
 
+class LearnError(RuntimeError):
+    """A learning task failed in a way the reader is told as it is (not as "nothing to practice with")."""
+
+
 class Learner:
     """The trilingual learning pack: the reader is Indonesian and learns German and English from the story.
     On request: corrections of the player's foreign lines, help writing a line, one sentence for every subject, a
@@ -109,6 +113,8 @@ class Learner:
     AUTO_DEPTH = 3  # how many of the newest replies are studied without being asked
     BATCH = 8       # German sentences per breakdown request
     MAX_WORDS = 8   # new words per reply
+    NEW_CAP = 20    # new cards a day from the background (chat setting learn_new_cap): each one is due at once
+    WAIT_LIMIT = 1800  # seconds a correction waits for the model before it is marked failed
     SKILLS = ("listen", "speak", "read", "write")
     SKILL_SEED = {"en": 50}  # the reader already follows English narration; others start at Lang.DEFAULT_BASE
     SUBJECTS = ("ich", "du", "er", "sie (she)", "es", "wir", "ihr", "sie (they)", "Sie")
@@ -252,23 +258,25 @@ class Learner:
         return f"„{t}“" if lang == "de" else f'"{t}"'
 
     @staticmethod
-    def _sqlite_lower(s):
-        return "".join(ch.lower() if "A" <= ch <= "Z" else ch for ch in s)
+    def term_key(term):
+        """A card's term as compared for duplicates: without a leading article, case and spacing ignored. Unicode-aware
+        (SQLite's lower() only knows A-Z, so "Über" and "über" would be two cards)."""
+        t = re.sub(r"\s+", " ", str(term or "")).strip()
+        return re.sub(r"^(der|die|das)\s+", "", t, flags=re.I).casefold()
 
     def _known(self, term):
-        """A card for this term exists (a noun counts with or without its article)."""
-        base = re.sub(r"^(der|die|das)\s+", "", term.strip(), flags=re.I)
-        forms = list(dict.fromkeys(self._sqlite_lower(x) for x in [term.strip(), base] + [f"{a} {base}" for a in
-                                                                                          ("der", "die", "das")]))
-        return bool(self.store.one(f"SELECT id FROM vocab WHERE lower(term) IN ({','.join('?' * len(forms))})", forms))
+        """A card for this term exists (a noun counts with or without its article, in any case)."""
+        want = self.term_key(term)
+        return bool(want) and any(self.term_key(r["term"]) == want for r in self.store.q("SELECT term FROM vocab"))
 
     # ---------- the model ----------
 
     def _ask_json(self, c, text, max_tokens, stop, temperature=0.4):
         msgs = [{"role": "system", "content": self.SYSTEM}, {"role": "user", "content": text}]
+        # a preset that cannot turn thinking off reasons first: its budget comes on top, or the answer would be empty
         acc = self.llm.complete(msgs, kwargs=thinking_kwargs(c["preset"], "off"),
-                                sampling={"temperature": temperature, "top_p": 0.95}, max_tokens=max_tokens,
-                                stop=stop or self.halt)
+                                sampling={"temperature": temperature, "top_p": 0.95},
+                                max_tokens=max_tokens + thinking_budget(c["preset"], "off"), stop=stop or self.halt)
         return self.engine._json(acc["content"]) or {}
 
     def _ctx(self, chat_id):
@@ -364,19 +372,64 @@ class Learner:
             return
         threading.Thread(target=self._correct_quietly, args=(chat_id, uid), daemon=True).start()
 
-    def _correct_quietly(self, chat_id, uid):
+    @staticmethod
+    def _typed(m):
+        return (m.get("meta") or {}).get("typed", m["content"])
+
+    def _correct_quietly(self, chat_id, uid, delay=0.3):
         # The model servers run one request at a time (and llama.cpp keeps one cached prompt): the reply goes first,
         # the check right after it, so it neither delays the reply nor pushes the story's prompt out of the cache.
-        end = time.time() + 1800
-        time.sleep(0.3)
-        while self.engine.busy and not self.dead and time.time() < end:
-            time.sleep(0.5)
-        if self.dead:
+        # It takes the background slot like all background work: a new turn cancels it (it runs again after that
+        # turn) and loading a database waits for it.
+        m = self.store.msg(uid)
+        if not m or m["role"] != "user":
             return
-        try:
-            self.correct(chat_id, uid)
-        except Exception:
-            pass
+        want = self._typed(m)  # what is checked: after a database load the same id is another message
+        e = self.engine
+        end = time.time() + self.WAIT_LIMIT
+        time.sleep(delay)
+        while not self.dead and not e.dead:
+            if time.time() > end:
+                self._correction_failed(chat_id, uid, want, "The model was busy for too long. Try again.")
+                return
+            if e.busy or e.importing or not e.try_bg():
+                time.sleep(0.5)
+                continue
+            stop = AnyEvent(e.bg_cancel, self.halt)
+            try:
+                self.correct(chat_id, uid, stop=stop, expect=want)
+                if not stop.is_set():
+                    return  # stored, noted as failed, or nothing to check
+            except Exception as ex:
+                if not stop.is_set():
+                    self._correction_failed(chat_id, uid, want, f"The check failed ({type(ex).__name__}: {str(ex)[:120]}).")
+                    return
+            finally:
+                e.end_bg()
+            time.sleep(0.5)  # cancelled by a new turn or a database load: again once it is over
+
+    def retry_correction(self, chat_id, uid):
+        """The reader asks again for a correction that failed: the error goes, the check runs in the background."""
+        m = self.store.msg(uid)
+        if not m or m["role"] != "user" or m["chat_id"] != chat_id:
+            raise LearnError("That message is no longer there.")
+        if not self.foreign_part(self._typed(m))[0]:
+            raise LearnError("There is no German or English in that message to check.")
+        with self.store.lock:
+            m = self.store.msg(uid)
+            meta = {k: v for k, v in (m.get("meta") or {}).items() if k != "correction_error"}
+            self.store.update_message(uid, meta=meta)
+        self.engine.emit("history", chat_id)
+        threading.Thread(target=self._correct_quietly, args=(chat_id, uid, 0), daemon=True).start()
+
+    def _correction_failed(self, chat_id, uid, typed, error):
+        """The check of this message failed: the page offers to try again."""
+        with self.store.lock:
+            m = self.store.msg(uid)
+            if not m or m["chat_id"] != chat_id or self._typed(m) != typed or (m.get("meta") or {}).get("correction"):
+                return
+            self.store.update_message(uid, meta={**(m.get("meta") or {}), "correction_error": str(error)[:300]})
+        self.engine.emit("history", chat_id)
 
     def _correction(self, lang, original, got):
         """The correction shape from a model answer; None when the answer has no correction."""
@@ -396,29 +449,39 @@ class Learner:
                 "natural_id": str(got.get("natural_id") or "").strip(), "why": why[:8],
                 "diff": self.diff(original, corrected)}
 
-    def correct(self, chat_id, uid, stop=None):
+    def correct(self, chat_id, uid, stop=None, expect=None):
         """Check the German or English of one player message; kept in its meta "correction". A correction with
-        mistakes adds a mistake card. Writing points: +2 when it was right, +1 when it had mistakes."""
+        mistakes adds a mistake card. Writing points: +2 when it was right, +1 when it had mistakes.
+        An unusable answer is noted as "correction_error" (the page offers to try again); a stopped one is not.
+        expect: the text the caller means (the message must still say it)."""
         m = self.store.msg(uid)
-        if not m or m["role"] != "user":
+        if not m or m["role"] != "user" or m["chat_id"] != chat_id:
             return None
-        typed = (m.get("meta") or {}).get("typed", m["content"])
+        typed = self._typed(m)
+        if expect is not None and typed != expect:
+            return None
         lang, original, langs = self.foreign_part(typed)
         if not lang:
             return None
+        stop = stop or self.halt
         c = self.prompt.ctx(chat_id)
         names = " and ".join(Lang.LABEL.get(x, x) for x in langs)
         prompt = LEARN_CORRECT.format(level=self.level(chat_id, lang, c), lang=Lang.LABEL[lang], langs=names, text=original,
                                       tr_rule='always "" (empty).' if lang == "en" else 'the English of "natural".',
                                       id_style=LEARN_ID_STYLE)
-        data = self._correction(lang, original, self._ask_json(c, prompt, 1500 + len(original) // 2, stop, temperature=0.2))
-        if not data or self.dead:
+        got = self._ask_json(c, prompt, 1500 + len(original) // 2, stop, temperature=0.2)
+        if self.dead or stop.is_set():
+            return None  # cancelled, not failed: done again later
+        data = self._correction(lang, original, got)
+        if not data:
+            self._correction_failed(chat_id, uid, typed, "The model gave no usable correction. Try again.")
             return None
         with self.store.lock:  # read and write at once: the reply being written stores its note on the same message
             m = self.store.msg(uid)
-            if not m:
-                return None
-            self.store.update_message(uid, meta={**(m.get("meta") or {}), "correction": data})
+            if not m or m["chat_id"] != chat_id or self._typed(m) != typed:
+                return None  # deleted, or the id is another message now (a database was loaded)
+            meta = {k: v for k, v in (m.get("meta") or {}).items() if k != "correction_error"}
+            self.store.update_message(uid, meta={**meta, "correction": data})
         self.skill_add(lang, "write", 2 if data["ok"] else 1, chat_id)
         if not data["ok"]:
             self.engine.vocab_add(original[:500], data["corrected"], "; ".join(data["why"]), data["natural"], lang, "mistake")
@@ -561,8 +624,8 @@ class Learner:
         ref = random.choice(fresh[:8])[0]
         self._recent = (self._recent + [ref])[-20:]
         mean = self.meanings(c, [ref], stop)[0]
-        if not mean["id"]:
-            return None
+        if not mean["id"]:  # there is a line, the model gave no meaning for it: a failure, not "nothing to practice"
+            raise LearnError("Couldn't get the meaning of a story line from the model. Try again.")
         return {"lang": lang, "prompt_id": mean["id"], "ref": ref, "source": "story"}
 
     def challenge_check(self, chat_id, answer, ref, lang, prompt_id="", stop=None):
@@ -703,9 +766,7 @@ class Learner:
                 nouns, words = got
                 changed = self._save_part(root, "de", h, nouns=nouns) or changed
                 if chat["settings"].get("learn_vocab", True):
-                    for w in words:
-                        if not self._known(w["lemma"]):
-                            self.engine.vocab_add(w["lemma"], w["id"], w["en"], w["example"], "de", "word")
+                    self._add_words(chat, words)
         if "en" in parts and not stop.is_set():
             hard = self._hard_words(c, self.english_text(content, assume), stop)
             if hard is None:
@@ -717,6 +778,34 @@ class Learner:
         if not ok and not stop.is_set():
             self._tries[(root, h)] = self._tries.get((root, h), 0) + 1
         return ok and not stop.is_set()
+
+    def new_cap(self, chat):
+        """How many new cards the background may add a day (chat setting learn_new_cap; 0 adds none)."""
+        try:
+            return max(0, int(((chat or {}).get("settings") or {}).get("learn_new_cap", self.NEW_CAP)))
+        except (TypeError, ValueError):
+            return self.NEW_CAP
+
+    def _add_words(self, chat, words):
+        """New words of a reply as cards, within the day's cap: every new card is due at once, so a long reading
+        session would otherwise bury the reader in reviews."""
+        day = time.strftime("%Y-%m-%d")
+        with self.store.lock:
+            row = self.store.meta_get("learn_new_day") or {}
+            used = int(row.get("n") or 0) if row.get("day") == day else 0
+        room, added = self.new_cap(chat) - used, 0
+        for w in words:
+            if added >= room:
+                break
+            if not self._known(w["lemma"]) and self.engine.vocab_add(w["lemma"], w["id"], w["en"], w["example"], "de",
+                                                                       "word"):
+                added += 1
+        if added:
+            with self.store.lock:
+                row = self.store.meta_get("learn_new_day") or {}
+                used = int(row.get("n") or 0) if row.get("day") == day else 0
+                self.store.meta_set("learn_new_day", {"day": day, "n": used + added})
+        return added
 
     def _breakdown(self, chat_id, c, lines, stop):
         """One request per BATCH sentences for all German lines of a reply. Every sentence is kept as a word-order

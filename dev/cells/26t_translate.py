@@ -57,15 +57,27 @@ class Translator:
 
     DEFAULT_REGISTER = "Between friends and peers: gue/lo, or aku/kamu when the moment is tender."
     AUTO_DEPTH = 3  # how many of the newest replies are translated without being asked
+    # A reply that cannot be translated (the model keeps answering something unusable) is tried again later, less and
+    # less often, and then left alone; the other replies go on meanwhile. Asking for it by hand starts afresh.
+    MAX_TRIES = 3
+    BACKOFF = (60, 300)  # seconds before the 2nd and the 3rd try
 
     def __init__(self, engine):
         self.engine = engine
         self.store, self.prompt, self.llm = engine.store, engine.prompt, engine.llm
         self.queue = []
         self.dead = False
+        self.halt = threading.Event()  # set only when this translator is retired (the reader's Stop is for the reply)
         self._seen = None  # (chat, head, rev) last looked at for work
+        self._wake = float("inf")  # when a reply that is waiting out its back-off may be tried again
+        self._tries = {}  # root -> {"h": text hash, "n": failed tries, "next": not before}
+        self._asked = {}  # (chat, root) -> the page's request id, for replies the reader asked for
         if os.environ.get("QCHAT_IDLE", "1") != "0":  # same switch as the engine's idle loop (tests run without it)
             threading.Thread(target=self._loop, daemon=True).start()
+
+    def retire(self):
+        self.dead = True
+        self.halt.set()
 
     # ---------- what and when ----------
 
@@ -87,9 +99,11 @@ class Translator:
         narr = self.prompt.narration_lang(self.prompt.ctx(chat_id)).lower()
         return bool(narr) and not narr.startswith(("indo", "id"))
 
-    def ask(self, chat_id, root):
-        """The reader points at a reply: it goes first."""
+    def ask(self, chat_id, root, req=None):
+        """The reader points at a reply: it goes first. req: the page's request id, answered when it fails."""
         job = (int(chat_id), int(root))
+        self._tries.pop(job[1], None)  # asked by hand: earlier failures do not hold it back
+        self._asked[job] = req
         if job in self.queue:
             self.queue.remove(job)
         self.queue.insert(0, job)
@@ -97,7 +111,30 @@ class Translator:
     def _todo(self, chat_id, depth):
         items = [it for it in self.engine.display(chat_id, 40)["items"] if it["kind"] == "bot" and not it.get("ooc")
                  and it.get("content", "").strip() and not it.get("tr_id") and not it.get("partial")]
-        return [(chat_id, it["root"]) for it in reversed(items[-depth:])]
+        now, out = time.time(), []
+        for it in reversed(items[-depth:]):
+            t = self._tries.get(it["root"])
+            if t and t["h"] == self.digest(it["content"]):  # an edit or a reroll is a new text: tried afresh
+                if t["n"] >= self.MAX_TRIES:
+                    continue
+                if now < t["next"]:
+                    self._wake = min(self._wake, t["next"])
+                    continue
+            out.append((chat_id, it["root"]))
+        return out
+
+    def _failed(self, chat_id, root):
+        """One more failed try for this reply's text; the next one waits longer."""
+        item = next((it for it in self.engine.display(chat_id, 200)["items"] if it["kind"] == "bot" and it["root"] == root),
+                    None)
+        h = self.digest((item or {}).get("content") or "")
+        t = self._tries.get(root)
+        n = (t["n"] if t and t["h"] == h else 0) + 1
+        wait = self.BACKOFF[min(n, len(self.BACKOFF)) - 1]
+        self._tries[root] = {"h": h, "n": n, "next": time.time() + wait}
+        if len(self._tries) > 500:  # old replies are never looked at again
+            for k in list(self._tries)[:250]:
+                self._tries.pop(k, None)
 
     def _next_auto(self):
         chat_id = self.engine.active_chat
@@ -105,9 +142,9 @@ class Translator:
         if not chat or self.mode(chat) != "auto":
             return None
         key = (chat_id, chat.get("head_id"), getattr(self.store, "rev", None))
-        if key == self._seen:
+        if key == self._seen and time.time() < self._wake:
             return None
-        self._seen = key
+        self._seen, self._wake = key, float("inf")
         if not self.wanted(chat_id):
             return None
         todo = self._todo(chat_id, self.AUTO_DEPTH)
@@ -125,7 +162,7 @@ class Translator:
 
     def _once(self):
         e = self.engine
-        if e.busy or e.bg_busy or e.importing or e.dead or not e.servers.ready():
+        if self.dead or e.busy or e.bg_busy or e.importing or e.dead or not e.servers.ready():
             return
         if not e.try_bg():  # claim first: finding the next job reads the database for a while
             return
@@ -141,10 +178,31 @@ class Translator:
             if e.busy:
                 self.queue.insert(0, job)
                 return
-            if not self.translate(*job, stop=e.bg_cancel) and e.bg_cancel.is_set():
+            error = ""
+            try:
+                ok = self.translate(*job, stop=e.bg_cancel)
+            except Exception as ex:  # the server failed: a failed try like an unusable answer
+                ok, error = False, f"{type(ex).__name__}: {str(ex)[:200]}"
+            if ok:
+                self._tries.pop(job[1], None)
+                self._asked.pop(job, None)
+            elif e.bg_cancel.is_set() and not self.dead:
                 self.queue.insert(0, job)  # a message was sent meanwhile: do it after that turn
+            else:
+                # given up for now: the next reply's turn (never the same one again at once, every tick)
+                self._failed(*job)
+                if job in self._asked:
+                    self._answer_failure(job, self._asked.pop(job), error)
         finally:
             e.end_bg()
+
+    def _answer_failure(self, job, req, error=""):
+        """A reply the reader asked for could not be translated: the page stops waiting for it."""
+        chat_id, root = job
+        if not error:
+            error = ("Indonesian versions are only made for story chats with English narration."
+                     if not self.wanted(chat_id) else "Couldn't translate this reply. Try again in a moment.")
+        self.engine.emit("translate", {"chat_id": chat_id, "root": root, "req": req, "error": error})
 
     # ---------- the work ----------
 
@@ -152,12 +210,13 @@ class Translator:
         msgs = [{"role": "system", "content": "You translate fiction. Answer only with JSON."},
                 {"role": "user", "content": text}]
         acc = self.llm.complete(msgs, kwargs=thinking_kwargs(c["preset"], "off"),
-                                sampling={"temperature": temperature, "top_p": 0.95}, max_tokens=max_tokens, stop=stop)
+                                sampling={"temperature": temperature, "top_p": 0.95},
+                                max_tokens=max_tokens + thinking_budget(c["preset"], "off"), stop=stop or self.halt)
         return self.engine._json(acc["content"]) or {}
 
     def translate(self, chat_id, root, stop=None):
         """Translate one reply (a bot turn, keyed by its first message) and keep it with that message. True when done."""
-        stop = stop or self.engine.stop
+        stop = stop or self.halt
         if not self.wanted(chat_id):
             return False
         item = next((it for it in self.engine.display(chat_id, 200)["items"] if it["kind"] == "bot" and it["root"] == root), None)
@@ -251,7 +310,8 @@ class Translator:
 
     def word_order(self, chat_id, text, lang_label="German", stop=None):
         """Chunks of a foreign line with roles and a literal gloss, and their order in natural English and Indonesian.
-        Kept per sentence: asking again costs nothing (the background breakdown fills the same entries)."""
+        Kept per sentence: asking again costs nothing (the background breakdown fills the same entries).
+        stop: this request's own (the reader's Stop is for the reply and stays set until the next one starts)."""
         text, key = self.wo_key(text)
         if not text:
             return None
@@ -259,7 +319,7 @@ class Translator:
         if cached:
             return cached
         c = self.prompt.ctx(chat_id)
-        got = self._ask_json(c, WORD_ORDER.format(lang=lang_label, text=text), 2500, stop or self.engine.stop, temperature=0.3)
+        got = self._ask_json(c, WORD_ORDER.format(lang=lang_label, text=text), 2500, stop or self.halt, temperature=0.3)
         data = self.wo_parse(text, got)
         if not data:
             return None
