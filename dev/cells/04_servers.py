@@ -287,7 +287,7 @@ class ServerManager:
             # A start by the reader begins a new count of restarts after a crash.
             self.state.update(phase="downloading", preset=name, ctx=ctx, mtp=bool(mtp and p.get("mtp")),
                               embed=embed, warnings=[], error="", started=time.time(),
-                              priority=p["backend"] == "vllm", files={}, restarts=[])
+                              priority=p["backend"] == "vllm", files={}, restarts=[], parallel_cap=None)
             if embed_model in EMBEDDERS:
                 self.state["embed_model"] = embed_model
             self._save()
@@ -317,7 +317,7 @@ class ServerManager:
         threading.Thread(target=self._watch, args=(p, files, ctx, gen), daemon=True).start()
         return self.state
 
-    def _vllm_cmd(self, p, files, ctx, mtp, priority=True):
+    def _vllm_cmd(self, p, files, ctx, mtp, priority=True, parallel=None):
         yarn = ctx > p["max_ctx"]
         top = p["thinking"][-1]
         cmd = [str(CFG.VLLM_BIN), "serve", str(files["model"]), "--served-model-name", CFG.SERVED_NAME,
@@ -329,7 +329,7 @@ class ServerManager:
                # priority number first (LLM.lane). They share the one KV cache: a long story still gets all of it, and
                # when it runs short vLLM preempts the request with the lowest priority. Nothing here is sized by the
                # number of requests except vLLM's own CUDA-graph batch sizes (a few small graphs more than with one).
-               "--max-num-seqs", str(CFG.PARALLEL), *(["--scheduling-policy", "priority"] if priority else []),
+               "--max-num-seqs", str(parallel or CFG.PARALLEL), *(["--scheduling-policy", "priority"] if priority else []),
                # Every turn resends the whole history; prefix caching reuses its KV instead of recomputing it.
                "--enable-prefix-caching", "--max-num-batched-tokens", "8192",
                "--reasoning-parser", p["reasoning_parser"], "--enable-auto-tool-choice",
@@ -376,9 +376,9 @@ class ServerManager:
         # what a restart after a crash starts again from (paths only); priority and parallel for LLM.chat and the UI
         self.state.update(files={k: str(v) for k, v in files.items() if v},
                           priority=backend == "vllm" and bool(self.state.get("priority")),
-                          parallel=CFG.PARALLEL if backend == "vllm" else 1)
+                          parallel=min(CFG.PARALLEL, self.state.get("parallel_cap") or CFG.PARALLEL) if backend == "vllm" else 1)
         if backend == "vllm":
-            cmd = self._vllm_cmd(p, files, ctx, mtp, priority=self.state["priority"])
+            cmd = self._vllm_cmd(p, files, ctx, mtp, priority=self.state["priority"], parallel=self.state["parallel"])
             env = {**os.environ, "VLLM_ALLOW_LONG_MAX_MODEL_LEN": "1", "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
                    # FlashInfer JIT looks for ninja and nvcc on PATH; molab does not export the CUDA bin dir.
                    "PATH": f"{CFG.VLLM_BIN.parent}:/usr/local/cuda/bin:{os.environ.get('PATH', '')}",
@@ -478,6 +478,10 @@ class ServerManager:
             self.state["priority"] = False
             return self._restart_soon(backend, log_tail, "This vLLM refused priority scheduling, so the server was started "
                                       "again without it: requests are served in the order they come.")
+        if was == "loading" and backend == "vllm" and self._oom(log_tail) and (self.state.get("parallel") or 1) > 1:
+            self.state["parallel_cap"] = 1  # the extra CUDA graphs of several requests may be what did not fit
+            return self._restart_soon(backend, log_tail, "The GPU ran out of memory while loading with several requests at "
+                                      "once, so the server was started again serving one request at a time.")
         if was == "ready":
             now = time.time()
             recent = [t for t in self.state.get("restarts") or [] if now - t < self.RESTART_WINDOW]

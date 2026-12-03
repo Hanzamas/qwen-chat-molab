@@ -170,11 +170,27 @@ def test_vllm_that_refuses_priority_starts_again_without_it_keeping_mtp(nb, srv)
 def test_plain_startup_failure_is_not_restarted(nb, srv):
     m, launched, health = srv
     m.start(_vllm(nb), 131072, mtp=True)
-    m.logf["vllm"].write_text(OOM)
+    m.logf["vllm"].write_text("ValueError: the model config is broken")
     launched[0].code = 1
     assert _wait(lambda: m.state["phase"] == "failed")
     time.sleep(0.2)
     assert len(launched) == 1 and m.state["priority"] is True and "after it was ready" not in m.state["error"]
+
+
+def test_out_of_memory_while_loading_retries_once_with_one_request(nb, srv):
+    m, launched, health = srv
+    m.start(_vllm(nb), 131072, mtp=True)
+    m.logf["vllm"].write_text(OOM)
+    launched[0].code = 1
+    assert _wait(lambda: len(launched) == 2 and m.state["phase"] == "loading")
+    cmd = launched[1].cmd
+    assert cmd[cmd.index("--max-num-seqs") + 1] == "1" and m.state["parallel"] == 1 and m.state["mtp"] is True
+    assert any("one request at a time" in w for w in m.state["warnings"])
+    m.logf["vllm"].write_text(OOM)
+    launched[1].code = 1  # still out of memory: the context itself is too big, no more retries
+    assert _wait(lambda: m.state["phase"] == "failed")
+    time.sleep(0.2)
+    assert len(launched) == 2
 
 
 def test_crash_after_ready_restarts_twice_in_half_an_hour_then_stays_failed(nb, srv):
@@ -355,3 +371,4 @@ def test_background_study_is_background_and_a_correction_is_asked(engine, nb, fa
     finally:
         learner.retire()
         learner.tr.retire()
+

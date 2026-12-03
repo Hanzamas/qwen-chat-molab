@@ -3,7 +3,8 @@ def _status_view():
     phase = st["phase"]
     kinds = {"ready": "success", "failed": "danger"}
     titles = {"idle": "Not started.", "downloading": "Downloading model…", "loading": "Loading model…",
-              "ready": "READY: the chat is ready to use.", "failed": "Server failed."}
+              "ready": "READY: the chat is ready to use.", "failed": "Server failed.",
+              "restarting": "Restarting the model server…"}
     head = f"**{titles.get(phase, phase)}**"
     if st.get("preset"):
         head += f" {st['preset']} · context {st['ctx']:,} · MTP {'on' if st.get('mtp') else 'off'}"
