@@ -54,7 +54,7 @@ def main():
         lines = [data[i:i + 110] for i in range(0, len(data), 110)]
         parts.append(f'    "{lang}": (  # {n} words\n' + "\n".join(f'        "{x}"' for x in lines) + "\n    ),\n")
     parts.append("}\n")
-    OUT.write_text("".join(parts), encoding="utf-8")
+    OUT.write_text("".join(parts), encoding="utf-8", newline="\n")  # the same bytes on every OS
     print(f"wrote {OUT} ({OUT.stat().st_size // 1024} KB)", file=sys.stderr)
 
 

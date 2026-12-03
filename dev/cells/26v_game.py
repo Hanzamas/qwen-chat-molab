@@ -1,15 +1,16 @@
-GAME_QUEST = """Make one small quest for a player who is learning {lang} through a roleplay story. It is a fun game, not a
-test: one small thing their character can do in the current scene by saying something in {lang}.
+GAME_QUEST = """Make three different small quests for a player who is learning {lang} through a roleplay story. It is a fun
+game, not a test: each is one small thing their character can do in the current scene by saying something in {lang}.
 The reader is at level {band}, so the {lang} it needs is {size}.
 The scene (the latest story reply):
 {scene}
 Phrases the player knows from the game (id: phrase = meaning):
 {kit}
-
-Return ONLY JSON: {{"title": "...", "goal": "...", "hint_chunks": ["id"], "check": "...", "reward": "..."}}
-Rules:
+{avoid}
+Return ONLY JSON: {{"quests": [{{"title": "...", "goal": "...", "hint_chunks": ["id"], "check": "...", "reward": "..."}}]}}
+with three quests, the best one first. Rules for each:
 - "title": at most 5 English words, playful, like "Order a coffee" or "Ask her name".
-- "goal": one English sentence: what the player's character does in this scene by saying it in {lang}.
+- "goal": one English sentence: what the player's character does in this scene by saying it in {lang}. It uses who and
+  what is in the scene above.
 - "hint_chunks": up to 3 ids from the list above that help with the goal (an empty list when none fits).
 - "check": what counts as done, for a judge who reads the player's next messages. Be generous: an attempt in {lang} that
   gets the meaning across counts; mistakes are fine.
@@ -25,8 +26,9 @@ The player's message:
 
 Which quests does this message complete? Be generous: an attempt in {lang} that gets the meaning across counts, and
 mistakes are fine. A quest needs some {lang} in the message; the same thing said only in {others} does not count.
-Return ONLY JSON: {{"done": ["quest id"], "why": {{"quest id": "a short, warm reason in English"}}}} ("done" is an empty
-list when no quest is complete)."""
+Return ONLY JSON: {{"done": ["quest id"], "quote": {{"quest id": "the exact words from the player's message that do it"}},
+"why": {{"quest id": "a short, warm reason in English"}}}} ("done" is an empty list when no quest is complete; "quote"
+copies the words of the message as written)."""
 
 GAME_BOSS = """Write a short voicemail that {who} leaves for the player in a roleplay story. The player is learning {lang}
 and reads at level {band}; write it one step harder, at {step}: {size}. It fits the story so far:
@@ -36,277 +38,33 @@ Return ONLY JSON: {{"text": "...", "en": "...", "questions": [{{"q": "...", "opt
 "answer": 0}}], "reply_prompt": "..."}}
 Rules:
 - "text": what {who} says, only in {lang}: 2-5 short sentences of natural spoken {lang}, the way people talk on a
-  voicemail. No translation in it.
+  voicemail, with the most common everyday words. No translation in it.
 - "en": the same message in natural English.
-- "questions": exactly 3 questions in simple English about what the message says. Each has 4 short English options;
-  "answer" is the index (0-3) of the one right option.
+- "questions": exactly 5 questions in simple English about what the message says. Each needs the message to answer (not
+  common sense) and has 4 short, different English options; "answer" is the index (0-3) of the one right option.
 - "reply_prompt": one short English line that asks the player to answer {who} in {lang} (a short phrase is fine)."""
+
+GAME_BOSS_SOLVE = """Read this {lang} voicemail, then answer each question about it.
+The voicemail:
+{text}
+
+The questions (each with its options, numbered from 0):
+{questions}
+
+Return ONLY JSON: {{"answers": [0]}} with one number per question, in order: the option the voicemail says."""
+
+GAME_BOSS_GUESS = """These are questions about a voicemail you cannot hear. Guess the most likely answer to each one from
+the question and its options alone (common sense, how such messages usually go).
+{questions}
+
+Return ONLY JSON: {{"answers": [0]}} with one number per question, in order: your best guess (options are numbered from
+0)."""
 
 GAME_RARITY = """How rare is each numbered {lang} word or phrase below for a learner? Return ONLY JSON:
 {{"items": [{{"n": 1, "rarity": "common"}}]}} with one item per numbered line, in order.
 "common": among the ~500 most used words. "uncommon": among the ~2000 most used. "rare": beyond that. "epic": an idiom,
 slang, or a particle used the way speakers do (doch, halt, mal).
 {lines}"""
-
-# Scene words that make a group of phrases fit (matched against the latest reply, the player's message and the quest).
-GAME_TAGS = {
-    "cafe": ["cafe", "café", "kaffee", "coffee", "latte", "cappuccino", "kuchen", "cake", "bäcker", "bakery", "barista",
-             "order", "bestell", "menu", "speisekarte", "tea", "tee", "kopi", "croissant", "brötchen"],
-    "mensa": ["mensa", "canteen", "cafeteria", "tray", "tablett", "lunch", "mittag", "essen", "food", "meal", "eat",
-              "queue", "schlange"],
-    "shop": ["shop", "store", "laden", "supermarkt", "supermarket", "kasse", "cashier", "price", "preis", "euro", "buy",
-             "kauf", "rewe", "aldi", "edeka", "lidl", "receipt"],
-    "campus": ["uni", "university", "universität", "campus", "lecture", "vorlesung", "seminar", "hörsaal", "class", "kurs",
-               "professor", "prof", "exam", "prüfung", "library", "bibliothek", "student", "studium", "homework",
-               "hausaufgabe", "notes", "lesson", "teacher", "tutor"],
-    "directions": ["where", "way", "weg", "street", "straße", "left", "right", "links", "rechts", "map", "karte", "lost",
-                   "corner", "ecke", "building", "gebäude", "station", "find"],
-    "transport": ["bus", "train", "zug", "bahn", "tram", "straßenbahn", "ticket", "fahrkarte", "bahnhof", "haltestelle",
-                  "platform", "gleis", "seat", "platz"],
-    "greet": ["hello", "hallo", "morning", "meet", "kennen", "name", "introduce", "bye", "tschüss", "wave", "arrive",
-              "enter", "stranger", "new"],
-    "feelings": ["tired", "müde", "happy", "sad", "nervous", "angry", "smile", "laugh", "cry", "worried", "excited",
-                 "glad", "upset", "hungry", "cold", "sick", "krank"],
-    "plans": ["tonight", "tomorrow", "weekend", "wochenende", "later", "plan", "treffen", "party", "time", "zeit",
-              "free", "invite", "together", "abend", "join"],
-    "smalltalk": ["weather", "wetter", "day", "weekend", "family", "hobby", "music", "chat", "talk", "question", "home"],
-    "help": ["help", "hilfe", "understand", "verstehen", "repeat", "explain", "confused", "frage", "slow", "again", "pen"],
-    "agree": ["yes", "agree", "right", "okay", "sure", "idea", "good", "nod"],
-    "disagree": ["disagree", "wrong", "doubt", "argue", "frown", "shake"],
-    "thanks": ["thank", "danke", "gift", "favor", "gives", "hands"],
-    "sorry": ["sorry", "late", "spät", "mistake", "bump", "spill", "forgot", "apolog"],
-    "time": ["clock", "late", "early", "uhr", "minutes", "hour", "deadline", "when"],
-    "weather": ["rain", "regen", "snow", "schnee", "sun", "sonne", "cold", "kalt", "warm", "wind", "umbrella", "schirm"],
-    "home": ["wg", "flat", "apartment", "wohnung", "kitchen", "küche", "room", "zimmer", "roommate", "mitbewohner",
-             "clean", "dishes", "night"],
-    "phone": ["phone", "handy", "number", "nummer", "text", "message", "nachricht", "whatsapp", "call", "anruf"],
-    "party": ["party", "feier", "beer", "bier", "drink", "club", "birthday", "geburtstag", "dance", "celebrate"],
-    "slang": ["friend", "dude", "kumpel", "buddy", "cool"],
-}
-
-# (key, phrase, English meaning, Indonesian meaning, band, tags). "___" is a slot the player fills.
-_DE = [
-    ("hallo", "Hallo!", "Hello!", "Halo!", "A0", "greet"),
-    ("wie_gehts", "Hey, wie geht's?", "Hey, how's it going?", "Hai, apa kabar?", "A0", "greet smalltalk"),
-    ("morgen", "Guten Morgen!", "Good morning!", "Pagi!", "A0", "greet"),
-    ("tag", "Guten Tag!", "Hello! (polite)", "Selamat siang!", "A0", "greet"),
-    ("abend", "Guten Abend!", "Good evening!", "Malam!", "A0", "greet"),
-    ("tschuess", "Tschüss!", "Bye!", "Dadah!", "A0", "greet"),
-    ("bis_spaeter", "Bis später!", "See you later!", "Sampai nanti ya!", "A0", "greet plans"),
-    ("bis_morgen", "Bis morgen!", "See you tomorrow!", "Sampai besok ya!", "A0", "greet plans"),
-    ("danke", "Danke!", "Thanks!", "Makasih!", "A0", "thanks"),
-    ("danke_schoen", "Danke schön!", "Thank you so much!", "Makasih banyak ya!", "A0", "thanks"),
-    ("bitte", "Bitte.", "Please. / You're welcome.", "Tolong. / Sama-sama.", "A0", "thanks cafe"),
-    ("ja_klar", "Ja, klar!", "Yes, sure!", "Iya dong!", "A0", "agree"),
-    ("nein_danke", "Nein, danke.", "No, thanks.", "Nggak, makasih.", "A0", "disagree cafe"),
-    ("genau", "Genau!", "Exactly!", "Nah, bener!", "A0", "agree"),
-    ("okay_passt", "Okay, passt.", "Okay, that works.", "Oke, sip.", "A0", "agree plans"),
-    ("keine_ahnung", "Keine Ahnung.", "No idea.", "Nggak tahu deh.", "A0", "smalltalk help"),
-    ("alles_gut", "Alles gut?", "All good?", "Aman?", "A0", "feelings greet"),
-    ("alles_klar", "Alles klar!", "Got it! / All good!", "Oke, siap!", "A0", "agree"),
-    ("komm", "Komm!", "Come on!", "Ayo!", "A0", "plans"),
-    ("los_gehts", "Los geht's!", "Let's go!", "Yuk, gas!", "A0", "plans party"),
-    ("entschuldigung", "Entschuldigung!", "Excuse me! / Sorry!", "Permisi! / Maaf!", "A0", "sorry help"),
-    ("kein_problem", "Kein Problem.", "No problem.", "Nggak masalah.", "A0", "agree sorry thanks"),
-    ("wie_bitte", "Wie bitte?", "Sorry, what?", "Hah, gimana?", "A0", "help"),
-    ("ich_heisse", "Ich heiße ___.", "My name is ___.", "Namaku ___.", "A0", "greet smalltalk"),
-    ("wie_heisst_du", "Wie heißt du?", "What's your name?", "Namamu siapa?", "A0", "greet smalltalk"),
-    ("freut_mich", "Freut mich!", "Nice to meet you!", "Senang kenalan!", "A0", "greet"),
-    ("aus_indonesien", "Ich komme aus Indonesien.", "I'm from Indonesia.", "Aku dari Indonesia.", "A0", "smalltalk greet"),
-    ("verstehe_nicht", "Ich verstehe nicht.", "I don't understand.", "Aku nggak ngerti.", "A0", "help"),
-    ("noch_einmal", "Noch einmal, bitte.", "Once more, please.", "Sekali lagi dong.", "A0", "help"),
-    ("langsamer", "Langsamer, bitte.", "Slower, please.", "Pelan-pelan dong.", "A0", "help"),
-    ("haette_gern", "Ich hätte gern ___.", "I'd like ___.", "Aku mau ___ ya.", "A0", "cafe shop mensa"),
-    ("kaffee_bitte", "Einen Kaffee, bitte.", "A coffee, please.", "Kopi satu ya.", "A0", "cafe"),
-    ("was_kostet", "Was kostet das?", "How much is it?", "Ini berapa?", "A0", "shop cafe"),
-    ("zahlen_bitte", "Zahlen, bitte.", "The bill, please.", "Minta bill-nya ya.", "A0", "cafe"),
-    ("wo_ist", "Wo ist ___?", "Where is ___?", "___ di mana?", "A0", "directions"),
-    ("toilette", "Wo ist die Toilette?", "Where's the toilet?", "Toiletnya di mana?", "A0", "directions"),
-    ("lecker", "Lecker!", "Yummy!", "Enak!", "A0", "cafe mensa"),
-    ("super", "Super!", "Great!", "Mantap!", "A0", "feelings agree"),
-    ("muede", "Ich bin müde.", "I'm tired.", "Aku capek.", "A0", "feelings"),
-    ("hunger", "Ich habe Hunger.", "I'm hungry.", "Aku laper.", "A0", "feelings mensa cafe"),
-    ("moment", "Moment mal!", "Wait a sec!", "Bentar!", "A0", "help"),
-    ("echt", "Echt?", "Really?", "Serius?", "A0", "smalltalk"),
-    ("stimmt", "Stimmt.", "True.", "Bener juga.", "A0", "agree"),
-    ("vielleicht", "Vielleicht.", "Maybe.", "Mungkin.", "A0", "plans"),
-    ("gute_nacht", "Gute Nacht!", "Good night!", "Selamat tidur!", "A0", "greet home"),
-    ("prost", "Prost!", "Cheers!", "Cheers!", "A0", "party"),
-    ("mir_gehts_gut", "Mir geht's gut.", "I'm good.", "Aku baik kok.", "A0", "feelings greet"),
-    ("und_dir", "Und dir?", "And you?", "Kamu gimana?", "A0", "greet smalltalk"),
-    ("schade", "Schade!", "Too bad!", "Sayang banget!", "A0", "feelings"),
-    ("weiss_nicht", "Ich weiß nicht.", "I don't know.", "Aku nggak tahu.", "A0", "smalltalk help"),
-    ("tut_mir_leid", "Tut mir leid.", "I'm sorry.", "Maaf ya.", "A0", "sorry"),
-    ("viel_glueck", "Viel Glück!", "Good luck!", "Semoga sukses ya!", "A0", "feelings campus"),
-    ("gute_idee", "Gute Idee!", "Good idea!", "Ide bagus!", "A0", "agree plans"),
-    ("schreib_mir", "Schreib mir!", "Text me!", "Chat aku ya!", "A0", "phone plans"),
-    ("darf_ich", "Darf ich?", "May I?", "Boleh?", "A0", "help"),
-    ("wirklich", "Wirklich?", "Really?", "Beneran?", "A0", "smalltalk"),
-    ("woher", "Woher kommst du?", "Where are you from?", "Kamu dari mana?", "A1", "smalltalk greet"),
-    ("was_studierst", "Was studierst du?", "What do you study?", "Kamu kuliah jurusan apa?", "A1", "campus smalltalk"),
-    ("ich_studiere", "Ich studiere ___.", "I study ___.", "Aku kuliah ___.", "A1", "campus smalltalk"),
-    ("wo_mensa", "Wo ist die Mensa?", "Where's the Mensa?", "Mensa di mana ya?", "A1", "mensa directions campus"),
-    ("mensa_heute", "Was gibt's heute in der Mensa?", "What's on at the Mensa today?", "Hari ini Mensa ada menu apa?", "A1",
-     "mensa"),
-    ("noch_frei", "Ist hier noch frei?", "Is this seat free?", "Di sini kosong nggak?", "A1", "mensa cafe campus transport"),
-    ("ich_nehme", "Ich nehme ___.", "I'll have ___.", "Aku ambil ___.", "A1", "cafe shop mensa"),
-    ("mitnehmen", "Zum Mitnehmen, bitte.", "To go, please.", "Dibungkus ya.", "A1", "cafe"),
-    ("fuer_hier", "Für hier, bitte.", "For here, please.", "Makan di sini ya.", "A1", "cafe"),
-    ("karte_zahlen", "Kann ich mit Karte zahlen?", "Can I pay by card?", "Bisa bayar pakai kartu?", "A1", "shop cafe"),
-    ("schau_nur", "Ich schau nur.", "I'm just looking.", "Lihat-lihat aja kok.", "A1", "shop"),
-    ("ich_suche", "Ich suche ___.", "I'm looking for ___.", "Aku lagi nyari ___.", "A1", "directions shop"),
-    ("bahnhof", "Wie komme ich zum Bahnhof?", "How do I get to the station?", "Ke stasiun lewat mana ya?", "A1",
-     "directions transport"),
-    ("geradeaus", "Geradeaus und dann links.", "Straight on, then left.", "Lurus terus belok kiri.", "A1", "directions"),
-    ("ist_das_weit", "Ist das weit?", "Is it far?", "Jauh nggak?", "A1", "directions"),
-    ("bus_uni", "Welcher Bus fährt zur Uni?", "Which bus goes to the uni?", "Bus yang ke kampus yang mana?", "A1",
-     "transport campus"),
-    ("naechster_zug", "Wann fährt der nächste Zug?", "When's the next train?", "Kereta berikutnya jam berapa?", "A1",
-     "transport time"),
-    ("wie_spaet", "Wie spät ist es?", "What time is it?", "Jam berapa sekarang?", "A1", "time"),
-    ("hast_du_zeit", "Hast du Zeit?", "Do you have time?", "Kamu ada waktu?", "A1", "plans"),
-    ("heute_abend", "Hast du heute Abend Zeit?", "Are you free tonight?", "Nanti malam kamu free?", "A1", "plans party"),
-    ("wollen_wir", "Wollen wir ___?", "Shall we ___?", "Gimana kalau kita ___?", "A1", "plans"),
-    ("lass_uns", "Lass uns ___!", "Let's ___!", "Yuk kita ___!", "A1", "plans"),
-    ("bin_dabei", "Ich bin dabei!", "I'm in!", "Aku ikut!", "A1", "agree plans party"),
-    ("wann_treffen", "Wann treffen wir uns?", "When do we meet?", "Kita ketemu jam berapa?", "A1", "plans time"),
-    ("bis_gleich", "Bis gleich!", "See you in a bit!", "Sampai ketemu bentar lagi!", "A1", "greet plans"),
-    ("es_geht", "Es geht.", "So-so.", "Lumayan lah.", "A1", "feelings"),
-    ("freue_mich", "Ich freue mich!", "I'm so happy! / I can't wait!", "Aku seneng banget!", "A1", "feelings"),
-    ("nervoes", "Ich bin nervös.", "I'm nervous.", "Aku deg-degan.", "A1", "feelings campus"),
-    ("kein_stress", "Kein Stress.", "No stress.", "Santai aja.", "A1", "feelings slang"),
-    ("wiederholen", "Kannst du das wiederholen?", "Can you say that again?", "Bisa diulang nggak?", "A1", "help"),
-    ("was_heisst", "Was heißt ___ auf Deutsch?", "How do you say ___ in German?", "___ bahasa Jermannya apa?", "A1", "help"),
-    ("was_bedeutet", "Was bedeutet das?", "What does that mean?", "Itu artinya apa?", "A1", "help"),
-    ("bisschen_deutsch", "Ich spreche nur ein bisschen Deutsch.", "I only speak a little German.",
-     "Aku cuma bisa dikit bahasa Jerman.", "A1", "help smalltalk"),
-    ("helfen", "Kannst du mir helfen?", "Can you help me?", "Bisa bantu aku nggak?", "A1", "help"),
-    ("finde_ich_gut", "Das finde ich gut.", "I like that.", "Aku suka itu.", "A1", "agree"),
-    ("glaube_nicht", "Ich glaube nicht.", "I don't think so.", "Kayaknya nggak deh.", "A1", "disagree"),
-    ("stimmt_nicht", "Das stimmt nicht.", "That's not true.", "Nggak bener tuh.", "A1", "disagree"),
-    ("na_ja", "Na ja ...", "Well ...", "Ya gimana ya ...", "A1", "disagree smalltalk"),
-    ("klingt_gut", "Das klingt gut.", "That sounds good.", "Kedengarannya oke.", "A1", "agree plans"),
-    ("na_klar", "Na klar!", "Of course!", "Ya iyalah!", "A1", "agree"),
-    ("mal_sehen", "Mal sehen.", "We'll see.", "Lihat nanti deh.", "A1", "plans"),
-    ("kalt_heute", "Heute ist es kalt.", "It's cold today.", "Hari ini dingin.", "A1", "weather smalltalk"),
-    ("regnet", "Es regnet schon wieder.", "It's raining again.", "Hujan lagi deh.", "A1", "weather"),
-    ("mir_ist_kalt", "Mir ist kalt.", "I'm cold.", "Aku kedinginan.", "A1", "feelings weather"),
-    ("dein_tag", "Wie war dein Tag?", "How was your day?", "Harimu gimana?", "A1", "smalltalk"),
-    ("wochenende", "Was machst du am Wochenende?", "What are you doing this weekend?", "Weekend ini mau ngapain?", "A1",
-     "plans smalltalk"),
-    ("muss_los", "Ich muss los.", "I have to go.", "Aku cabut dulu ya.", "A1", "greet plans"),
-    ("spaet_dran", "Ich bin spät dran.", "I'm running late.", "Aku telat nih.", "A1", "sorry time"),
-    ("hoersaal", "Wo ist der Hörsaal?", "Where's the lecture hall?", "Ruang kuliahnya di mana?", "A1", "campus directions"),
-    ("vorlesung", "Wann beginnt die Vorlesung?", "When does the lecture start?", "Kuliahnya mulai jam berapa?", "A1",
-     "campus time"),
-    ("stift", "Hast du einen Stift?", "Do you have a pen?", "Ada pulpen nggak?", "A1", "campus help"),
-    ("muss_lernen", "Ich muss noch lernen.", "I still have to study.", "Aku masih harus belajar.", "A1", "campus plans"),
-    ("wg", "Ich wohne in einer WG.", "I live in a shared flat.", "Aku tinggal di WG, kayak kos bareng gitu.", "A1",
-     "home smalltalk"),
-    ("wlan", "Gibt's hier WLAN?", "Is there Wi-Fi here?", "Di sini ada WiFi nggak?", "A1", "cafe home phone"),
-    ("nummer", "Schick mir deine Nummer.", "Send me your number.", "Kirim nomormu ya.", "A1", "phone plans"),
-    ("komme_gleich", "Ich komme gleich.", "I'll be right there.", "Bentar lagi aku dateng.", "A1", "plans"),
-    ("echt_leid", "Es tut mir echt leid.", "I'm really sorry.", "Maaf banget ya.", "A1", "sorry"),
-    ("macht_nichts", "Macht nichts.", "Never mind.", "Nggak apa-apa kok.", "A1", "sorry agree"),
-    ("spass", "Das macht Spaß!", "This is fun!", "Seru banget!", "A1", "feelings party"),
-    ("glueckwunsch", "Herzlichen Glückwunsch!", "Congratulations!", "Selamat ya!", "A1", "feelings party"),
-    ("besserung", "Gute Besserung!", "Get well soon!", "Cepet sembuh ya!", "A1", "feelings"),
-    ("wie_wars", "Wie war's?", "How was it?", "Gimana tadi?", "A1", "smalltalk"),
-    ("zeig_mal", "Zeig mal!", "Show me!", "Coba lihat!", "A1", "slang help"),
-    ("na_alles_klar", "Na, alles klar?", "Hey, all good?", "Gimana, aman?", "A1", "greet slang"),
-    ("krass", "Krass!", "Wow, that's wild!", "Gila!", "A1", "slang feelings"),
-    ("alter", "Alter!", "Dude!", "Bro!", "A1", "slang"),
-    ("hab_vergessen", "Ich hab's vergessen.", "I forgot.", "Aku lupa.", "A2", "sorry"),
-    ("keine_lust", "Ich hab keine Lust.", "I don't feel like it.", "Aku males.", "A2", "feelings slang"),
-    ("lust_auf", "Hast du Lust auf ___?", "Do you feel like ___?", "Mau ___ nggak?", "A2", "plans"),
-    ("recht", "Da hast du recht.", "You're right.", "Iya, kamu bener.", "A2", "agree"),
-    ("anders", "Ich sehe das anders.", "I see it differently.", "Menurutku beda sih.", "A2", "disagree"),
-    ("meinst_du", "Meinst du?", "You think so?", "Masa sih?", "A2", "disagree smalltalk"),
-    ("ehrlich", "Ehrlich gesagt ...", "Honestly ...", "Jujur aja ...", "A2", "smalltalk"),
-    ("verlaufen", "Ich hab mich verlaufen.", "I'm lost.", "Aku nyasar.", "A2", "directions"),
-    ("umsteigen", "Wo muss ich umsteigen?", "Where do I change?", "Aku harus transit di mana?", "A2", "transport"),
-    ("unterwegs", "Ich bin gerade unterwegs.", "I'm on my way.", "Aku lagi di jalan.", "A2", "plans phone transport"),
-    ("kaputt", "Ich bin total kaputt.", "I'm completely worn out.", "Aku capek banget, sumpah.", "A2", "feelings slang"),
-    ("nervt", "Das nervt.", "That's annoying.", "Nyebelin banget.", "A2", "feelings slang"),
-    ("bock", "Hast du Bock?", "You up for it?", "Mau ikut nggak?", "A2", "slang plans"),
-    ("laeuft", "Läuft bei dir!", "You're on a roll!", "Keren lo!", "A2", "slang"),
-    ("wie_laeufts", "Wie läuft's mit ___?", "How's it going with ___?", "___ gimana, lancar?", "A2", "smalltalk"),
-    ("bestanden", "Ich hab die Prüfung bestanden!", "I passed the exam!", "Aku lulus ujian!", "A2", "campus feelings"),
-    ("abgabe", "Wann ist die Abgabe?", "When's the deadline?", "Deadline-nya kapan?", "A2", "campus time"),
-    ("notizen", "Kannst du mir deine Notizen schicken?", "Can you send me your notes?", "Bisa kirimin catatanmu nggak?",
-     "A2", "campus help"),
-    ("kaffee_trinken", "Gehen wir einen Kaffee trinken?", "Shall we grab a coffee?", "Ngopi yuk?", "A2", "cafe plans"),
-    ("lade_ein", "Ich lade dich ein.", "My treat.", "Aku traktir.", "A2", "cafe party"),
-    ("stimmt_so", "Stimmt so.", "Keep the change.", "Kembaliannya ambil aja.", "A2", "cafe"),
-    ("auch_in", "Haben Sie das auch in ___?", "Do you have this in ___ too?", "Ada yang ___ juga nggak?", "A2", "shop"),
-    ("vermisse", "Ich vermisse meine Familie.", "I miss my family.", "Aku kangen keluargaku.", "A2", "feelings smalltalk"),
-    ("kein_ding", "Kein Ding.", "No biggie.", "Santai, bukan apa-apa.", "A2", "slang thanks"),
-    ("geil", "Geil!", "Awesome!", "Mantul!", "A2", "slang"),
-    ("putzen", "Wer ist dran mit Putzen?", "Whose turn is it to clean?", "Giliran siapa bersih-bersih?", "A2", "home"),
-    ("koennten_sie", "Könnten Sie mir bitte helfen?", "Could you help me, please?", "Permisi, bisa bantu saya?", "A2",
-     "help"),
-    ("hat_spass", "Hat Spaß gemacht!", "That was fun!", "Tadi seru banget!", "A2", "feelings party"),
-]
-
-# English: "en" says when to use it (the phrase is English already).
-_EN = [
-    ("hi", "Hey, how's it going?", "a friendly greeting", "Hai, apa kabar?", "A0", "greet smalltalk"),
-    ("nice_meet", "Nice to meet you.", "when you meet someone new", "Senang kenalan.", "A0", "greet"),
-    ("name", "What's your name?", "asking someone's name", "Namamu siapa?", "A0", "greet smalltalk"),
-    ("from", "I'm from Indonesia.", "saying where you come from", "Aku dari Indonesia.", "A0", "smalltalk greet"),
-    ("thanks", "Thanks so much!", "a warm thank you", "Makasih banyak!", "A0", "thanks"),
-    ("no_worries", "No worries.", "it's fine, or you're welcome", "Santai aja.", "A1", "thanks sorry"),
-    ("sorry_late", "Sorry, I'm late.", "apologizing for being late", "Maaf, aku telat.", "A1", "sorry time"),
-    ("excuse_me", "Excuse me.", "getting someone's attention politely", "Permisi.", "A0", "help sorry"),
-    ("say_again", "Could you say that again?", "asking someone to repeat", "Bisa diulang?", "A1", "help"),
-    ("what_mean", "What does ___ mean?", "asking for a meaning", "___ artinya apa?", "A1", "help"),
-    ("help_me", "Can you help me?", "asking for help", "Bisa bantu aku?", "A0", "help"),
-    ("dont_get", "I don't get it.", "you don't understand", "Aku nggak ngerti.", "A1", "help"),
-    ("like", "I'd like ___, please.", "ordering politely", "Aku mau ___ ya.", "A0", "cafe shop mensa"),
-    ("coffee", "Can I get a coffee?", "ordering a coffee", "Kopi satu ya?", "A0", "cafe"),
-    ("how_much", "How much is this?", "asking the price", "Ini berapa?", "A0", "shop cafe"),
-    ("card", "Can I pay by card?", "paying by card", "Bisa bayar pakai kartu?", "A1", "shop cafe"),
-    ("here_go", "For here or to go?", "what staff ask when you order", "Makan sini atau bungkus?", "A1", "cafe"),
-    ("bathroom", "Where's the bathroom?", "asking for the toilet", "Toiletnya di mana?", "A0", "directions"),
-    ("get_to", "How do I get to ___?", "asking the way", "Ke ___ lewat mana?", "A1", "directions transport"),
-    ("far", "Is it far from here?", "asking how far", "Jauh nggak dari sini?", "A1", "directions"),
-    ("straight", "Go straight and turn left.", "giving directions", "Lurus terus belok kiri.", "A1", "directions"),
-    ("lost", "I'm lost.", "you don't know where you are", "Aku nyasar.", "A1", "directions"),
-    ("time", "What time is it?", "asking the time", "Jam berapa sekarang?", "A0", "time"),
-    ("free_tonight", "Are you free tonight?", "inviting someone", "Nanti malam free nggak?", "A1", "plans party"),
-    ("grab_coffee", "Let's grab a coffee.", "a casual invitation", "Ngopi yuk.", "A1", "plans cafe"),
-    ("sounds_good", "Sounds good!", "agreeing to a plan", "Oke, boleh!", "A0", "agree plans"),
-    ("im_in", "I'm in!", "joining a plan", "Aku ikut!", "A1", "agree plans party"),
-    ("next_time", "Maybe next time.", "saying no softly", "Lain kali aja ya.", "A1", "plans disagree"),
-    ("see_later", "See you later!", "saying bye", "Sampai nanti!", "A0", "greet"),
-    ("take_care", "Take care!", "a warm goodbye", "Hati-hati ya!", "A0", "greet"),
-    ("tired", "I'm so tired.", "you need a rest", "Aku capek banget.", "A0", "feelings"),
-    ("starving", "I'm starving.", "you are very hungry", "Aku laper banget.", "A1", "feelings mensa cafe"),
-    ("awesome", "That's awesome!", "something is great", "Keren banget!", "A0", "feelings"),
-    ("too_bad", "That's too bad.", "showing sympathy", "Sayang banget.", "A1", "feelings"),
-    ("nervous", "I'm a bit nervous.", "you feel nervous", "Aku agak deg-degan.", "A1", "feelings campus"),
-    ("agree", "I agree.", "you think the same", "Aku setuju.", "A0", "agree"),
-    ("not_sure", "I'm not sure about that.", "polite doubt", "Aku nggak yakin sih.", "A2", "disagree"),
-    ("fair_enough", "Fair enough.", "accepting a point", "Oke, masuk akal.", "A2", "agree"),
-    ("no_way", "No way!", "surprise or disbelief", "Masa sih!", "A1", "smalltalk slang"),
-    ("study", "What do you study?", "asking someone's major", "Kamu kuliah jurusan apa?", "A1", "campus smalltalk"),
-    ("deadline", "When's the deadline?", "asking when work is due", "Deadline-nya kapan?", "A2", "campus time"),
-    ("notes", "Can you send me the notes?", "asking for class notes", "Bisa kirim catatannya?", "A2", "campus help"),
-    ("weekend", "How was your weekend?", "small talk on a Monday", "Weekend kemarin gimana?", "A1", "smalltalk"),
-    ("freezing", "It's freezing today.", "very cold weather", "Dingin banget hari ini.", "A1", "weather"),
-    ("text_me", "Text me!", "keeping in touch", "Chat aku ya!", "A0", "phone plans"),
-    ("have_to_go", "I have to go.", "leaving", "Aku harus pergi.", "A0", "greet plans"),
-    ("good_luck", "Good luck!", "wishing someone well", "Semoga sukses!", "A0", "feelings campus"),
-    ("congrats", "Congrats!", "celebrating someone", "Selamat ya!", "A0", "feelings party"),
-    ("my_bad", "My bad.", "a casual sorry", "Salahku.", "A2", "sorry slang"),
-    ("never_mind", "Never mind.", "forget it", "Nggak jadi deh.", "A1", "sorry"),
-    ("hang_on", "Hang on a sec.", "wait a moment", "Bentar ya.", "A1", "help slang"),
-    ("whats_up", "What's up?", "a casual hello", "Gimana, ada apa?", "A1", "greet slang"),
-]
-
-GAME_CHUNKS = {lang: [{"id": f"{lang}_{k}", "text": t, "en": en, "id_": idn, "band": b, "tags": tags.split()}
-                      for k, t, en, idn, b, tags in rows]
-               for lang, rows in (("de", _DE), ("en", _EN))}
 
 GAME_BADGES = [
     ("first_sentence", "First sentence", "You wrote a whole sentence yourself."),
@@ -348,6 +106,18 @@ class GameMixin:
                  "B1": "sentences of 8-15 words that may join two ideas", "B2": "natural speed with some idioms",
                  "C1": "like a native speaker, slang allowed"}
     INTERNATIONAL = {"okay", "ok", "super", "hi", "cool", "wifi", "wlan", "bro", "deadline", "party"}
+    # quality gates: the model's mistakes (a wrong answer key, text too hard, a quest done that was not) never reach the
+    # reader; a failed gate means another try, then something safe (counted in meta learn_stats["gates"])
+    SIMILAR = 0.5        # word overlap (Jaccard) of title and goal that makes a quest a repeat
+    RECENT = 10          # quests done, skipped or marked bad that a new one must not repeat
+    BAD_KEEP = 20        # what the reader marked bad (meta learn_bad)
+    BOSS_ASK, BOSS_SHOW, BOSS_TRIES = 5, 3, 2   # questions asked of the model, shown, and generations at most
+    BOSS_COVER, BOSS_SLACK = 0.9, 2             # everyday words in the voicemail, and words over the band's sentences
+    BOSS_TOP = {"A0": 1000, "A1": 1000, "A2": 2000, "B1": 4000}  # the frequency list's top N per band (B2 up: no check)
+    QUOTE_SHARE = 0.8    # how much of the judge's quote must be in the player's message, in order
+    GENERIC = {"say", "ask", "tell", "use", "try", "make", "get", "give", "someone", "something", "player", "character",
+               "scene", "story", "phrase", "word", "words", "german", "english", "indonesian", "deutsch", "small", "short",
+               "simple", "quest", "goal", "speak", "talk"}
 
     def _game_init(self):
         self.game_listeners = []  # fn(chat_id, event) for small celebrations (the widget's game_event)
@@ -407,6 +177,27 @@ class GameMixin:
     def norm(text):
         """Lowercase words separated by single spaces (punctuation and quote marks gone): how phrases are matched."""
         return re.sub(r"\s+", " ", re.sub(r"[^\w\s]", " ", str(text or "").casefold())).strip()
+
+    # ---------- the quality log ----------
+
+    def _gate(self, key, n=1):
+        """Count a decision of a quality gate (shown on the page as the quality line)."""
+        try:
+            Reader.gate(self.store, key, n)
+        except Exception:
+            pass  # bookkeeping never stops the game
+
+    def _remember_bad(self, kind, text):
+        """Something the reader marked as bad (a quest, a boss answer): meta learn_bad, the last 20."""
+        with self.store.lock:
+            rows = [x for x in self.store.meta_get("learn_bad") or [] if isinstance(x, dict)]
+            rows.append({"kind": kind, "text": str(text or "")[:300], "at": round(time.time(), 1)})
+            self.store.meta_set("learn_bad", rows[-self.BAD_KEEP:])
+
+    def quality(self):
+        """{gate: count} of the gates that fired (none: {})."""
+        gates = (self.store.meta_get("learn_stats") or {}).get("gates") or {}
+        return {k: int(v) for k, v in gates.items() if isinstance(v, (int, float)) and v}
 
     # ---------- the reader's level ----------
 
@@ -606,10 +397,17 @@ class GameMixin:
                 return m["content"]
         return ""
 
-    def chunks(self, chat_id, n=6):
+    @staticmethod
+    def _tag_hits(text):
+        """{tag: how many of its scene words the text has} (GAME_TAGS)."""
+        blob = " " + " ".join(set(TXT.words(text))) + " "  # a key matches a whole word, or the start of one of 4+ letters
+        return {tag: sum(1 for k in keys if (" " + k + ("" if len(k) >= 4 else " ")) in blob)
+                for tag, keys in GAME_TAGS.items()}
+
+    def chunks(self, chat_id, n=6, extra=""):
         """Phrases for this scene and the reader's band, no model call: the active quests' phrases first, then those
-        whose tags match the latest messages, near the reader's band, not mastered yet (rotating daily). Each with
-        "uses" and "mastered"."""
+        whose tags match the latest messages (and `extra`, e.g. a quest's goal), near the reader's band, not mastered
+        yet (rotating daily). Each with "uses" and "mastered"."""
         lang = self._game_lang(chat_id)
         kit = GAME_CHUNKS.get(lang) or []
         if not kit:
@@ -618,10 +416,8 @@ class GameMixin:
         uses = self.chunk_uses(lang)
         active = self._quests(chat_id)["active"] if chat_id and self.store.chat(chat_id) else []
         hints = {h for q in active for h in q.get("hint_chunks") or []}
-        words = set(TXT.words(self._scene_text(chat_id) + " " + " ".join(q.get("goal", "") for q in active)))
-        blob = " " + " ".join(words) + " "  # a key matches a whole word, or the start of one when it has 4+ letters
-        tag_hits = {tag: sum(1 for k in keys if (" " + k + ("" if len(k) >= 4 else " ")) in blob)
-                    for tag, keys in GAME_TAGS.items()}
+        tag_hits = self._tag_hits(self._scene_text(chat_id) + " " + " ".join(q.get("goal", "") for q in active) + " "
+                                  + str(extra or ""))
         day = self._today()
         scored = []
         for ch in kit:
@@ -660,7 +456,8 @@ class GameMixin:
     def own_words(cls, text, lang, inserted=()):
         """How many words of `lang` the reader typed themselves in a message: text they inserted from suggestions or
         phrase chips does not count, translations in parentheses do not count, Indonesian never counts. A sentence
-        in `lang` counts its words; elsewhere only known words of `lang` count ("Aku bilang danke")."""
+        in `lang` counts its words; elsewhere only words of `lang` count: the phrase kit's, and any the frequency lists
+        clearly put in `lang` ("Aku bilang danke", "Aku pesan Kaffee")."""
         t = str(text or "")
         for s in inserted or ():
             s = str(s or "").strip()
@@ -682,7 +479,9 @@ class GameMixin:
             for w in TXT.words(seg):
                 if w.isdigit() or w in cls.INTERNATIONAL:
                     continue
-                if (is_lang and (w not in other or w in lex)) or (not is_lang and w in lex and w not in other):
+                if is_lang:
+                    n += w not in other or w in lex
+                elif w not in other and (w in lex or Freq.word_lang(w) == lang):
                     n += 1
         return n
 
@@ -775,21 +574,113 @@ class GameMixin:
         q = ((self.store.chat(chat_id) or {}).get("settings") or {}).get("quests") or {}
         return {"active": [x for x in q.get("active") or [] if isinstance(x, dict)],
                 "done": [x for x in q.get("done") or [] if isinstance(x, dict)],
+                "recent": [x for x in q.get("recent") or [] if isinstance(x, dict)],
                 "next_at": q.get("next_at"), "turns": int(q.get("turns") or 0)}
 
     def _save_quests(self, chat_id, q):
         self.store.chat_settings(chat_id, quests={"active": q["active"][-self.MAX_QUESTS:], "done": q["done"][-30:],
+                                                  "recent": (q.get("recent") or [])[-self.RECENT:],
                                                   "next_at": q.get("next_at"), "turns": int(q.get("turns") or 0)})
 
     def quests(self, chat_id):
-        """{"active": [quest], "done": [quest, newest first, up to 10], "next_at", "turns"}."""
+        """{"active": [quest], "done": [quest, newest first, up to 10], "recent": [skipped or bad: {"title", "goal",
+        "kind", "at"}], "next_at", "turns"}."""
         q = self._quests(chat_id)
         return {**q, "done": list(reversed(q["done"]))[:10]}
 
+    @staticmethod
+    def _clean(text, n):
+        return re.sub(r"\s+", " ", str(text or "")).strip()[:n]
+
+    @classmethod
+    def _quest_words(cls, text):
+        """The words that make a quest what it is (stopwords and language names aside), for spotting repeats."""
+        return {w for w in TXT.words(text) if len(w) > 1 and w not in TXT.ALL_STOP and w not in cls.GENERIC}
+
+    @classmethod
+    def _similar(cls, a, b):
+        wa, wb = cls._quest_words(a), cls._quest_words(b)
+        return bool(wa and wb) and len(wa & wb) / len(wa | wb) >= cls.SIMILAR
+
+    @classmethod
+    def _scene_fit(cls, goal, scene, names=()):
+        """The goal is about this scene: one of its words (3+ letters, not a stopword) is in the scene, or the story
+        character it names is there. True when there is no scene yet or the goal has no such word to look for."""
+        if not str(scene or "").strip():
+            return True
+
+        def stem(w):  # "orders" and "order", "coffees" and "coffee"
+            return w[:5] if len(w) > 5 else w
+        seen = {stem(w) for w in TXT.words(scene)}
+        names = set(names or ())
+        named = [w for w in TXT.words(goal) if w in names]
+        if named:
+            return any(stem(w) in seen for w in named)
+        words = [w for w in TXT.words(goal) if len(w) >= 3 and w not in TXT.ALL_STOP and w not in cls.GENERIC]
+        return not words or any(stem(w) in seen for w in words)
+
+    @staticmethod
+    def _quest_cands(got):
+        """The quests in the model's answer: {"quests": [...]} or one quest object."""
+        if not isinstance(got, dict):
+            return []
+        if isinstance(got.get("quests"), list):
+            return [x for x in got["quests"] if isinstance(x, dict)][:5]
+        return [got] if got.get("title") or got.get("goal") else []
+
+    def _quest_pick(self, chat_id, lang, band, cands, scene, names):
+        """The best of the model's quests that passes the checks (no model call): a title and a goal, not a repeat of
+        an active, recent, skipped or bad quest, about this scene; its phrases are real ones up to the reader's band
+        (more of them is better). Each rejection is counted. The quest's fields, or None."""
+        kit = {ch["id"]: ch for ch in GAME_CHUNKS.get(lang, [])}
+        rb = Reader.order(band)
+        q = self._quests(chat_id)
+        seen = [f"{x.get('title', '')} {x.get('goal', '')}" for x in q["active"] + q["done"][-self.RECENT:]
+                + q["recent"][-self.RECENT:]]
+        best, best_score = None, None
+        for cand in cands:
+            title, goal = self._clean(cand.get("title"), 60), self._clean(cand.get("goal"), 300)
+            if not title or not goal:
+                continue
+            if any(self._similar(f"{title} {goal}", s) for s in seen):
+                self._gate("quest_similar")
+                continue
+            if not self._scene_fit(goal, scene, names):
+                self._gate("quest_off_scene")
+                continue
+            raw = cand.get("hint_chunks") if isinstance(cand.get("hint_chunks"), list) else []
+            hints = [h for h in dict.fromkeys(str(x).strip() for x in raw)
+                     if h in kit and Reader.order(kit[h]["band"]) <= rb][:3]
+            if best_score is None or len(hints) > best_score:
+                best_score = len(hints)
+                best = {"title": title, "goal": goal, "hint_chunks": hints,
+                        "check": self._clean(cand.get("check"), 300) or goal, "reward": self._clean(cand.get("reward"), 300)}
+            seen.append(f"{title} {goal}")  # two alike in one answer: the first stays
+        if best and not best["hint_chunks"] and band in ("A0", "A1"):  # a beginner gets phrases that fit the goal
+            want = {t for t, n in self._tag_hits(best["goal"]).items() if n}
+            best["hint_chunks"] = [ch["id"] for ch in self.chunks(chat_id, 12, extra=best["goal"])
+                                   if want & set(ch["tags"]) and Reader.order(ch["band"]) <= rb][:2]
+        return best
+
+    def _quest_template(self, chat_id, lang, band):
+        """A safe quest when the model gave none that passes: say a phrase of the kit that fits the scene."""
+        rb = Reader.order(band)
+        q = self._quests(chat_id)
+        used = " ".join(x.get("goal", "") for x in q["active"] + q["recent"][-self.RECENT:] + q["done"][-self.RECENT:])
+        label = Lang.LABEL.get(lang, lang)
+        for ch in self.chunks(chat_id, 12):
+            if Reader.order(ch["band"]) > rb or f'"{ch["text"]}"' in used:
+                continue
+            return {"title": "Use a phrase", "goal": f'Say "{ch["text"]}" to someone in this scene.',
+                    "hint_chunks": [ch["id"]], "check": f"The player uses this phrase or something close to it in {label}.",
+                    "reward": "They react warmly and the scene goes on.", "template": True}
+        return None
+
     def quest_new(self, chat_id, stop=None, auto=False):
-        """A small quest for the current scene at the reader's band (one model request, JSON). auto: offered by the
-        story after a reply (background lane; nothing when one is active by then). Returns the quest, or None when the
-        model gave nothing usable or it was cancelled."""
+        """A small quest for the current scene at the reader's band: the model offers three (one request, JSON), the
+        best that passes the checks is taken, else a quest made from a phrase of the kit. auto: offered by the story
+        after a reply (background lane; nothing when one is active by then). Returns the quest, or None when it was
+        cancelled (or no phrase fits either)."""
         stop = stop or self.halt
         chat = self.store.chat(chat_id)
         if not chat or chat["kind"] not in ("rp", "group"):
@@ -806,24 +697,25 @@ class GameMixin:
         label = Lang.LABEL.get(lang, lang)
         rd = self.reader(lang)
         kit = self.chunks(chat_id, 12)
-        scene = self._last_reply(chat_id)[-1500:] or "(the story is just starting)"
+        scene = self._last_reply(chat_id)[-1500:]
+        recent = [x.get("title") for x in q["active"] + q["done"][-self.RECENT:] + q["recent"][-self.RECENT:]
+                  if x.get("title")]
+        avoid = ("Not one of these (the player had them lately): " + "; ".join(dict.fromkeys(recent)) + "\n") \
+            if recent else ""
         prompt = GAME_QUEST.format(lang=label, band=rd["band"], size=self.QUEST_SIZE.get(rd["band"], "a few sentences"),
-                                   scene=scene, kit="\n".join(f"{ch['id']}: {ch['text']} = {ch['en']}" for ch in kit) or "-")
+                                   scene=scene or "(the story is just starting)", avoid=avoid,
+                                   kit="\n".join(f"{ch['id']}: {ch['text']} = {ch['en']}" for ch in kit) or "-")
         with LLM_CLIENT.lane(LLM.BACKGROUND if auto else LLM.ASKED):
-            got = self._ask_json(c, prompt, 700, stop, temperature=0.7)
+            got = self._ask_json(c, prompt, 1400, stop, temperature=0.7)
         if self.dead or stop.is_set():
             return None
-        title = re.sub(r"\s+", " ", str(got.get("title") or "")).strip()[:60]
-        goal = re.sub(r"\s+", " ", str(got.get("goal") or "")).strip()[:300]
-        if not title or not goal:
-            return None
-        ids = {ch["id"] for ch in GAME_CHUNKS.get(lang, [])}
-        hints = [str(h).strip() for h in (got.get("hint_chunks") or []) if str(h).strip() in ids] \
-            if isinstance(got.get("hint_chunks"), list) else []
-        quest = {"id": "q" + secrets.token_hex(4), "lang": lang, "title": title, "goal": goal,
-                 "hint_chunks": list(dict.fromkeys(hints))[:3],
-                 "check": re.sub(r"\s+", " ", str(got.get("check") or "")).strip()[:300] or goal,
-                 "reward": re.sub(r"\s+", " ", str(got.get("reward") or "")).strip()[:300],
+        fields = self._quest_pick(chat_id, lang, rd["band"], self._quest_cands(got), scene, Reader.names(c["cards"]))
+        if not fields:
+            fields = self._quest_template(chat_id, lang, rd["band"])
+            if not fields:
+                return None
+            self._gate("quest_template")
+        quest = {"id": "q" + secrets.token_hex(4), "lang": lang, **fields,
                  "xp": self.QUEST_XP, "created": round(time.time(), 1), "turn": chat.get("head_id"), "done_at": None}
         with self.store.lock:  # read again: a quest may have started meanwhile
             q = self._quests(chat_id)
@@ -835,19 +727,53 @@ class GameMixin:
         self._event(chat_id, {"type": "quest_new", "quest": quest})
         return quest
 
-    def quest_skip(self, chat_id, qid):
-        """Drop an active quest, no penalty. The next one comes after a few turns. Returns quests()."""
+    def _drop_quest(self, chat_id, qid, kind):
+        """An active quest out, remembered as skipped or bad (a new quest must not repeat it). Returns it."""
         with self.store.lock:
             q = self._quests(chat_id)
-            if not any(x.get("id") == qid for x in q["active"]):
+            quest = next((x for x in q["active"] if x.get("id") == qid), None)
+            if not quest:
                 raise self.Error("That quest is no longer there.")
             q["active"] = [x for x in q["active"] if x.get("id") != qid]
             q["turns"] = 0
+            q["recent"].append({"title": quest.get("title", ""), "goal": quest.get("goal", ""), "kind": kind,
+                                "at": round(time.time(), 1)})
             self._save_quests(chat_id, q)
+        return quest
+
+    def quest_skip(self, chat_id, qid):
+        """Drop an active quest, no penalty. The next one comes after a few turns. Returns quests()."""
+        self._drop_quest(chat_id, qid, "skip")
         return self.quests(chat_id)
 
+    def quest_bad(self, chat_id, qid, stop=None):
+        """The reader says a quest is bad (it makes no sense, does not fit): dropped like a skip, remembered (meta
+        learn_bad), and a new one made at once (the reader's lane). {"quests": quests(), "quest": the new one, or None
+        when cancelled}."""
+        quest = self._drop_quest(chat_id, qid, "bad")
+        self._gate("quest_bad")
+        self._remember_bad("quest", f"{quest.get('title', '')}: {quest.get('goal', '')}")
+        with LLM_CLIENT.lane(LLM.ASKED):
+            new = self.quest_new(chat_id, stop=stop)
+        return {"quests": self.quests(chat_id), "quest": new}
+
+    def _quote_ok(self, quote, text, lang):
+        """The judge's quote is really in the player's message: at least 80% of its words there, in order (case,
+        punctuation and spacing aside), and it holds a word of the language."""
+        qt, mt = self.norm(quote).split(), self.norm(text).split()
+        if not qt or not mt:
+            return False
+        prev = [0] * (len(mt) + 1)  # the longest common subsequence of the two word lists
+        for a in qt:
+            cur = [0]
+            for j, b in enumerate(mt):
+                cur.append(prev[j] + 1 if a == b else max(prev[j + 1], cur[j]))
+            prev = cur
+        return prev[-1] >= self.QUOTE_SHARE * len(qt) and self.own_words(quote, lang) > 0
+
     def quest_judge(self, chat_id, uid, stop=None):
-        """Did this player message complete active quests? One request for all of them. Done quests give XP, a
+        """Did this player message complete active quests? One request for all of them. A quest counts only with
+        evidence: the judge quotes the words that do it, and the quote must be in the message. Done quests give XP, a
         quest_done event, and their reward goes into the next turn's note. {"done": [ids], "why": {id: str}}, or None
         when cancelled. No request when the message has no word of the quests' language."""
         stop = stop or self.halt
@@ -866,16 +792,23 @@ class GameMixin:
                                    scene=self._last_reply(chat_id, before=uid)[-1200:] or "-",
                                    quests="\n".join(f"- id {x['id']}: {x['goal']} Counts when: {x.get('check') or x['goal']}"
                                                     for x in active))
-        got = self._ask_json(self._ctx(chat_id), prompt, 400, stop, temperature=0.2)
+        got = self._ask_json(self._ctx(chat_id), prompt, 500, stop, temperature=0.2)
         if self.dead or stop.is_set():
             return None
         ids = {x["id"] for x in active}
         done = [str(i) for i in (got.get("done") or []) if str(i) in ids] if isinstance(got.get("done"), list) else []
-        why_raw = got.get("why") if isinstance(got.get("why"), dict) else {}
-        why = {i: re.sub(r"\s+", " ", str(why_raw.get(i) or "")).strip()[:200] for i in done}
+        quotes = got.get("quote") if isinstance(got.get("quote"), dict) else {}
+        kept = []
         for i in dict.fromkeys(done):
+            if self._quote_ok(str(quotes.get(i) or ""), typed, lang):
+                kept.append(i)
+            else:
+                self._gate("judge_no_quote")
+        why_raw = got.get("why") if isinstance(got.get("why"), dict) else {}
+        why = {i: re.sub(r"\s+", " ", str(why_raw.get(i) or "")).strip()[:200] for i in kept}
+        for i in kept:
             self._quest_done(chat_id, i, why.get(i, ""), uid)
-        return {"done": list(dict.fromkeys(done)), "why": why}
+        return {"done": kept, "why": why}
 
     def _quest_done(self, chat_id, qid, why, uid):
         with self.store.lock:
@@ -940,9 +873,23 @@ class GameMixin:
             return False
         return bool(self.store.one("SELECT id FROM vocab WHERE kind = 'word' AND rarity = '' LIMIT 1"))
 
+    def _rarity_merge(self, term, lang, model):
+        """A card's rarity from the model's word and the frequency list: the model's "epic" (idioms, slang, particles:
+        no list knows those) wins; else the list's "common" or "uncommon"; else the model's word; else "rare" when the
+        list is sure the word is beyond the 2000 most common; else "". A list decision is counted (rarity_list)."""
+        model = model if model in self.RARITIES else ""
+        if model == "epic":
+            return model
+        listed, sure = Freq.rarity(term, lang)
+        out = listed if listed in ("common", "uncommon") else model or ("rare" if sure else "")
+        if out != model:
+            self._gate("rarity_list")
+        return out
+
     def fill_rarity(self, stop=None, limit=20):
-        """Rarity for old word cards that have none (background, one request for up to `limit` cards of one language).
-        A card the model leaves out twice is given up. Returns how many got one."""
+        """Rarity for old word cards that have none (background, one request for up to `limit` cards of one language:
+        epic needs the model), merged with the frequency list (_rarity_merge). A card that still has none after two
+        tries is given up. Returns how many got one."""
         stop = stop or self.halt
         rows = [r for r in self.store.q("SELECT id, term, lang FROM vocab WHERE kind = 'word' AND rarity = '' "
                                         "ORDER BY id DESC LIMIT 200") if self._rarity_tries.get(r["id"], 0) < 2]
@@ -960,7 +907,7 @@ class GameMixin:
             it = next((x for x in items if str(x.get("n")) == str(k + 1)), None)
             if it is None and len(items) == len(rows):
                 it = items[k]
-            rar = str((it or {}).get("rarity") or "").strip().lower()
+            rar = self._rarity_merge(r["term"], lang, str((it or {}).get("rarity") or "").strip().lower())
             if rar in self.RARITIES:
                 self.store.x("UPDATE vocab SET rarity = ? WHERE id = ? AND rarity = ''", (rar, r["id"]))
                 n += 1
@@ -1017,9 +964,77 @@ class GameMixin:
             here = []
         return (here or chars)[0]["name"]
 
+    @classmethod
+    def _boss_words(cls, band):
+        """Most words in a sentence of the voicemail at this band (BOSS_SIZE "a-b words", with slack), or None."""
+        m = re.search(r"(\d+)-(\d+) words", cls.BOSS_SIZE.get(band, ""))
+        return int(m.group(2)) + cls.BOSS_SLACK if m else None
+
+    def _boss_level(self, data, lang, step, names=()):
+        """The checks of a voicemail that need no model: in the language, sentences no longer than the band's (two
+        words of slack), 90% of its words among the band's most common ones (names and the phrase kit aside), an English
+        version. What is wrong, as rules for the next try ([] when it passes)."""
+        why = []
+        text = data["text"]
+        if TXT.lang_of(text) != lang:
+            why.append(f"the message only in {Lang.LABEL.get(lang, lang)}")
+        most = self._boss_words(step)
+        if most and max((len(Freq.tokens(s)) for s in TXT.sentences(text)), default=0) > most:
+            why.append(f"sentences of at most {most - self.BOSS_SLACK} words")
+        top = self.BOSS_TOP.get(step)
+        if top and Freq.coverage(text, lang, top, skip=names, known=Reader.known(lang, step)) < self.BOSS_COVER:
+            why.append("only the most common everyday words")
+        if not data.get("en"):
+            why.append('"en": the message in English')
+        return why
+
+    @staticmethod
+    def _boss_qtext(qs):
+        return "\n".join(f"{i + 1}. {q['q']}\n" + "\n".join(f"   {j}) {o}" for j, o in enumerate(q["options"]))
+                         for i, q in enumerate(qs))
+
+    def _boss_answers(self, c, prompt, n, stop):
+        """The model's pick per question ([index or None] * n; temperature 0), or None when cancelled."""
+        got = self._ask_json(c, prompt, 200 + 20 * n, stop, temperature=0)
+        if self.dead or stop.is_set():
+            return None
+        raw = got.get("answers") if isinstance(got.get("answers"), list) else []
+        out = []
+        for i in range(n):
+            try:
+                a = int(raw[i])
+            except (IndexError, TypeError, ValueError):
+                a = None
+            out.append(a if a is not None and 0 <= a < 4 else None)
+        return out
+
+    def _boss_verify(self, c, data, lang, stop):
+        """Two more requests check the questions. With the voicemail but not the key (the blind solve): a question
+        answered otherwise has a wrong key or is unclear, and is dropped. Without the voicemail (the guess check): one
+        answered right anyway is guessable, used only to fill up. The questions to show (up to 3, in their order), or
+        None when cancelled."""
+        qs = data["questions"]
+        solved = self._boss_answers(c, GAME_BOSS_SOLVE.format(lang=Lang.LABEL.get(lang, lang), text=data["text"],
+                                                              questions=self._boss_qtext(qs)), len(qs), stop)
+        if solved is None:
+            return None
+        self._gate("boss_wrong_key", sum(1 for q, a in zip(qs, solved) if a is not None and a != q["answer"]))
+        kept = [q for q, a in zip(qs, solved) if a == q["answer"]]
+        if len(kept) < self.BOSS_SHOW:
+            return kept
+        guessed = self._boss_answers(c, GAME_BOSS_GUESS.format(questions=self._boss_qtext(kept)), len(kept), stop)
+        if guessed is None:
+            return None
+        easy = [a == q["answer"] for q, a in zip(kept, guessed)]
+        self._gate("boss_guessable", sum(easy))
+        pick = sorted(range(len(kept)), key=lambda i: easy[i])[:self.BOSS_SHOW]  # stable: the hard ones first
+        return [kept[i] for i in sorted(pick)]
+
     def boss(self, chat_id, stop=None, force=False):
         """A short voicemail from a character of the story, one step above the reader's band, with 3 questions and a
-        reply to write. The answers are checked by boss_check. None when the model gave nothing usable."""
+        reply to write (boss_check scores it). The model writes 5 questions; the voicemail must pass the checks that
+        need no model (_boss_level), then a blind solve and a guess check (_boss_verify) keep 3 sound questions.
+        Otherwise it is written again (two tries at most), then a friendly error. None when cancelled."""
         stop = stop or self.halt
         sid = self._story_chat(chat_id)
         if not sid:
@@ -1032,21 +1047,37 @@ class GameMixin:
         rd = self.reader(lang)
         step = rd["next_band"] or rd["band"]
         who = self._boss_from(sid, c)
-        prompt = GAME_BOSS.format(who=who, lang=label, band=rd["band"], step=step,
-                                  size=self.BOSS_SIZE.get(step, "sentences of 3-6 words"),
-                                  scene=self._last_reply(sid)[-1200:] or "(the story is just starting)")
-        data = None
+        names = Reader.names(c["cards"])
+        base = GAME_BOSS.format(who=who, lang=label, band=rd["band"], step=step,
+                                size=self.BOSS_SIZE.get(step, "sentences of 3-6 words"),
+                                scene=self._last_reply(sid)[-1200:] or "(the story is just starting)")
+        data, why = None, []
         with LLM_CLIENT.lane(LLM.ASKED):
-            for attempt in range(2):
-                got = self._ask_json(c, prompt + ("" if not attempt else "\nExactly 3 questions, 4 options each."),
-                                     1500, stop, temperature=0.7)
+            for attempt in range(self.BOSS_TRIES):
+                prompt = base if not attempt else (base + "\nThe last try did not work. " + (
+                    "Keep to this: " + "; ".join(why) + ". " if why else "")
+                    + f"Exactly {self.BOSS_ASK} questions, 4 different options each.")
+                got = self._ask_json(c, prompt, 2000, stop, temperature=0.7)
                 if self.dead or stop.is_set():
                     return None
-                data = self._boss_parse(got)
-                if data:
+                data, why = self._boss_parse(got), []
+                if not data:
+                    continue
+                self._gate("boss_options", data.pop("dropped", 0))
+                why = self._boss_level(data, lang, step, names)
+                if why:
+                    self._gate("boss_level")
+                    continue
+                qs = self._boss_verify(c, data, lang, stop)
+                if qs is None:
+                    return None
+                if len(qs) >= self.BOSS_SHOW:
+                    data["questions"] = qs
                     break
-        if not data:
-            return None
+                why = ["questions the message answers clearly, each with exactly one right option"]
+            else:
+                self._gate("boss_failed")
+                raise self.Error("The boss could not be made well this time. Try again in a minute.")
         boss = {"id": "b" + secrets.token_hex(4), "lang": lang, "kind": "voicemail", "from": who, **data}
         with self.store.lock:
             open_ = self.store.meta_get("learn_boss_open") or {}
@@ -1055,12 +1086,14 @@ class GameMixin:
             self.store.meta_set("learn_boss_open", {k: open_[k] for k in keep})
         return boss
 
-    @staticmethod
-    def _boss_parse(got):
+    @classmethod
+    def _boss_parse(cls, got):
+        """The voicemail in the model's answer with 3-5 sound questions (4 different options, a key in range; options
+        shuffled), "dropped": how many had repeated options. None when it is not usable."""
         text = re.sub(r"\s+", " ", str(got.get("text") or "")).strip()
         if not text:
             return None
-        questions = []
+        questions, dropped = [], 0
         for x in got.get("questions") or [] if isinstance(got.get("questions"), list) else []:
             if not isinstance(x, dict):
                 continue
@@ -1073,20 +1106,49 @@ class GameMixin:
             q = re.sub(r"\s+", " ", str(x.get("q") or "")).strip()
             if not q or len(opts) != 4 or not all(opts) or not 0 <= ans < 4:
                 continue
+            if len({cls.norm(o) for o in opts}) < 4:
+                dropped += 1
+                continue
             order = list(range(4))
             random.shuffle(order)  # the model tends to put the right one first
             questions.append({"q": q, "options": [opts[i] for i in order], "answer": order.index(ans)})
-        if len(questions) < 3:
+        if len(questions) < cls.BOSS_SHOW:
             return None
-        return {"text": text, "en": re.sub(r"\s+", " ", str(got.get("en") or "")).strip(), "questions": questions[:3],
+        return {"text": text, "en": re.sub(r"\s+", " ", str(got.get("en") or "")).strip(),
+                "questions": questions[:cls.BOSS_ASK], "dropped": dropped,
                 "reply_prompt": re.sub(r"\s+", " ", str(got.get("reply_prompt") or "")).strip()
                 or "Answer in a few words (a short phrase is fine)."}
+
+    def _boss_pass(self, cid, lang, score, nxt):
+        """What passing a boss does: the next one in a week, +5 and at least the start of the next band (`nxt`, the band
+        above the one the reader had at the boss), the boss_passed event and its badge."""
+        with self.store.lock:
+            data = self.store.meta_get("learn_boss") or {}
+            row = dict(data.get(lang) or {})
+            row.update(last=round(time.time(), 1), retry_at=None)
+            data[lang] = row
+            self.store.meta_set("learn_boss", data)
+        self._gain(cid, lang, self.BOSS_XP, "boss", floor=Reader.start_of(nxt) if nxt else None)
+        with self.store.lock:  # the boss's own points do not count toward the next one
+            data = self.store.meta_get("learn_boss") or {}
+            data.setdefault(lang, {})["points_at_last"] = self._earned(lang)
+            self.store.meta_set("learn_boss", data)
+        self._event(cid, {"type": "boss_passed", "lang": lang, "score": score, "band": self.reader(lang)["band"]})
+        self._badge(cid, "first_boss")
+
+    def _boss_done_set(self, boss_id, record):
+        """A finished boss (meta learn_boss_done, the last 3): what boss_dispute needs."""
+        with self.store.lock:
+            done = {k: v for k, v in (self.store.meta_get("learn_boss_done") or {}).items() if isinstance(v, dict)}
+            done[str(boss_id)] = record
+            keep = sorted(done, key=lambda k: done[k].get("at") or 0)[-3:]
+            self.store.meta_set("learn_boss_done", {k: done[k] for k in keep})
 
     def boss_check(self, boss_id, answers, reply="", chat_id=None, stop=None):
         """Score a boss: the questions here (70 points), the reply through the correction (30: right 30, an attempt
         in the language 20, anything else 5). {"score", "passed" (70 or more), "right": [bool], "reply_fix": the
         correction shape or None, "band_before", "band_after"}. Passed: +5 and at least the next band; failed: no
-        penalty, ready again in 2 days. None when cancelled."""
+        penalty, ready again in 2 days. The result is kept for boss_dispute. None when cancelled."""
         stop = stop or self.halt
         b = (self.store.meta_get("learn_boss_open") or {}).get(str(boss_id))
         if not b:
@@ -1094,12 +1156,14 @@ class GameMixin:
         lang = b["lang"]
         qs = b["questions"]
         answers = list(answers or [])
-        right = []
+        right, picked = [], []
         for i, q in enumerate(qs):
             try:
-                right.append(int(answers[i]) == int(q["answer"]))
+                a = int(answers[i])
             except (IndexError, TypeError, ValueError):
-                right.append(False)
+                a = -1
+            picked.append(a)
+            right.append(a == int(q["answer"]))
         reply = str(reply or "").strip()[:500]
         fix, pts = None, 0.0
         if reply:
@@ -1121,26 +1185,61 @@ class GameMixin:
             self.store.meta_set("learn_boss_open", open_)
             data = self.store.meta_get("learn_boss") or {}
             row = dict(data.get(lang) or {})
-            row["history"] = ((row.get("history") or []) + [{"at": round(time.time(), 1), "score": score,
-                                                             "passed": passed}])[-20:]
-            if passed:
-                row.update(last=round(time.time(), 1), retry_at=None)
-            else:
+            row["history"] = ((row.get("history") or []) + [{"id": str(boss_id), "at": round(time.time(), 1),
+                                                             "score": score, "passed": passed}])[-20:]
+            if not passed:
                 row["retry_at"] = round(time.time() + self.BOSS_RETRY_DAYS * 86400, 1)
             data[lang] = row
             self.store.meta_set("learn_boss", data)
         if passed:
-            nxt = before["next_band"]
-            self._gain(cid, lang, self.BOSS_XP, "boss", floor=Reader.start_of(nxt) if nxt else None)
-            with self.store.lock:  # the boss's own points do not count toward the next one
-                data = self.store.meta_get("learn_boss") or {}
-                data.setdefault(lang, {})["points_at_last"] = self._earned(lang)
-                self.store.meta_set("learn_boss", data)
-            after = self.reader(lang)
-            self._event(cid, {"type": "boss_passed", "lang": lang, "score": score, "band": after["band"]})
-            self._badge(cid, "first_boss")
-        return {"score": score, "passed": passed, "right": right, "reply_fix": fix, "band_before": before["band"],
-                "band_after": self.reader(lang)["band"]}
+            self._boss_pass(cid, lang, score, before["next_band"])
+        res = {"score": score, "passed": passed, "right": right, "reply_fix": fix, "band_before": before["band"],
+               "band_after": self.reader(lang)["band"]}
+        self._boss_done_set(boss_id, {**res, "lang": lang, "questions": qs, "answers": picked, "reply_pts": pts,
+                                      "next_before": before["next_band"], "chat_id": cid, "disputed": [],
+                                      "at": round(time.time(), 3)})
+        return res
+
+    def boss_dispute(self, boss_id, qi, chat_id=None):
+        """The reader says an answer marked wrong is right ("This answer is right"): it counts as right (once per
+        question), the boss is scored again, and when that passes it, it does what passing does in boss_check. The
+        result in boss_check's shape plus "disputed": [question indexes]. For the last 3 finished bosses."""
+        try:
+            qi = int(qi)
+        except (TypeError, ValueError):
+            raise self.Error("That question is not in this boss.")
+        with self.store.lock:
+            r = (self.store.meta_get("learn_boss_done") or {}).get(str(boss_id))
+            if not isinstance(r, dict):
+                raise self.Error("That boss result is no longer there.")
+            right = [bool(x) for x in r.get("right") or []]
+            if not 0 <= qi < len(right):
+                raise self.Error("That question is not in this boss.")
+            if right[qi]:
+                raise self.Error("That answer counts as right already.")
+            right[qi] = True
+            was = bool(r.get("passed"))
+            score = int(round(70.0 * sum(right) / max(1, len(right)) + float(r.get("reply_pts") or 0)))
+            r = {**r, "right": right, "score": score, "passed": was or score >= self.BOSS_PASS,
+                 "disputed": list(r.get("disputed") or []) + [qi]}
+            self._boss_done_set(boss_id, r)  # the store's lock is re-entrant
+            data = self.store.meta_get("learn_boss") or {}
+            for h in (data.get(r["lang"]) or {}).get("history") or []:
+                if isinstance(h, dict) and h.get("id") == str(boss_id):
+                    h.update(score=score, passed=r["passed"], disputed=True)
+            self.store.meta_set("learn_boss", data)
+        lang, cid = r["lang"], chat_id or r.get("chat_id")
+        self._gate("boss_dispute")
+        q = (r.get("questions") or [])[qi] if qi < len(r.get("questions") or []) else {}
+        a = (r.get("answers") or [])[qi] if qi < len(r.get("answers") or []) else -1
+        opts = q.get("options") or []
+        self._remember_bad("boss_answer", f"{q.get('q', '')} {opts[a] if 0 <= a < len(opts) else ''}".strip())
+        if r["passed"] and not was:
+            self._boss_pass(cid, lang, score, r.get("next_before"))
+            r = {**r, "band_after": self.reader(lang)["band"]}
+            self._boss_done_set(boss_id, r)
+        return {"score": r["score"], "passed": r["passed"], "right": r["right"], "reply_fix": r.get("reply_fix"),
+                "band_before": r.get("band_before"), "band_after": r.get("band_after"), "disputed": r["disputed"]}
 
     # ---------- badges and the whole picture ----------
 
@@ -1165,7 +1264,8 @@ class GameMixin:
 
     def game_state(self, chat_id):
         """The page's game panel: {"chat_id", "on", "lang", "reader", "quests", "chunks", "boss": {"ready", "next_at",
-        ...}, "badges", "daily": {"done_today", "due"}, "collection": {"total", "mastered"}}."""
+        ...}, "badges", "daily": {"done_today", "due"}, "collection": {"total", "mastered"}, "quality": {gate: count}
+        (what the quality gates caught), "bad": [{"kind", "text", "at"}] (what the reader marked bad, the last 20)}."""
         chat = self.store.chat(chat_id) if chat_id else None
         c = self.prompt.ctx(chat_id) if chat else None
         on = bool(c) and Reader.game_on(c)
@@ -1173,7 +1273,9 @@ class GameMixin:
         col = self.collection(lang)
         due = len(self.daily(chat_id)["cards"])
         return {"chat_id": chat_id, "on": on, "lang": lang, "reader": self.reader(lang),
-                "quests": self.quests(chat_id) if chat else {"active": [], "done": [], "next_at": None, "turns": 0},
+                "quests": self.quests(chat_id) if chat else {"active": [], "done": [], "recent": [], "next_at": None,
+                                                             "turns": 0},
                 "chunks": self.chunks(chat_id) if on else [], "boss": self.boss_status(lang), "badges": self.badges(),
                 "daily": {"done_today": self._daily_done_today(), "due": due},
-                "collection": {"total": col["total"], "mastered": col["mastered"]}}
+                "collection": {"total": col["total"], "mastered": col["mastered"]}, "quality": self.quality(),
+                "bad": [x for x in self.store.meta_get("learn_bad") or [] if isinstance(x, dict)][-self.BAD_KEEP:]}

@@ -328,11 +328,31 @@ class TXT:
 
     @staticmethod
     def lang_of(text):
-        """The language with the most stopwords in the text ('' when none is seen)."""
+        """The language with the most stopwords in the text. When no stopword is seen, or two languages tie, each word
+        votes for the language whose frequency list clearly has it (Freq.word_lang), so a short line like "Kaffee
+        bitte!" is found too. '' when neither decides."""
         w = TXT.words(text)
         counts = {lang: sum(1 for x in w if x in stop) for lang, stop in TXT.STOP.items()}
         best = max(counts, key=counts.get) if w else ""
-        return best if counts.get(best) else ""
+        top = counts.get(best) or 0
+        tied = [lang for lang, n in counts.items() if n == top]
+        if w and (not top or len(tied) > 1):
+            votes = {}
+            for x in w:
+                lang = Freq.word_lang(x)
+                if lang and (not top or lang in tied):
+                    votes[lang] = votes.get(lang, 0) + 1
+            if votes:
+                most = max(votes.values())
+                won = [lang for lang, n in votes.items() if n == most]
+                if len(won) == 1:
+                    return won[0]
+        return best if top else ""
+
+    @staticmethod
+    def lines_in(text, lang):
+        """The quoted lines in `lang`, as written inside their quotes."""
+        return [m.group(1) for m in TXT.QUOTE.finditer(text or "") if TXT.lang_of(m.group(1)) == lang]
 
     @staticmethod
     def dialogue_lines(text, lang):

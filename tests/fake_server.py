@@ -9,7 +9,10 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-STATE = {"max_len": 200_000, "log": [], "script": [], "fail_next": False}
+STATE = {"max_len": 200_000, "log": [], "script": [], "fail_next": False,
+         # answers chosen by what the last message says, before the script: [{"has": text, "reply": {...} or
+         # fn(last message text) -> {...}, "times": n (None: every time)}]; the first rule that matches answers
+         "match": []}
 
 NARRATION = "\n\n".join(
     f"Paragraf {i} dimulai ketika Lotte membuka jendela dan udara dingin masuk ke kamar. "
@@ -43,8 +46,23 @@ def _last_text(messages):
     return c or ""
 
 
+def _matched(text):
+    for rule in list(STATE["match"]):
+        if rule["has"] in text:
+            if rule.get("times") is not None:
+                rule["times"] -= 1
+                if rule["times"] <= 0:
+                    STATE["match"].remove(rule)
+            r = rule["reply"]
+            return r(text) if callable(r) else r
+    return None
+
+
 def _reply(body):
     msgs = body["messages"]
+    hit = _matched(_last_text(msgs)) if STATE["match"] else None
+    if hit is not None:
+        return hit
     if STATE["script"]:
         return STATE["script"].pop(0)
     text = _last_text(msgs)

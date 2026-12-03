@@ -889,9 +889,9 @@ class Learner(GameMixin):
                     head = lemma.split()[-1].lower()
                     ex = next((s for s in part if head[:4] in s.lower()), part[0])
                 if len(words) < self.MAX_WORDS and lemma.lower() not in {x["lemma"].lower() for x in words}:
-                    rarity = str(w.get("rarity") or "").strip().lower()
+                    rarity = self._rarity_merge(lemma, "de", str(w.get("rarity") or "").strip().lower())
                     words.append({"lemma": lemma, "en": str(w.get("en") or "").strip(), "id": str(w.get("id") or "").strip(),
-                                  "example": ex, "rarity": rarity if rarity in self.RARITIES else ""})
+                                  "example": ex, "rarity": rarity})
         if not made:
             return None
         for s, data in made.items():
@@ -916,17 +916,25 @@ class Learner(GameMixin):
             id_ += [{"text": x["text"], "chunk": x["chunk"] + off} for x in d["id"]]
         return {"text": text, "chunks": chunks, "en": en, "id": id_}
 
+    HARD_ZIPF = 4.5  # an English word this common (or a phrase whose rarest word is) is no C1 word for a B1 reader
+
     def _hard_words(self, c, text, stop):
-        """[{"word", "id"}] of the C1+ English words in the text, or None when the answer was unusable."""
+        """[{"word", "id"}] of the C1+ English words in the text, or None when the answer was unusable. A word the
+        frequency list knows as common is dropped (the model marks some everyday words)."""
         got = self._ask_json(c, LEARN_HARD.format(n=8, text=text[:6000], id_style=LEARN_ID_STYLE), 1200, stop,
                              temperature=0.3)
         if not isinstance(got.get("hard"), list):
             return None
-        low, out = text.lower(), []
+        low, out, dropped = text.lower(), [], 0
         for x in got["hard"]:
             if not isinstance(x, dict):
                 continue
             w, mean = re.sub(r"\s+", " ", str(x.get("word") or "")).strip(), str(x.get("id") or "").strip()
             if w and mean and w.lower() in low and w.lower() not in {y["word"].lower() for y in out}:
+                toks = Freq.tokens(w)
+                if toks and min(Freq.zipf(t, "en") for t in toks) >= self.HARD_ZIPF:
+                    dropped += 1
+                    continue
                 out.append({"word": w, "id": mean})
+        Reader.gate(self.store, "hard_word_dropped", dropped)
         return out[:8]

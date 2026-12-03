@@ -7,7 +7,7 @@ import time
 import pytest
 
 from conftest import wait_idle
-from test_game import BOSS, GAME_KEYS, QUEST
+from test_game import BOSS, GAME_KEYS, QUEST, _reply, boss_rules
 from test_lang import _german_story
 
 
@@ -22,6 +22,7 @@ def _fresh(nb, fake):
     clean()
     yield
     fake["script"].clear()
+    fake["match"].clear()
     fake["fail_next"] = False
     clean()
 
@@ -127,6 +128,7 @@ def test_quest_and_boss_answer_from_the_reader_lane(app, engine, nb, fake, learn
     for name in ("quest_new", "boss", "boss_check"):
         real = getattr(learner, name)
         monkeypatch.setattr(learner, name, (lambda real: lambda *a, **k: (seen.append(LLM_CLIENT.priority()), real(*a, **k))[1])(real))
+    _reply(nb, chat, "Frau Weber stands at the café counter and orders. The barista looks at you.")
     _answer(fake, QUEST)
     a = _run(app, auxes, "quest_new", 11, "quest")
     q = a["data"]
@@ -135,15 +137,16 @@ def test_quest_and_boss_answer_from_the_reader_lane(app, engine, nb, fake, learn
     assert any(x["kind"] == "game_event" and x["data"]["type"] == "quest_new" and x["chat_id"] == chat for x in auxes)
     assert any(x["kind"] == "game" and [y["id"] for y in x["data"]["quests"]["active"]] == [q["id"]] for x in auxes)
     _answer(fake, {"oops": 1})
-    a = _run(app, auxes, "quest_new", 12, "quest")
-    assert a["data"] == {"error": "Couldn't think of a quest. Try again."} and a["chat_id"] == chat
+    a = _run(app, auxes, "quest_new", 12, "quest")  # unusable: a quest made from a phrase of the kit instead
+    assert a["data"]["template"] and a["data"]["title"] == "Use a phrase" and a["chat_id"] == chat
     a = _run(app, auxes, "quest_skip", 13, "game", qid=q["id"])
-    assert a["data"]["quests"]["active"] == []
+    assert [x["title"] for x in a["data"]["quests"]["active"]] == ["Use a phrase"]
     # the boss: not ready yet, then ready after five points
     a = _run(app, auxes, "boss", 14)
     assert "isn't ready" in a["data"]["error"]
     learner._gain(chat, "de", 5, "test")
     _answer(fake, BOSS)
+    boss_rules(fake)
     a = _run(app, auxes, "boss", 15)
     b = a["data"]
     assert a["chat_id"] == chat and b["from"] == "Frau Weber" and len(b["questions"]) == 3 and b["text"] == BOSS["text"]

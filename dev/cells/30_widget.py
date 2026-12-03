@@ -598,7 +598,8 @@ class ChatApp:
                "reader_adjust": ("game", {"lang": "lang", "direction": "direction"}), "quest_new": ("quest", {}),
                "quest_skip": ("game", {"qid": "qid"}), "collection": ("collection", {"lang": "lang"}),
                "daily": ("daily", {}), "daily_done": ("daily_done", {}), "boss": ("boss", {}),
-               "boss_check": ("boss_result", {"id": "id"})}
+               "boss_check": ("boss_result", {"id": "id"}), "quest_bad": ("quest", {"qid": "qid"}),
+               "boss_dispute": ("boss_result", {"id": "id", "qi": "qi"})}
 
     def _answer_failure(self, action, payload, error, req=None):
         """A command the page waits on failed before it could answer (bad or missing fields): answer with the error."""
@@ -1364,6 +1365,29 @@ class ChatApp:
             return self.learner.game_state(cid)
         self._game_answer("game", run, {"qid": qid})
 
+    def c_quest_bad(self, qid):
+        """The reader marks a quest as bad: it goes (remembered, so it does not come back) and a new one is made at
+        once (the reader's lane). The new quest answers as aux quest ({error, qid} when there is none), then the game
+        panel follows fresh."""
+        cid, req, qid = self._cur(), self._req, str(qid)
+        fail = "The quest is gone, but no new one came. Ask for one in a minute."
+
+        def job():
+            try:
+                res = self.learner.quest_bad(cid, qid)
+            except Exception as e:
+                text = str(e) if isinstance(e, LearnError) else f"{fail} ({type(e).__name__}: {str(e)[:200]})"
+                self._toast(text, "warn")
+                self._aux("quest", {"error": text, "qid": qid}, req, cid)
+            else:
+                if res.get("quest"):
+                    self._aux("quest", {**res["quest"], "replaced": qid}, req, cid)
+                else:
+                    self._toast(fail, "warn")
+                    self._aux("quest", {"error": fail, "qid": qid}, req, cid)
+            self._game_push()
+        ChatApp._spawn(job)
+
     def c_collection(self, lang=None):
         cid = self._cur()
         lang = lang or self.learner._game_lang(cid) or "de"
@@ -1386,6 +1410,14 @@ class ChatApp:
             res = self.learner.boss_check(bid, answers, reply, chat_id=cid)
             return {**res, "id": bid} if res else None
         self._learn_job("boss_result", run, "Couldn't check your answers. Try again.", {"id": bid})
+
+    def c_boss_dispute(self, id, qi):
+        """The reader says an answer marked wrong is right: it counts (once per question), the boss is scored again
+        (aux boss_result with "id" and "disputed"; {error, id, qi} when it cannot), then the game panel fresh."""
+        bid = str(id)
+        self._game_answer("boss_result", lambda cid: {**self.learner.boss_dispute(bid, qi, chat_id=cid), "id": bid},
+                          {"id": bid, "qi": qi})
+        self._game_push()
 
     # pamor
     def c_fame_suggest(self):

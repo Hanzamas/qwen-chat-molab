@@ -1,6 +1,7 @@
 """Game mode of the learning pack: the reader's own level and how the story sizes German for it, the phrase kit,
 quests, own-words XP, the word collection with rarity, the daily five, the weekly boss and badges."""
 import json
+import re
 import sqlite3
 import threading
 import time
@@ -11,7 +12,7 @@ from conftest import wait_idle
 from test_lang import _german_story
 
 GAME_KEYS = ("learn_reader", "learn_chunks", "learn_badges", "learn_stats", "learn_daily", "learn_boss", "learn_boss_open",
-             "learn_new_day")
+             "learn_new_day", "learn_boss_done", "learn_bad")
 
 
 @pytest.fixture(autouse=True)
@@ -25,6 +26,7 @@ def _fresh(nb, fake):
     clean()
     yield
     fake["script"].clear()
+    fake["match"].clear()
     clean()
 
 
@@ -235,7 +237,8 @@ def test_quest_new_judge_reward_and_skip(engine, nb, fake, learner):
     # done
     uid = _user(nb, chat, '"Einen Kaffee, bitte!"')
     before = _value(learner)
-    _answer(fake, {"done": [q["id"], "q-unknown"], "why": {q["id"]: "You ordered it!"}})
+    _answer(fake, {"done": [q["id"], "q-unknown"], "quote": {q["id"]: "Einen Kaffee, bitte"},
+                   "why": {q["id"]: "You ordered it!"}})
     res = learner.quest_judge(chat, uid)
     prompt, thinking_off = _sent(fake, n)
     assert thinking_off and q["id"] in prompt and '"Einen Kaffee, bitte!"' in prompt and "Be generous" in prompt
@@ -250,14 +253,16 @@ def test_quest_new_judge_reward_and_skip(engine, nb, fake, learner):
     assert "barista draws a heart on the foam" in _note(nb, chat)[0]
     assert "barista draws a heart" not in _note(nb, chat)[0]
     # skipping costs nothing
-    _answer(fake, {**QUEST, "title": "Ask her name"})
+    _answer(fake, {**QUEST, "title": "Ask her name", "goal": "Ask the barista her name in German."})
     q2 = learner.quest_new(chat)
+    assert q2["title"] == "Ask her name"
     value = _value(learner)
     assert learner.quest_skip(chat, q2["id"])["active"] == [] and _value(learner) == value
     with pytest.raises(nb["LearnError"]):
         learner.quest_skip(chat, "nope")
     _answer(fake, {"oops": 1})
-    assert learner.quest_new(chat) is None and learner.quests(chat)["active"] == []  # unusable: nothing stored
+    t = learner.quest_new(chat)  # unusable: a quest made from a phrase of the kit instead
+    assert t["template"] and t["title"] == "Use a phrase" and learner.quests(chat)["active"] == [t]
 
 
 def test_quests_are_offered_after_four_turns_and_judged_in_the_background(engine, nb, fake, learner, monkeypatch):
@@ -267,7 +272,7 @@ def test_quests_are_offered_after_four_turns_and_judged_in_the_background(engine
     calls = []
     monkeypatch.setattr(learner, "_game_quietly", lambda cid, uid: calls.append((cid, uid)))
     for _ in range(4):
-        fake["script"].append({"content": "Frau Weber waits by the board."})
+        fake["script"].append({"content": "Frau Weber waits at the café counter."})
         engine.send(chat, "Aku diam.")
         wait_idle(engine)
     uid = [m for m in S.path(chat) if m["role"] == "user"][-1]["id"]
@@ -281,7 +286,7 @@ def test_quests_are_offered_after_four_turns_and_judged_in_the_background(engine
     monkeypatch.undo()
     # the background thread: waits for the reply, takes the background slot, stops when a turn starts
     uid = _user(nb, chat, '"Einen Kaffee, bitte!"')
-    _answer(fake, {"done": [res["offered"]["id"]], "why": {}})
+    _answer(fake, {"done": [res["offered"]["id"]], "quote": {res["offered"]["id"]: "Einen Kaffee, bitte!"}, "why": {}})
     engine.busy = True
     t = threading.Thread(target=learner._game_quietly, args=(chat, uid, 0), daemon=True)
     t.start()
@@ -371,7 +376,7 @@ def test_collection_rarity_new_words_and_lazy_fill(engine, nb, fake, learner):
     assert learner.study(chat, root)
     assert '"rarity": "common|uncommon|rare|epic"' in _sent(fake, n)[0]
     got = {r["term"]: r["rarity"] for r in S.q("SELECT term, rarity FROM vocab")}
-    assert got == {"der Schirm": "rare", "halt": "epic", "dabei": ""}
+    assert got == {"der Schirm": "rare", "halt": "epic", "dabei": "common"}  # the list knows dabei
     news = [ev for _, ev in learner.events if ev["type"] == "new_word"]
     assert news == [{"type": "new_word", "term": "der Schirm", "rarity": "rare"},
                     {"type": "new_word", "term": "halt", "rarity": "epic"}]
@@ -379,16 +384,16 @@ def test_collection_rarity_new_words_and_lazy_fill(engine, nb, fake, learner):
     # old cards get theirs in the background, a batch at a time; one the model leaves out twice is given up
     engine.vocab_add("der Tisch", "meja", lang="de")
     _answer(fake, {"items": [{"n": 1, "rarity": "common"}, {"n": 2, "rarity": "uncommon"}, {"n": 3, "rarity": "??"}]})
-    assert learner.fill_rarity() == 2
+    assert learner.fill_rarity() == 1
     got = {r["term"]: r["rarity"] for r in S.q("SELECT term, rarity FROM vocab")}
-    assert got["der Tisch"] == "common" and got["dabei"] == "uncommon"
+    assert got["der Tisch"] == "uncommon" and got["dabei"] == "common"  # the list's word wins over the model's
     S.x("UPDATE vocab SET interval = 30 WHERE term = 'halt'")
     col = learner.collection("de")
     assert col["total"] == 4 and col["mastered"] == 1 and col["lang"] == "de"
     assert col["by_rarity"] == {"common": 1, "uncommon": 1, "rare": 1, "epic": 1, "unknown": 0}
     assert col["words"][0]["term"] == "der Tisch" and set(col["words"][0]) == {"id", "term", "translation", "rarity",
                                                                                "reps", "interval", "met"}
-    S.x("UPDATE vocab SET rarity = '' WHERE term = 'der Tisch'")
+    engine.vocab_add("der Regenschirm", "payung", lang="de")  # not in the list: only the model can tell
     _answer(fake, {"items": []})
     _answer(fake, {"items": []})
     assert learner.fill_rarity() == 0 and learner.fill_rarity() == 0
@@ -423,16 +428,44 @@ def test_daily_five_once_a_day(engine, nb, learner, monkeypatch):
 
 # ---------- 7. the boss ----------
 
-BOSS = {"text": "Hallo, hier ist Frau Weber. Wir treffen uns morgen um neun in der Bibliothek. Bring bitte dein Heft mit. "
+BOSS = {"text": "Hallo, hier ist Frau Weber. Wir treffen uns morgen um neun in der Mensa. Bring bitte dein Buch mit. "
                 "Bis morgen!",
-        "en": "Hi, it's Frau Weber. We meet tomorrow at nine in the library. Please bring your notebook. See you!",
-        "questions": [{"q": "Where do you meet?", "options": ["In the library", "At the Mensa", "At the station", "At home"],
+        "en": "Hi, it's Frau Weber. We meet tomorrow at nine in the Mensa. Please bring your book. See you!",
+        "questions": [{"q": "Where do you meet?", "options": ["In the Mensa", "At the library", "At the station", "At home"],
                        "answer": 0},
                       {"q": "When?", "options": ["Tomorrow at nine", "Today at nine", "Tomorrow at ten", "On Friday"],
                        "answer": 0},
-                      {"q": "What should you bring?", "options": ["Your notebook", "A pen", "Coffee", "Your phone"],
+                      {"q": "What should you bring?", "options": ["Your book", "A pen", "Coffee", "Your phone"],
                        "answer": 0}],
         "reply_prompt": "Answer her in German (a short phrase is fine)."}
+
+
+def boss_picks(text, right, flip=()):
+    """Answers to a blind-solve or guess prompt (in _boss_qtext's format): per question the option `right` names for it,
+    or another one for questions in `flip`."""
+    out, cur = [], None
+    for line in text.split("\n"):
+        m = re.match(r"^\d+\. (.+)$", line)
+        if m:
+            cur = m.group(1).strip()
+            out.append(0)
+            continue
+        m = re.match(r"^\s+(\d)\) (.+)$", line)
+        if m and cur is not None and m.group(2).strip() == right.get(cur):
+            out[-1] = int(m.group(1)) if cur not in flip else (int(m.group(1)) + 1) % 4
+    return out
+
+
+def boss_rules(fake, boss=None, wrong=(), guessable=()):
+    """The blind solve answers like the key (questions in `wrong`: otherwise), and the guess check misses (questions in
+    `guessable`: it guesses right), whatever order the options were shuffled into."""
+    right = {q["q"]: q["options"][q["answer"]] for q in (boss or BOSS)["questions"]}
+    flip = [q for q in right if q not in guessable]
+    fake["match"].extend([
+        {"has": "answer each question about it",
+         "reply": lambda t: {"content": json.dumps({"answers": boss_picks(t, right, wrong)})}},
+        {"has": "voicemail you cannot hear",
+         "reply": lambda t: {"content": json.dumps({"answers": boss_picks(t, right, flip)})}}])
 
 
 def test_boss_ready_score_pass_and_fail(engine, nb, fake, learner):
@@ -449,12 +482,13 @@ def test_boss_ready_score_pass_and_fail(engine, nb, fake, learner):
     n = len(fake["log"])
     _answer(fake, {**BOSS, "questions": BOSS["questions"][:2]})  # too few questions: asked again
     _answer(fake, BOSS)
+    boss_rules(fake)
     b = learner.boss(chat)
     prompt, thinking_off = _sent(fake, n)
     assert thinking_off and "Frau Weber" in prompt and "reads at level A1" in prompt and "at A2:" in prompt
-    assert len(fake["log"]) == n + 2
+    assert len(fake["log"]) == n + 4  # written twice, then solved blind and guessed
     assert b["from"] == "Frau Weber" and b["kind"] == "voicemail" and b["lang"] == "de" and b["text"] == BOSS["text"]
-    assert [q["options"][q["answer"]] for q in b["questions"]] == ["In the library", "Tomorrow at nine", "Your notebook"]
+    assert [q["options"][q["answer"]] for q in b["questions"]] == ["In the Mensa", "Tomorrow at nine", "Your book"]
     assert set(b) == {"id", "lang", "kind", "from", "text", "en", "questions", "reply_prompt"}
     learner.events.clear()
     _answer(fake, {"corrected": "Ja, bis morgen!", "natural": "Alles klar, bis morgen!", "natural_tr": "Okay, see you!",
@@ -506,7 +540,8 @@ def test_badges_and_game_state(engine, nb, fake, learner, monkeypatch):
     assert [b["id"] for b in badges][:3] == ["first_sentence", "first_quest", "quests_10"]
     assert next(b for b in badges if b["id"] == "words_50")["at"] and next(b for b in badges if b["id"] == "first_boss")["at"] is None
     state = learner.game_state(chat)
-    assert set(state) == {"chat_id", "on", "lang", "reader", "quests", "chunks", "boss", "badges", "daily", "collection"}
+    assert set(state) == {"chat_id", "on", "lang", "reader", "quests", "chunks", "boss", "badges", "daily", "collection",
+                          "quality", "bad"}
     assert state["on"] and state["lang"] == "de" and state["reader"]["band"] == "A0" and len(state["chunks"]) == 6
     assert state["collection"] == {"total": 50, "mastered": 0} and state["daily"] == {"done_today": False, "due": 5}
     assert state["boss"]["ready"] is False and state["quests"]["active"] == []

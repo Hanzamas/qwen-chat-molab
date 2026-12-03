@@ -492,6 +492,15 @@ UI_CSS = r"""
 .qr-quest-goal, .qr-gquest-goal { color:var(--muted); overflow-wrap:anywhere; }
 .qr-quest-t2 { display:block; }
 .qr-quest-hints { display:flex; flex-wrap:wrap; gap:5px; margin-top:5px; }
+.qr-quest-acts { display:flex; justify-content:flex-end; margin-top:4px; }
+.qr-quest-acts .qr-btn.qr-sm { padding:2px 8px; font-size:12px; }
+.qr-gquest-top .qr-btn { flex:none; }
+.qr-gquality { margin:10px 0; font-size:13px; }
+.qr-gquality > summary { display:flex; align-items:baseline; gap:8px; padding:4px 0; cursor:pointer; flex-wrap:wrap; }
+.qr-gquality > summary .qr-muted { margin-left:auto; text-align:right; min-width:0; overflow-wrap:anywhere; }
+.qr-gquality > summary::-webkit-details-marker { display:none; }
+.qr-gq-list { margin:4px 0 8px; padding-left:18px; }
+.qr-gq-list li { padding:2px 0; overflow-wrap:anywhere; }
 .qr-phrases { max-width:800px; margin:0 auto 6px; display:flex; gap:6px; align-items:center; overflow-x:auto; overscroll-behavior-x:contain;
   scrollbar-width:thin; padding-bottom:2px; }
 .qr-phr-k { display:inline-flex; align-items:center; gap:4px; flex:none; font-size:12px; color:var(--muted); }
@@ -599,6 +608,7 @@ UI_CSS = r"""
 .qr-bres li.ok .qi { color:var(--ok); }
 .qr-bres li > span { display:flex; flex-direction:column; min-width:0; overflow-wrap:anywhere; }
 .qr-bres small { color:var(--muted); font-size:12.5px; }
+.qr-bres .qr-bdispute { align-self:flex-start; margin-top:4px; }
 .qr-boss-fix { max-width:none; align-self:auto; margin:6px 0; }
 .qr-boss-tr { margin:8px 0; font-size:13.5px; }
 .qr-boss-tr summary { cursor:pointer; }

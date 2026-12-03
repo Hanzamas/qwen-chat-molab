@@ -1904,7 +1904,8 @@ function render({ model, el }) {
     box.innerHTML = head + (min ? "" : qs.map((q, i) => {
       const hints = (q.hint_chunks || []).map(chunkBy).filter(Boolean);
       return `<div class="qr-quest-row">${i ? `<b class="qr-quest-t2">${esc(q.title)}</b>` : ""}<div class="qr-quest-goal">${esc(q.goal)}</div>
-        ${hints.length ? `<div class="qr-quest-hints" role="group" aria-label="Phrases for this quest">${hints.map(chunkChip).join("")}</div>` : ""}</div>`;
+        ${hints.length ? `<div class="qr-quest-hints" role="group" aria-label="Phrases for this quest">${hints.map(chunkChip).join("")}</div>` : ""}
+        <div class="qr-quest-acts">${questBadBtn(q)}</div></div>`;
     }).join(""));
   }
   function renderPhrases() {
@@ -1978,16 +1979,52 @@ function render({ model, el }) {
         <button type="button" class="qr-btn qr-sm" data-act="g-adjust" data-dir="harder" aria-label="Too easy: a bit more ${esc(L)} from the next reply">Too easy</button></div>
       <div class="qr-help">The story sizes the ${esc(L)} you read to this level (${Math.round(val)}/100). Your own ${esc(L)} words move it up.</div></div>`;
   }
+  // "Bad quest": the quest makes no sense or does not fit; it goes and a new one comes at once
+  const questBadBtn = (q) => `<button type="button" class="qr-btn qr-sm qr-quest-bad" data-act="quest-bad" data-qid="${esc(q.id)}" ${state.questWait ? "disabled" : ""}
+    title="This quest makes no sense or does not fit: get another one" aria-label="Bad quest: ${esc(q.title)}. Get another one">Bad quest</button>`;
+  // what the quality checks caught (game_state quality), in words
+  const GATE_TEXT = {
+    boss_wrong_key: ["wrong answer key caught", "wrong answer keys caught"],
+    boss_guessable: ["guessable boss question set aside", "guessable boss questions set aside"],
+    boss_options: ["boss question with repeated options dropped", "boss questions with repeated options dropped"],
+    boss_level: ["voicemail too hard for the level, written again", "voicemails too hard for the level, written again"],
+    boss_failed: ["boss that could not be made well", "bosses that could not be made well"],
+    boss_dispute: ["boss answer you marked right", "boss answers you marked right"],
+    quest_similar: ["repeated quest skipped", "repeated quests skipped"],
+    quest_off_scene: ["quest that did not fit the scene skipped", "quests that did not fit the scene skipped"],
+    quest_template: ["quest made from a phrase instead", "quests made from a phrase instead"],
+    quest_bad: ["quest you marked bad", "quests you marked bad"],
+    judge_no_quote: ["quest not counted without your own words", "quests not counted without your own words"],
+    rarity_list: ["word rarity taken from the word list", "word rarities taken from the word list"],
+    hard_word_dropped: ["everyday word not shown as hard", "everyday words not shown as hard"],
+    story_too_much_german: ["reply with too much {L} for your level", "replies with too much {L} for your level"],
+  };
+  function gateText(k, n, L) {
+    const lab = GATE_TEXT[k] || [String(k).replace(/_/g, " "), String(k).replace(/_/g, " ")];
+    return `${fmtN(n)} ${(n === 1 ? lab[0] : lab[1]).replace("{L}", L)}`;
+  }
+  function qualityHTML(g) {
+    const q = g.quality && typeof g.quality === "object" ? g.quality : {}, L = LANG_NAMES[g.lang] || "German";
+    const rows = Object.entries(q).map(([k, n]) => [k, Math.max(0, Math.round(Number(n) || 0))]).filter(([, n]) => n > 0)
+      .sort((a, b) => b[1] - a[1]);
+    if (!rows.length) return "";
+    const line = rows.slice(0, 2).map(([k, n]) => gateText(k, n, L)).join(", ") + (rows.length > 2 ? "…" : "");
+    const bad = Array.isArray(g.bad) ? g.bad.filter((x) => x && typeof x === "object").slice(-5).reverse() : [];
+    return `<details class="qr-gquality" data-key="g-quality" ${state.open.has("g-quality") ? "open" : ""}><summary>${icon("right", "qr-sum-i")}<b>Quality checks</b><span class="qr-muted">${esc(line)}</span></summary>
+      <div class="qr-help">What the game caught before it reached you: a mistake of the model means another try or something simpler, never a penalty.</div>
+      <ul class="qr-gq-list">${rows.map(([k, n]) => `<li>${esc(gateText(k, n, L))}</li>`).join("")}</ul>
+      ${bad.length ? `<div class="qr-help">You marked lately:</div><ul class="qr-gq-list">${bad.map((x) => `<li>${x.kind === "quest" ? "Quest" : "Boss answer"}: ${esc(x.text || "")}</li>`).join("")}</ul>` : ""}</details>`;
+  }
   function questsHTML(g) {
     const Q = g.quests || {}, act = Q.active || [], done = Q.done || [];
     const rows = act.map((q) => {
       const hints = (q.hint_chunks || []).map(chunkBy).filter(Boolean);
       return `<div class="qr-gquest"><div class="qr-gquest-top">${icon("flag")}<b>${esc(q.title)}</b>
-          <button type="button" class="qr-btn qr-sm" data-act="quest-skip" data-qid="${esc(q.id)}" aria-label="Skip the quest ${esc(q.title)}">Skip</button></div>
+          <button type="button" class="qr-btn qr-sm" data-act="quest-skip" data-qid="${esc(q.id)}" aria-label="Skip the quest ${esc(q.title)}">Skip</button>${questBadBtn(q)}</div>
         <div class="qr-gquest-goal">${esc(q.goal)}</div>${hints.length ? `<div class="qr-quest-hints" role="group" aria-label="Phrases for this quest">${hints.map(chunkChip).join("")}</div>` : ""}</div>`;
     }).join("");
     const full = act.length >= 2;
-    return `<div class="qr-gsec"><div class="qr-gsec-h"><b>Quests</b>${done.length ? `<span class="qr-muted">${done.length} done lately</span>` : ""}</div>
+    return `<div class="qr-gsec"><div class="qr-gsec-h" data-qhead tabindex="-1"><b>Quests</b>${done.length ? `<span class="qr-muted">${done.length} done lately</span>` : ""}</div>
       ${rows || '<div class="qr-muted">No quest right now. The story offers one every few turns, or ask for one.</div>'}
       <div class="qr-row"><button type="button" class="qr-btn qr-sm" data-act="quest-new" ${state.questWait || full ? "disabled" : ""} ${full ? 'title="Two quests are running. Finish or skip one first."' : ""}>${icon("plus")}${state.questWait ? "Thinking of a quest…" : "New quest"}</button></div>
       ${done.length ? `<details class="qr-gdone" data-key="g-done" ${state.open.has("g-done") ? "open" : ""}><summary>Done lately</summary>${done.map((q) =>
@@ -2053,7 +2090,7 @@ function render({ model, el }) {
     const h = (on) => `<h4>${icon("gamepad")}Play <span class="qr-play-sw">${gameSwitch(on)}</span></h4>`;
     if (!g) return `${h(false)}<div class="qr-muted">Loading…</div>`;
     if (!g.on) return `${h(false)}<div class="qr-muted">Game mode turns the story into play: German sized to your level, quests, phrases to try, a word collection and a weekly boss. No penalties.</div>`;
-    return `${h(true)}${readerHTML(g)}${questsHTML(g)}${bossCardHTML(g)}${dailyHTML(g)}${collHTML(g)}${badgesHTML(g)}`;
+    return `${h(true)}${readerHTML(g)}${questsHTML(g)}${bossCardHTML(g)}${dailyHTML(g)}${collHTML(g)}${badgesHTML(g)}${qualityHTML(g)}`;
   }
   function playHTML() {
     const c = get("chat");
@@ -2104,12 +2141,17 @@ function render({ model, el }) {
       const r = B.result, sc = Math.max(0, Math.min(100, Math.round(Number(r.score) || 0))), right = Array.isArray(r.right) ? r.right : [];
       const fix = r.reply_fix && typeof r.reply_fix === "object" ? r.reply_fix : null;
       const up = r.band_after && r.band_before && r.band_after !== r.band_before;
+      const disputed = Array.isArray(r.disputed) ? r.disputed.map(Number) : [];
       return `<div class="qr-boss-res">
         <div class="qr-score ${r.passed ? "ok" : ""}"><b>${sc}</b><span>/100</span></div>
         <p class="qr-boss-msg" tabindex="-1" data-focus><b>${r.passed ? "You beat the boss!" : "Good try! The next voicemail comes in two days."}</b></p>
         <p class="qr-boss-band">${up ? `${icon("trophy")}<span>Level <b>${esc(r.band_before)}</b> → <b>${esc(r.band_after)}</b></span>` : `<span class="qr-muted">Your level: ${esc(r.band_after || r.band_before || "")}</span>`}</p>
-        <ol class="qr-bres">${qs.map((q, i) => { const ok = !!right[i], ans = (q.options || [])[q.answer];
-          return `<li class="${ok ? "ok" : "miss"}">${icon(ok ? "check" : "right")}<span><span>${esc(q.q)}</span><small>${ok ? "Right" : "The answer"}: ${esc(ans ?? "")}</small><span class="qr-sr">${ok ? "you got it" : "not this time"}</span></span></li>`; }).join("")}</ol>
+        <ol class="qr-bres">${qs.map((q, i) => { const ok = !!right[i], ans = (q.options || [])[q.answer], fixed = disputed.includes(i);
+          const mine = Array.isArray(B.answers) ? (q.options || [])[B.answers[i]] : undefined;
+          return `<li class="${ok ? "ok" : "miss"}" data-qi="${i}">${icon(ok ? "check" : "right")}<span><span>${esc(q.q)}</span><small>${ok ? "Right" : "The answer"}: ${esc(ans ?? "")}</small>${
+            fixed ? '<small>Counted as right: you said your answer is right.</small>' : !ok && mine != null ? `<small>You picked: ${esc(mine)}</small>` : ""}<span class="qr-sr">${ok ? "you got it" : "not this time"}</span>${
+            !ok ? `<button type="button" class="qr-btn qr-sm qr-bdispute" data-act="boss-dispute" data-qi="${i}" ${B.disputing != null ? "disabled" : ""}
+              aria-label="Question ${i + 1}: my answer is right">${B.disputing === i ? "Saving…" : "This answer is right"}</button>` : ""}</span></li>`; }).join("")}</ol>
         ${fix ? `<details class="qr-corr ${fix.ok ? "ok" : "fix"} qr-boss-fix" data-key="boss-fix"><summary>${fix.ok ? `${icon("check")}<span>Your reply looks right</span>` : `${icon("edit")}<span>See a better way to say your reply</span>`}</summary>
           <div class="qr-corr-body"><div class="qr-corr-row"><span class="qr-corr-k">You wrote</span><span lang="${lang}">${esc(fix.original || B.reply || "")}</span></div>${corrBody(fix, "boss", 0)}</div></details>` : ""}
         <details class="qr-boss-tr"><summary>Show the voicemail with its translation</summary><div class="qr-boss-text" lang="${lang}">${esc(d.text)}</div>${d.en ? `<div class="qr-muted">${esc(d.en)}</div>` : ""}</details>
@@ -2135,6 +2177,14 @@ function render({ model, el }) {
     // the result's message, or Play (not the first answer: nothing is picked before listening)
     const f = modalBody.querySelector(state.boss.result ? "[data-focus]" : '[data-act="boss-play"]');
     if (f) f.focus({ preventScroll: true });
+  }
+  // the result again after a dispute; focus goes to the next "This answer is right", else to the question's row
+  function bossRedraw(qi) {
+    if (!state.boss || !state.bossOpen || modal.hidden) return;
+    modalBody.innerHTML = bossHTML();
+    const f = modalBody.querySelector('[data-act="boss-dispute"]') || modalBody.querySelector(`.qr-bres li[data-qi="${Number(qi)}"]`)
+      || modalBody.querySelector("[data-focus]");
+    if (f) { if (f.tagName === "LI") f.tabIndex = -1; f.focus({ preventScroll: true }); }
   }
   function bossSync() {  // the Submit button and the error line, without redrawing what was typed
     const B = state.boss, btn = modalBody.querySelector('[data-act="boss-submit"]'), err = modalBody.querySelector(".qr-boss-err");
@@ -2826,6 +2876,24 @@ function render({ model, el }) {
         clearTimeout(state.questTimer); state.questTimer = setTimeout(() => { if (state.questWait) { state.questWait = 0; renderPlay(); } }, 90000); break;
       case "quest-skip": { const qid = btn.dataset.qid; if (!qid || !guard(`skip-${qid}`, 3000)) break;
         ask("quest_skip", "game", { qid }); break; }
+      case "quest-bad": { const qid = btn.dataset.qid; if (!qid || state.questWait || !guard(`bad-${qid}`, 3000)) break;
+        state.questWait = ask("quest_bad", "quest", { qid });
+        const Q = state.game && state.game.quests;  // it goes at once; the fresh panel follows
+        if (Q && Array.isArray(Q.active)) Q.active = Q.active.filter((x) => x.id !== qid);
+        toast("Thanks for telling us. That quest is gone; a new one is on its way.");
+        const inStrip = !!btn.closest(".qr-quest");
+        renderGame();
+        if (inStrip) { const tog = $(".qr-quest:not([hidden]) .qr-quest-tog"); (tog || input).focus({ preventScroll: true }); }
+        else refocus("[data-qhead]");
+        clearTimeout(state.questTimer); state.questTimer = setTimeout(() => { if (state.questWait) { state.questWait = 0; renderPlay(); } }, 90000); break; }
+      case "boss-dispute": {
+        const B = state.boss, qi = Number(btn.dataset.qi);
+        if (!B || !B.result || B.disputing != null || !(qi >= 0) || !guard(`bd-${qi}`, 2000)) break;
+        B.disputing = qi;
+        ask("boss_dispute", "boss_result", { id: B.d.id, qi });
+        btn.disabled = true; btn.textContent = "Saving…";
+        clearTimeout(B.dtimer); B.dtimer = setTimeout(() => { if (state.boss === B && B.disputing === qi) { B.disputing = null; failToast("No answer came back. Try again."); bossRedraw(); } }, 60000);
+        break; }
       case "boss-start": if (state.bossWait) break; state.bossWait = ask("boss", "boss"); renderPlay();
         clearTimeout(state.bossTimer); state.bossTimer = setTimeout(() => { if (state.bossWait) { state.bossWait = 0; renderPlay(); failToast("No voicemail came back. Try again."); } }, 120000); break;
       case "boss-play": { const B = state.boss; if (!B) break; B.played = true; speak([{ text: String(B.d.text || ""), lang: B.d.lang === "en" ? "en" : "de" }]); break; }
@@ -2837,7 +2905,7 @@ function render({ model, el }) {
         const answers = qs.map((q, i) => { const r = modalBody.querySelector(`input[name="qr-bq-${i}"]:checked`); return r ? Number(r.value) : -1; });
         if (answers.some((x) => x < 0)) { B.err = "Pick an answer for each question (a guess is fine)."; bossSync(); break; }
         const ta = modalBody.querySelector(".qr-boss-reply");
-        B.reply = ta ? ta.value.trim() : ""; B.err = ""; B.checking = true;
+        B.reply = ta ? ta.value.trim() : ""; B.err = ""; B.checking = true; B.answers = answers;
         ask("boss_check", "boss_result", { id: B.d.id, answers, reply: B.reply });
         clearTimeout(B.timer); B.timer = setTimeout(() => { if (state.boss === B && B.checking) { B.checking = false; B.err = "No answer came back. Try again."; bossSync(); } }, 120000);
         bossSync(); break; }
@@ -2983,7 +3051,19 @@ function render({ model, el }) {
     }
     else if (a.kind === "boss_result") {
       const B = state.boss;
-      if (!B || !B.checking || (d && d.id && d.id !== B.d.id)) return;
+      if (!B || (d && d.id && d.id !== B.d.id)) return;
+      if (B.disputing != null) {  // "This answer is right": the boss scored again
+        const qi = B.disputing, was = !!(B.result && B.result.passed);
+        B.disputing = null; clearTimeout(B.dtimer);
+        if (failed) failToast(String(d.error));
+        else {
+          B.result = { ...B.result, ...d };
+          toast(d.passed && !was ? "Counted as right. That makes it a pass!" : "Counted as right. Thanks for telling us.");
+        }
+        bossRedraw(qi);
+        return;
+      }
+      if (!B.checking) return;
       clearTimeout(B.timer); B.checking = false;
       if (failed) { B.err = String(d.error); if (state.bossOpen && !modal.hidden) bossSync(); else failToast(B.err); return; }
       B.result = d;

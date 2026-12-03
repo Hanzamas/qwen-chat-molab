@@ -1103,10 +1103,17 @@ class Engine(EngineView):
         rewrite_lang = None
         fixes = []
         wrong_lang = dom != expected and shares.get(dom, 0) > 0.5
+        lv = used.get("lang")
+        # game mode, a beginner reader: how much of the target language the reply shows them (no model call)
+        much = None
+        if lv and lv.get("reader_band") in Reader.LIMITS:
+            much = Reader.amount(TXT.lines_in(full, lv["code"]), lv["code"], lv["reader_band"],
+                                 skip=Reader.names(c["cards"]))
+        way_over = bool(much and much["way_over"])
         lang_fails = int((self.store.chat(chat_id) or {}).get("settings", {}).get("lang_fail") or 0)
         if getattr(self, "_rewriting", False):  # this reply is itself a rewrite: count whether it fixed the language
-            self.store.chat_settings(chat_id, lang_fail=lang_fails + 1 if wrong_lang else 0)
-        elif not wrong_lang and lang_fails:
+            self.store.chat_settings(chat_id, lang_fail=lang_fails + 1 if wrong_lang or way_over else 0)
+        elif not (wrong_lang or way_over) and lang_fails:
             self.store.chat_settings(chat_id, lang_fail=0)
         if wrong_lang:
             flags.append({"kind": "language", "text": f"Narration seems to be in {dom}, not {expected}."})
@@ -1116,7 +1123,18 @@ class Engine(EngineView):
                 rewrite_lang = (f"The previous answer was not written in {narr}. Write this turn again: the narration in "
                                 f"{narr}; characters' lines in a foreign language stay in that language, with a {narr} "
                                 f"translation.")
-        lv = used.get("lang")
+        german_rewrite = False
+        if much:
+            band = lv["reader_band"]
+            flags.append({"kind": "lang_much", "text": f"Too much {lv['label']} for a reader at {band}: "
+                                                       + ", ".join(much["why"]) + "."})
+            fixes.append(Reader.amount_fix(band, lv["label"], narr))
+            Reader.gate(self.store, "story_too_much_german")
+            if way_over and lang_fails < 2:  # far too much: written again once (same guard as the language rewrite)
+                again = (f"The previous answer had far too much {lv['label']} for the reader, who is at {band}. Write "
+                         f"this turn again: " + Reader.rule(band, lv["label"], narr, lv["code"]))
+                german_rewrite = not rewrite_lang
+                rewrite_lang = f"{rewrite_lang}\n{again}" if rewrite_lang else again
         if lv:
             lines_ = TXT.dialogue_lines(full, lv["code"])
             if len(lines_) >= 2 and sum(n for n, _ in lines_) / len(lines_) < lv["lo"] * 0.8:
@@ -1155,7 +1173,9 @@ class Engine(EngineView):
         self.store.update_message(mid, meta=m["meta"])
         if rewrite_lang and not getattr(self, "_rewriting", False) and not self.stop.is_set() \
                 and os.environ.get("QCHAT_LANG_REWRITE", "1") != "0":
-            self.emit("toast", {"text": f"Narration is not in {narr}; the turn was rewritten. Swipe to see the old version.",
+            self.emit("toast", {"text": (f"Too much {lv['label']} for your level; the turn was rewritten. Swipe to see the "
+                                         f"old version.") if german_rewrite else
+                                f"Narration is not in {narr}; the turn was rewritten. Swipe to see the old version.",
                                 "kind": "warn"})
             self._rewrite(chat_id, mid, rewrite_lang)
             return

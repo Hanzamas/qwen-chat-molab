@@ -642,6 +642,80 @@ class Reader:
                     f"{narr}.")
         return ""
 
+    # ---------- quality gates of game mode ----------
+
+    # What a reply may show a beginner, by band: (most target-language lines or None, most words in a line, the common
+    # words that should cover them: the top N of the frequency list). Twice the lines or words is far too much.
+    LIMITS = {"A0": (3, 4, 500), "A1": (5, 6, 1000), "A2": (None, 10, 2000)}
+    COVER = 0.85
+
+    @staticmethod
+    def names(cards):
+        """The words of the story's names (characters with their aliases, the player's character), lowercase: they are
+        no vocabulary."""
+        cards = cards or {}
+        names = [x.get("name") for x in cards.get("character") or [] if isinstance(x, dict)]
+        names += [a for x in cards.get("character") or [] if isinstance(x, dict)
+                  for a in ((x.get("data") or {}).get("aliases") or [])]
+        names.append((cards.get("persona") or {}).get("name"))
+        return {w for n in names if n for w in Freq.tokens(n)}
+
+    @classmethod
+    def known(cls, code, band):
+        """Words the reader is shown at this band anyway: the phrase kit up to that band and the band's examples. They
+        count as known whatever the frequency list says ("Hallo", "Kaffee")."""
+        top = cls.order(band)
+        out = {w for ch in GAME_CHUNKS.get(code, []) if cls.order(ch["band"]) <= top
+               for w in Freq.tokens(ch["text"].replace("___", " "))}
+        return out | set(Freq.tokens(cls.EXAMPLES.get(code, "")))
+
+    @classmethod
+    def amount(cls, lines, code, band, skip=()):
+        """Whether the target-language lines of a reply suit a reader at a beginner band (no model involved). None when
+        they do (or the band has no limits), else {"lines", "longest", "coverage", "max_lines", "max_words", "top",
+        "why": [what is over], "way_over": twice the lines or the words}."""
+        if band not in cls.LIMITS or not lines:
+            return None
+        max_lines, max_words, top = cls.LIMITS[band]
+        sizes = [len(Freq.tokens(x)) for x in lines]
+        longest = max(sizes)
+        cover = Freq.coverage(" ".join(lines), code, top, skip=skip, known=cls.known(code, band))
+        why = []
+        if max_lines and len(lines) > max_lines:
+            why.append(f"{len(lines)} lines (at most {max_lines})")
+        if longest > max_words:
+            why.append(f"a line of {longest} words (at most {max_words})")
+        if cover < cls.COVER:
+            why.append(f"{round(cover * 100)}% everyday words (at least {round(cls.COVER * 100)}%)")
+        if not why:
+            return None
+        return {"lines": len(lines), "longest": longest, "coverage": round(cover, 3), "max_lines": max_lines,
+                "max_words": max_words, "top": top, "why": why,
+                "way_over": bool((max_lines and len(lines) > 2 * max_lines) or longest > 2 * max_words)}
+
+    @staticmethod
+    def amount_fix(band, label, narr):
+        """The note for the next turn when a reply had too much of the target language for the reader."""
+        if band == "A0":
+            rule = f"at most 3 short {label} phrases of 1-4 everyday words; say everything else in {narr}."
+        elif band == "A1":
+            rule = f"at most 5 short {label} lines of 3-6 everyday words; say everything else in {narr}."
+        else:
+            rule = f"{label} lines of at most 10 everyday words; say longer speeches in {narr}."
+        return f"The previous turn had too much {label} for a reader at {band}: {rule}"
+
+    @staticmethod
+    def gate(store, key, n=1):
+        """Count a decision of a quality gate (meta learn_stats["gates"]), for the page's quality line."""
+        if not n:
+            return
+        with store.lock:
+            stats = store.meta_get("learn_stats") or {}
+            gates = dict(stats.get("gates") or {})
+            gates[key] = int(gates.get(key) or 0) + int(n)
+            stats["gates"] = gates
+            store.meta_set("learn_stats", stats)
+
 
 RELATIONS = Relations(STORE)
 WORLD = World(STORE, CARDS, STORIES)
