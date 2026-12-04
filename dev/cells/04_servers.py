@@ -371,9 +371,7 @@ class ServerManager:
             cmd += ["--speculative-config", json.dumps({"method": "mtp", "num_speculative_tokens": 3})]
         elif mtp and p.get("mtp") == "draft" and files.get("draft"):
             # gemma4_assistant drafter: vLLM maps it to gemma4_mtp, it reads the target's KV cache.
-            # DFlash2 (Qwen4): its preset names the method and the 7 tokens of its block.
-            spec = {"model": str(files["draft"]), "num_speculative_tokens": 3, **(p.get("draft_spec") or {})}
-            cmd += ["--speculative-config", json.dumps(spec)]
+            cmd += ["--speculative-config", json.dumps({"model": str(files["draft"]), "num_speculative_tokens": 3})]
         return cmd
 
     def _llama_cmd(self, p, files, ctx, mtp):

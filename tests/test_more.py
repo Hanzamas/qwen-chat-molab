@@ -191,10 +191,6 @@ def test_qwen4_fp8_vllm_cmd_trusts_repo_code_and_uses_mtp_heads(nb):
     kw = json.loads(cmd[cmd.index("--default-chat-template-kwargs") + 1])
     assert kw["reasoning_effort"] == "xhigh"
     assert nb["thinking_kwargs"](p, "medium")["reasoning_effort"] == "high"  # Qwen4 has no "medium"
-    d = P["Qwen4 35B-A3B Uncensored FP8 + DFlash2 (eksperimen) · vLLM"]
-    spec = json.loads(SM._vllm_cmd(d, {"model": "/m", "draft": "/d"}, 262144, True)[-1])
-    assert spec == {"model": "/d", "num_speculative_tokens": 7, "method": "dflash"}
-    assert d["draft_hf"][0] == "RadixArk/Qwen4-35B-A3B-Dflash2" and len(d["draft_hf"][1]) == 40
 
 
 def test_qwen4_download_skips_ggufs_and_config_is_renamed_once(nb, tmp_path, monkeypatch):

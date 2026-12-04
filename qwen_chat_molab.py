@@ -190,20 +190,14 @@ def _(Path, SimpleNamespace, json, os, re, secrets):
         size_gb=60, vllm_args=["--trust-remote-code"], max_ctx=1048576, yarn_max=1048576, yarn_exp=False,
         reasoning_parser="qwen3", tool_parser="qwen3_coder", sampling=_QWEN_SAMPLING,
         thinking=("off", "low", "high", "xhigh"), vision=True)
-    # DFlash2 drafter for Qwen4 35B-A3B (block of 8: 7 drafted tokens, reads hidden states of target layers 19-35).
-    # Its card documents SGLang only; vLLM knows the DFlash2 model, but not tested with Qwen4 here.
-    _Q4_DFLASH2 = ("RadixArk/Qwen4-35B-A3B-Dflash2", "cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7")
 
     # family decides the chat template switches: "qwen" reads reasoning_effort, "gemma" reads enable_thinking.
     # mtp: "heads" = MTP layers inside the GGUF/checkpoint, "draft" = separate drafter, None = off.
-    # draft_spec: extra --speculative-config keys for a vLLM drafter (method, number of tokens).
     # allow: file patterns to download from a vLLM repo (default: the whole repo).
     # config_patch: keys merged into the downloaded config.json (the original kept as config.orig.json).
     # max_ctx = native context; yarn_max = limit with YaRN; yarn_exp = YaRN without an official recipe.
     PRESETS = {
         "Qwen4 35B-A3B Uncensored FP8 · vLLM": dict(_Q4_COMMON, mtp="heads"),
-        "Qwen4 35B-A3B Uncensored FP8 + DFlash2 (eksperimen) · vLLM": dict(
-            _Q4_COMMON, mtp="draft", draft_hf=_Q4_DFLASH2, draft_spec={"method": "dflash", "num_speculative_tokens": 7}),
         "Huihui Qwen3.8 27B abliterated FP8 · vLLM": dict(
             backend="vllm", family="qwen", repo="munekazu/Huihui-Qwen3.8-27B-abliterated-FP8",
             revision="badcb1961b646b3bdf1fc9ebdd9727826a55a48f", size_gb=31, mtp="heads",
@@ -868,9 +862,7 @@ def _(
                 cmd += ["--speculative-config", json.dumps({"method": "mtp", "num_speculative_tokens": 3})]
             elif mtp and p.get("mtp") == "draft" and files.get("draft"):
                 # gemma4_assistant drafter: vLLM maps it to gemma4_mtp, it reads the target's KV cache.
-                # DFlash2 (Qwen4): its preset names the method and the 7 tokens of its block.
-                spec = {"model": str(files["draft"]), "num_speculative_tokens": 3, **(p.get("draft_spec") or {})}
-                cmd += ["--speculative-config", json.dumps(spec)]
+                cmd += ["--speculative-config", json.dumps({"model": str(files["draft"]), "num_speculative_tokens": 3})]
             return cmd
 
         def _llama_cmd(self, p, files, ctx, mtp):

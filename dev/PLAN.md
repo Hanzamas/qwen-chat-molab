@@ -1031,14 +1031,15 @@ Qwen4 GGUF Q8_0 + MTP), perbaikannya:
 
 ### Qwen4 35B-A3B Uncensored FP8 di vLLM (selesai di kode; belum dites di Molab/GPU)
 
-Preset baru (jadi preset pertama, default untuk pemakai baru):
+Preset baru (jadi preset pertama, default untuk pemakai baru). Speculative decoding: MTP saja.
 - **Qwen4 35B-A3B Uncensored FP8 · vLLM**: `miaomiao1233/Qwen4-35B-A3B-Uncensored-Q8-GGUF` @ `5aa96af7`. FP8
   safetensors di root repo (60 GB, format sama dengan `Qwen/Qwen4-35B-A3B-FP8`, tabel n-gram FP8, lapisan MTP ikut).
   MTP heads (`{"method":"mtp","num_speculative_tokens":3}`), konteks native 1M (tanpa YaRN), parser `qwen3` +
   `qwen3_coder`, thinking off/low/high/xhigh (tidak ada medium), vision.
-- **Qwen4 35B-A3B Uncensored FP8 + DFlash2 (eksperimen) · vLLM**: target yang sama, drafter
-  `RadixArk/Qwen4-35B-A3B-Dflash2` @ `cb9d9b21` (`{"method":"dflash","num_speculative_tokens":7}`). Pengganti MTP,
-  bukan tambahan: vLLM cuma terima satu `--speculative-config`.
+- DFlash2 (`RadixArk/Qwen4-35B-A3B-Dflash2`) sempat ditambah sebagai preset eksperimen, lalu dibuang: kode Qwen4Exp
+  di vLLM (juga nightly commit `937ab38` dan image `qwen4`) belum menyediakan tap hidden state untuk drafter
+  (tidak ada `aux_hidden_state`/`SupportsEagle` di `vllm/models/qwen4_exp`), jadi `dflash` tidak jalan. Kartunya
+  cuma dokumentasi SGLang.
 
 Yang ditambah di kode:
 - `fetch(..., allow=...)`: preset vLLM boleh punya `allow` (pola file). Qwen4 cuma ambil `model-*.safetensors`,
@@ -1049,15 +1050,19 @@ Yang ditambah di kode:
   `config.orig.json`; patch selalu mulai dari situ.
 - `--trust-remote-code`: Qwen4Tokenizer dan Qwen4VLProcessor ada di `.py` repo (byte-nya sama dengan repo FP8 resmi
   Qwen; revisi dipatok).
-- `draft_spec` di preset: kunci tambahan untuk `--speculative-config` drafter (method, jumlah token).
 - vLLM per driver: driver ≥ 580 → 0.34.0 (PyPI, cu130); di bawah itu → 0.32.0 (wheel cu129, 0.33/0.34 tidak punya).
   Venv lama dengan 0.32.0 masih dianggap terpasang; Install di driver ≥ 580 menaikkannya ke 0.34.0.
 
 Belum pasti (cek di Molab):
 - Apakah vLLM 0.34/0.32 memuat Qwen4 lewat nama `qwen4_exp` (struktur sama, tapi belum pernah dijalankan).
 - Apakah tokenizer/processor dari `.py` repo jalan dengan transformers yang dipasang vLLM 0.34 (< 5.23).
-- DFlash2 di vLLM untuk Qwen4: kartunya cuma dokumentasi SGLang; tap hidden state lapisan 19–35 di Qwen4Exp belum
-  terbukti. Kalau gagal, server tidak di-restart tanpa drafter (aturan MTP wajib); pakai preset MTP.
+- Tanpa Docker: PR vLLM #71659 "[Model] Add Qwen4 MoE" merge ke main 2026-12-04 (commit `937ab38`), wheel nightly
+  `vllm-0.35.0rc1.dev267+g937ab3837` ada di `https://wheels.vllm.ai/937ab3837e9b19af5e79681c800e3c2edd3920e5/`
+  (torch 2.14.0, transformers < 5.26, CUDA 13; tidak ada cu129). Wheel itu kenal `Qwen4MoeForConditionalGeneration`
+  sendiri (adapter `qwen4_moe` → `qwen4_exp` di `transformers_utils/config.py`), `--engram-config` (`cpu_offload`
+  default true, `disk_offload`), dan `index_share_for_mtp_iteration`. Kalau 0.34 + rename gagal, ganti install ke
+  wheel itu (dipatok commit) dan buang `config_patch`. Rilis stabil terbaru masih 0.34.0 (2026-11-16); PR itu
+  belum tentu masuk 0.35.0.
 - Image Qwen4 memakai `"index_share_for_mtp_iteration": true` di speculative config; vLLM pip mungkin tidak kenal
   kunci itu, jadi tidak dipakai.
 - Tabel n-gram (engram) di vLLM default di RAM host (pinned), bagian GPU ±40 GB. `--engram-config
