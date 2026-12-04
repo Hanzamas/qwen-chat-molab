@@ -320,8 +320,9 @@ def _story_language(full, ctx):
 def _story_amount(full, ctx):
     lv, much = ctx.get("lv"), None
     if lv and lv.get("reader_band") in Reader.LIMITS:  # game mode, a beginner reader (no model call)
+        known, unknown = PROFILE.known(lv["code"], lv["reader_band"])  # the reader's own evidence first
         much = Reader.amount(TXT.lines_in(full, lv["code"]), lv["code"], lv["reader_band"],
-                             skip=Reader.names(ctx["cards"]))
+                             skip=Reader.names(ctx["cards"]), known=known, unknown=unknown)
     ctx["much"] = much
     return list(much["why"]) if much else None
 

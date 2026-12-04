@@ -1850,7 +1850,9 @@ class GameMixin:
         if most and sum(1 for s in TXT.sentences(text) if len(Freq.tokens(s)) > most) > (1 if high else 0):
             why.append(f"sentences of at most {most - self.BOSS_SLACK} words")
         top = self.BOSS_TOP.get(step)
-        if top and Freq.coverage(text, lang, top, skip=names, known=Reader.known(lang, step)) < self.BOSS_COVER:
+        mine, unknown = PROFILE.known(lang, step)  # the reader's own evidence first, then the band's list
+        if top and Freq.coverage(text, lang, top, skip=names, known=Reader.known(lang, step) | mine,
+                                 unknown=unknown) < self.BOSS_COVER:
             why.append("only the most common everyday words")
         if high and len(self._patterns_used(text)) < self.BOSS_STRUCTS_NEED:
             why.append("at least two of these structures: " + ", ".join(p["title"] for p in structs or

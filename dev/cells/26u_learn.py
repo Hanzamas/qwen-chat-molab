@@ -8,7 +8,7 @@ LEARN_CORRECT = """A {level} learner of {lang} wrote this in a roleplay chat:
 {text}
 
 Correct the {langs} in it. Return ONLY JSON:
-{{"corrected": "...", "natural": "...", "natural_tr": "...", "natural_id": "...", "why": ["..."]}}
+{{"corrected": "...", "natural": "...", "natural_tr": "...", "natural_id": "...", "why": ["..."], "types": ["..."]}}
 Rules:
 - "corrected": the learner's text with only the real mistakes fixed (grammar, word order, endings, gender, case,
   spelling, a wrong word). Keep their meaning, their words and their tone wherever they work. Do not rewrite what is
@@ -19,6 +19,8 @@ Rules:
 - "natural_id": the meaning of "natural" in Indonesian. {id_style}
 - "why": one entry per fix that says why, in short plain English (at most 15 words, no grammar terms a learner would
   not know), naming the words. Example: "The verb comes second: 'Dann gehe ich', not 'Dann ich gehe'." Empty when
+  nothing is wrong.
+- "types": one entry per fix, in the order of "why": the kind of mistake, one of {types}, or "other". Empty when
   nothing is wrong."""
 
 LEARN_HELP_WRITE = """A learner wants their character in a roleplay to say something in {lang}. Their draft may be
@@ -497,8 +499,11 @@ class Learner(GameMixin):
                 raise GateStop()
             return got
 
+        kinds = []
+
         def usable(got, _ctx):  # the gate: a correction in the answer (_correction: its shape, quote marks unquoted)
             data = self._correction(lang, original, got)
+            kinds[:] = self.grammar_types(lang, got) if data and not data["ok"] else []
             return GateHit(fail=False, n=0, out=data) if data else "no usable correction"
         data, rec = GATES.run("correction", make, [Gate("correction_json", "correction", usable, counted=False)],
                               store=self.store, tpl="LEARN_CORRECT", trace={"chat_id": chat_id, "mid": uid})
@@ -513,7 +518,7 @@ class Learner(GameMixin):
                 return None  # deleted, or the id is another message now (a database was loaded)
             meta = {k: v for k, v in (m.get("meta") or {}).items() if k != "correction_error"}
             self.store.update_message(uid, meta={**meta, "correction": data})
-        self._correction_signals(chat_id, lang, langs, data, (m.get("meta") or {}).get("inserted") or [])
+        self._correction_signals(chat_id, lang, langs, data, (m.get("meta") or {}).get("inserted") or [], kinds)
         self.skill_add(lang, "write", 2 if data["ok"] else 1, chat_id)
         if not data["ok"]:
             self.engine.vocab_add(original[:500], data["corrected"], "; ".join(data["why"]), data["natural"], lang, "mistake")
@@ -534,11 +539,12 @@ class Learner(GameMixin):
         self.engine.emit("history", chat_id)
         return data
 
-    def _correction_signals(self, chat_id, lang, langs, data, inserted=()):
+    def _correction_signals(self, chat_id, lang, langs, data, inserted=(), types=()):
         """A correction as signals. The words of the reader's own sentences in each language of the message
         (lang_sentences: inserted text and translations out): 1 for a word the fix kept, 0 for one it changed (at most
         SignalLog.WORDS_MAX a language). And per language (item ""): 1 when the message was right, or when only another
-        language's words changed; else 0. Never raises."""
+        language's words changed; else 0. types: the kinds of mistake (grammar_types), each "g:<lang>:<type>" with 0.
+        Never raises."""
         try:
             ok = bool(data.get("ok"))
             kept, per = {}, {}
@@ -559,6 +565,8 @@ class Learner(GameMixin):
             for code, words in per.items():
                 SIGNALS.add("correction", "", int(ok or bool(changed and code not in changed)), chat_id, code)
                 SIGNALS.add_many("correction", list(words.items())[:SignalLog.WORDS_MAX], 1, chat_id, code)
+            if types:  # the kinds of mistake (grammar types), one wrong use per fix
+                SIGNALS.add_many("correction", [(f"g:{lang}:{t}", 0) for t in types], 0, chat_id, lang)
         except Exception:
             pass
 
@@ -566,7 +574,33 @@ class Learner(GameMixin):
         names = " and ".join(Lang.LABEL.get(x, x) for x in langs)
         return LEARN_CORRECT.format(level=self.level(chat_id, lang, c), lang=Lang.LABEL[lang], langs=names, text=text,
                                     tr_rule='always "" (empty).' if lang == "en" else 'the English of "natural".',
-                                    id_style=LEARN_ID_STYLE)
+                                    id_style=LEARN_ID_STYLE,
+                                    types=", ".join(self.GRAMMAR_TYPES.get(lang, self.GRAMMAR_TYPES["en"])))
+
+    # the kinds of mistake a correction names (LEARN_CORRECT "types"), per language; anything else is "other"
+    GRAMMAR_TYPES = {"de": ("article", "case", "word_order", "verb_form", "tense", "preposition", "spelling",
+                            "word_choice"),
+                     "en": ("tense", "article", "preposition", "word_order", "verb_form", "agreement", "spelling",
+                            "word_choice")}
+
+    @classmethod
+    def grammar_types(cls, lang, got, n=8):
+        """The kind of each fix from a correction answer ("types": one per fix), checked against the language's fixed
+        list: "word order" and "Word-Order" are word_order, anything else is "other". [] when there are none."""
+        raw = got.get("types") if isinstance(got, dict) else None
+        if isinstance(raw, str):
+            raw = [raw]
+        if not isinstance(raw, list):
+            return []
+        known = cls.GRAMMAR_TYPES.get(lang, cls.GRAMMAR_TYPES["en"])
+        out = []
+        for x in raw[:n]:
+            if isinstance(x, list):
+                x = x[0] if x else ""
+            t = re.sub(r"[\s-]+", "_", str(x or "").strip().lower())
+            if t:
+                out.append(t if t in known else "other")
+        return out
 
     @traced("correction")
     def _check_text(self, chat_id, lang, text, stop=None):
