@@ -604,6 +604,10 @@ class ChatApp:
                "boss_dispute": ("boss_result", {"id": "id", "qi": "qi"}),
                "rebuild_next": ("rebuild", {"lang": "lang"}), "rebuild_check": ("rebuild_result", {"id": "id"}),
                "quality_test": ("quality_test", {"rounds": "rounds"}), "quality_test_stop": ("quality_test", {}),
+               # the reader (Phase 2): comprehension quests, the quiz, goals, the Me view
+               "quest_answer": ("quest_answer", {"qid": "qid"}), "quiz_answer": ("quiz", {"root": "root"}),
+               "quiz_dismiss": ("quiz", {"root": "root"}), "quiz_set": ("game", {"quiz_on": "on"}),
+               "goals_set": ("game", {}), "me": ("me", {}),
                # the trace (Debug tab, "Why?")
                "trace": ("trace", {"kind": "kind"}), "trace_why": ("trace_why", {"mid": "mid"}),
                "signals": ("signals", {}), "signals_dump": ("signals_dump", {})}
@@ -1486,13 +1490,54 @@ class ChatApp:
         self._learn_job("boss", lambda: self.learner.boss(cid, lang=lang), "Couldn't record the voicemail. Try again.",
                         {"lang": lang or ""})
 
-    def c_boss_check(self, id, answers, reply=""):
+    def c_boss_check(self, id, answers, reply="", inserted=None):
         cid, bid = self._cur(), str(id)
+        # inserted: phrase chips the reader put into the reply (German A0/A1), so a short answer can count
+        ok = isinstance(inserted, list)
+        inserted = [str(x)[:200] for x in inserted if isinstance(x, str) and x.strip()][:20] if ok else []
 
         def run():
-            res = self.learner.boss_check(bid, answers, reply, chat_id=cid)
+            res = self.learner.boss_check(bid, answers, reply, chat_id=cid, inserted=inserted)
             return {**res, "id": bid} if res else None
         self._learn_job("boss_result", run, "Couldn't check your answers. Try again.", {"id": bid})
+
+    # ---------- the reader: comprehension quests, the quiz, goals, the Me view ----------
+
+    def c_quest_answer(self, qid, choice):
+        """The reader picks an option of a comprehension quest (judged here, no model): aux quest_answer {"right",
+        "picked", "answer", "meaning", "quest", "quests", "qid"}; the game panel follows fresh."""
+        qid = str(qid)
+        self._game_answer("quest_answer", lambda cid: {**self.learner.quest_answer(cid, qid, choice), "qid": qid},
+                          {"qid": qid})
+
+    def c_quiz_answer(self, root, choice):
+        """An answer to a reply's comprehension quiz: aux quiz {"root", "quiz", "gain", "first"}."""
+        root = int(root)
+        self._game_answer("quiz", lambda cid: {**self.learner.quiz_answer(cid, root, choice), "root": root},
+                          {"root": root})
+
+    def c_quiz_dismiss(self, root):
+        root = int(root)
+        self._game_answer("quiz", lambda cid: {"root": root, "dismissed": self.learner.quiz_dismiss(cid, root)},
+                          {"root": root})
+
+    def c_quiz_set(self, on):
+        """The comprehension quiz after German replies on or off (this chat)."""
+        def run(cid):
+            self.learner.quiz_set(cid, bool(on))
+            return self.learner.game_state(cid)
+        self._game_answer("game", run, {"quiz_on": bool(on)})
+
+    def c_goals_set(self, goals):
+        """The reader's goals (up to two): the planner weighs quests by them."""
+        def run(cid):
+            self.learner.goals_set(goals)
+            return self.learner.game_state(cid)
+        self._game_answer("game", run)
+
+    def c_me(self):
+        """The Me view (Play tab): aux me."""
+        self._game_answer("me", self.learner.me)
 
     def c_boss_dispute(self, id, qi):
         """The reader says an answer marked wrong is right: it counts (once per question), the boss is scored again

@@ -5,7 +5,7 @@ The scene (the latest story reply):
 {scene}
 Phrases the player knows from the game (id: phrase = meaning):
 {kit}
-{avoid}
+{avoid}{focus}
 Return ONLY JSON: {{"quests": [{{"title": "...", "goal": "...", "hint_chunks": ["id"], "check": "...", "reward": "..."}}]}}
 with three quests, the best one first. Rules for each:
 - "title": at most 5 English words, playful, like "Order a coffee" or "Ask her name".
@@ -654,6 +654,7 @@ class GameMixin:
             self._builder_judge(chat_id, uid, typed, inserted)
         self._count_chunks(lang, typed)
         self._played_today(chat_id)
+        self._chip_judge(chat_id, uid, typed, inserted, lang)
         with self.store.lock:
             q = self._quests(chat_id)
             q["turns"] += 1
@@ -665,16 +666,50 @@ class GameMixin:
 
     @staticmethod
     def _model_active(q):
-        """The active quests the model made and judges (not the English builder quests)."""
+        """The active quests the model made and judges (not the English builder quests, not the comprehension quests
+        judged here)."""
+        return [x for x in q["active"] if x.get("kind") not in ("builder", "pick")]
+
+    @staticmethod
+    def _story_active(q):
+        """The active quests of the story's language (a model quest or a comprehension quest)."""
         return [x for x in q["active"] if x.get("kind") != "builder"]
 
     def _offer_due(self, q):
-        return not self._model_active(q) and len(q["active"]) < self.MAX_QUESTS and q["turns"] >= self.QUEST_TURNS \
+        return not self._story_active(q) and len(q["active"]) < self.MAX_QUESTS and q["turns"] >= self.QUEST_TURNS \
             and time.time() >= float(q.get("next_at") or 0)
 
     def _offer_en_due(self, q):
         return not any(x.get("lang") == "en" for x in q["active"]) and len(q["active"]) < self.MAX_QUESTS \
             and q["turns_en"] >= self.QUEST_TURNS
+
+    def _chip_fixed(self, ch):
+        """The fixed parts of a phrase of the kit, normalised ("Ich hätte gern ___." -> ["ich hätte gern"])."""
+        return [self.norm(x).strip(" .,!?;:") for x in ch["text"].split("___") if self.norm(x).strip(" .,!?;:")]
+
+    def _chip_used(self, typed, inserted, ch):
+        """The message uses this phrase as a chip: an inserted part is one of its fixed parts and is in the message."""
+        low = self.norm(typed)
+        fixed = self._chip_fixed(ch)
+        for ins in inserted or ():
+            n = self.norm(str(ins or "")).strip(" .,!?;:")
+            if n and n in low and (n in fixed or n == " ".join(fixed)):
+                return True
+        return False
+
+    def _chip_judge(self, chat_id, uid, typed, inserted, lang):
+        """An "Answer with a phrase" quest (A0/A1) is done when the message uses one of its phrases as a chip: judged
+        here, no model call. The quests done."""
+        if not inserted:
+            return []
+        kit = {ch["id"]: ch for ch in GAME_CHUNKS.get(lang, [])}
+        done = []
+        for quest in [x for x in self._quests(chat_id)["active"] if x.get("form") == "phrase"]:
+            ch = next((kit[h] for h in quest.get("hint_chunks") or [] if h in kit
+                       and self._chip_used(typed, inserted, kit[h])), None)
+            if ch and self._quest_done(chat_id, quest["id"], f"You used {ch['text']} in the scene!", uid):
+                done.append(quest["id"])
+        return done
 
     def _game_quietly(self, chat_id, uid, delay=0.3):
         """Quests after the reply, in the background slot like corrections: a new turn cancels it (it runs again
@@ -754,7 +789,7 @@ class GameMixin:
         "kind", "at"}], "next_at", "turns", "turns_en", "recent_en": [pattern ids]}. A quest has "lang" and "kind"
         ("story": the model's, judged by the model; "builder": an English sentence pattern, judged without it)."""
         q = self._quests(chat_id)
-        return {**q, "done": list(reversed(q["done"]))[:10]}
+        return {**q, "active": [self.public_quest(x) for x in q["active"]], "done": list(reversed(q["done"]))[:10]}
 
     @staticmethod
     def _clean(text, n):
@@ -809,7 +844,7 @@ class GameMixin:
         rb = Reader.order(band)
         q = self._quests(chat_id)
         seen = [f"{x.get('title', '')} {x.get('goal', '')}" for x in q["active"] + q["done"][-self.RECENT:]
-                + q["recent"][-self.RECENT:] if x.get("kind") != "builder"]
+                + q["recent"][-self.RECENT:] if x.get("kind") not in ("builder", "pick")]
         gctx = {"seen": seen, "scene": scene, "names": names, "similar": self._similar, "fit": self._scene_fit}
         best, best_score = None, None
         for cand in cands:
@@ -871,41 +906,53 @@ class GameMixin:
         if not lang:
             raise self.Error("This story has no language to learn (Style: target language).")
         q = self._quests(chat_id)
-        if len(q["active"]) >= self.MAX_QUESTS or (auto and self._model_active(q)):
+        if len(q["active"]) >= self.MAX_QUESTS or (auto and self._story_active(q)):
             if auto:
                 return None
             raise self.Error("Two quests are running already. Finish or skip one first.")
-        fields = self._quest_make(chat_id, c, lang, stop, LLM.BACKGROUND if auto else LLM.ASKED)
-        if not fields:
-            return None
-        quest = {"id": "q" + secrets.token_hex(4), "lang": lang, "kind": "story", **fields,
-                 "xp": self.QUEST_XP, "created": round(time.time(), 1), "turn": chat.get("head_id"), "done_at": None}
+        # the planner: the form (comprehension at A0/A1 when the story has a line to ask about), the items it builds on
+        band = self.reader(lang)["band"]
+        plan = self._plan_german(chat_id, lang, band)
+        quest = self._pick_quest(chat_id, lang, plan, chat.get("head_id")) if plan["form"] in ("pick", "listen") \
+            else None
+        if not quest:
+            focus, reason = self._plan_focus(chat_id, lang, band)
+            fields = self._quest_make(chat_id, c, lang, stop, LLM.BACKGROUND if auto else LLM.ASKED, focus=focus)
+            if not fields:
+                return None
+            quest = {"id": "q" + secrets.token_hex(4), "lang": lang, "kind": "story",
+                     "form": "write" if self.free_writing(lang, band) else "phrase", **fields,
+                     "xp": self.QUEST_XP, "created": round(time.time(), 1), "turn": chat.get("head_id"), "done_at": None}
+            quest["reason"] = self._quest_reason(quest, reason)
         with self.store.lock:  # read again: a quest may have started meanwhile
             q = self._quests(chat_id)
-            if len(q["active"]) >= self.MAX_QUESTS or (auto and self._model_active(q)):
+            if len(q["active"]) >= self.MAX_QUESTS or (auto and self._story_active(q)):
                 return None
             q["active"].append(quest)
             q["turns"], q["next_at"] = 0, None
             self._save_quests(chat_id, q)
+        quest = self.public_quest(quest)
         self._event(chat_id, {"type": "quest_new", "quest": quest})
         return quest
 
-    def _quest_make(self, chat_id, c, lang, stop, lane, info=None):
+    def _quest_make(self, chat_id, c, lang, stop, lane, info=None, focus=""):
         """A quest's fields for the current scene at the reader's band, not stored: the model offers three (one
         request in `lane`), the best that passes the checks is taken, else a quest made from a phrase of the kit
         (gate quest_template). None when cancelled or when no phrase fits either. info (a dict) gets "candidates" (how
-        many the model gave), "picked" (one of them passed) and "template"."""
+        many the model gave), "picked" (one of them passed) and "template". focus: the planner's line (what to build
+        the quests around), or ""."""
         q = self._quests(chat_id)
         label = Lang.LABEL.get(lang, lang)
         rd = self.reader(lang)
         kit = self.chunks(chat_id, 12)
         scene = self._last_reply(chat_id)[-1500:]
         recent = [x.get("title") for x in q["active"] + q["done"][-self.RECENT:] + q["recent"][-self.RECENT:]
-                  if x.get("title") and x.get("kind") != "builder"]
+                  if x.get("title") and x.get("kind") not in ("builder", "pick")]
         avoid = ("Not one of these (the player had them lately): " + "; ".join(dict.fromkeys(recent)) + "\n") \
             if recent else ""
         prompt = GAME_QUEST.format(lang=label, band=rd["band"], size=self.QUEST_SIZE.get(rd["band"], "a few sentences"),
                                    scene=scene or "(the story is just starting)", avoid=avoid,
+                                   focus=(focus.strip() + "\n") if focus and focus.strip() else "",
                                    kit="\n".join(f"{ch['id']}: {ch['text']} = {ch['en']}" for ch in kit) or "-")
         info = info if isinstance(info, dict) else {}
 
@@ -934,20 +981,16 @@ class GameMixin:
 
     def _pattern_pick(self, recent=()):
         """A sentence pattern for a builder quest at the reader's English band (the lowest band's below it), one band
-        above as a stretch 30% of the time, not one of the last five."""
+        above as a stretch 30% of the time, not one of the last five. The planner (_plan_pattern) picks inside the
+        band: weak or due patterns 70% of the time, else ones not tried yet."""
         pats = GAME_PATTERNS.get("en") or []
+        if not pats:
+            return None
         bands = sorted({p["band"] for p in pats}, key=Reader.order)
         rb = Reader.order(self.reader("en")["band"])
         base = max([b for b in bands if Reader.order(b) <= rb], key=Reader.order, default=bands[0])
         up = [b for b in bands if Reader.order(b) > Reader.order(base)]
-        use = up[0] if up and self._rng.random() < self.STRETCH else base
-        recent = set(recent or ())
-        for pool in ([p for p in pats if p["band"] == use and p["id"] not in recent],
-                     [p for p in pats if p["band"] == base and p["id"] not in recent],
-                     [p for p in pats if p["id"] not in recent], pats):
-            if pool:
-                return self._rng.choice(pool)
-        return None
+        return self._plan_pattern(pats, base, up, recent)
 
     def builder_new(self, chat_id, auto=False):
         """An English builder quest (the English track; no model call): write one English sentence with a pattern of
@@ -970,13 +1013,19 @@ class GameMixin:
                 if auto:
                     return None
                 raise self.Error("Two quests are running already. Finish or skip one first.")
-            pat = self._pattern_pick(q["recent_en"])
+            tl = self._plan_tl()
+            tl.chat, tl.last = chat_id, None
+            try:
+                pat = self._pattern_pick(q["recent_en"])
+            finally:
+                tl.chat = None
             if not pat:
                 return None
             quest = {"id": "q" + secrets.token_hex(4), "lang": "en", "kind": "builder", "pattern": pat["id"],
                      "band": pat["band"], "title": pat["title"], "goal": pat["goal"], "example": pat["example"],
                      "hint_chunks": [], "check": pat["goal"], "reward": "", "xp": self.QUEST_XP,
-                     "created": round(time.time(), 1), "turn": chat.get("head_id"), "done_at": None}
+                     "created": round(time.time(), 1), "turn": chat.get("head_id"), "done_at": None,
+                     "form": "speak" if "speak_en" in self.goals() else "write", "reason": self._pattern_reason(pat)}
             q["active"].append(quest)
             q["turns_en"] = 0
             q["recent_en"] = (q["recent_en"] + [pat["id"]])[-self.PATTERN_RECENT:]
@@ -1319,13 +1368,18 @@ class GameMixin:
             n = 0
         SIGNALS.add_many("quest_giveup" if n >= self.GIVEUP_TURNS else "quest_skip", self._quest_items(quest), 1,
                          chat_id, quest.get("lang") or "")
+        self._plan_outcome(chat_id, quest.get("lang") or self._game_lang(chat_id),
+                           "giveup" if n >= self.GIVEUP_TURNS else "skip")
         return self.quests(chat_id)
 
     GIVEUP_TURNS = 2  # a Skip after this many of the reader's turns with the quest is giving it up
 
     @staticmethod
     def _quest_items(quest):
-        """A quest's signal items: its pattern (an English builder quest) or its phrases (chunks), else ""."""
+        """A quest's signal items: its pattern (an English builder quest) or its phrases (chunks), else "" (a
+        comprehension quest: its words are graded by quest_answer)."""
+        if quest.get("kind") == "pick":
+            return [""]
         if quest.get("pattern"):
             return [f"p:{quest['pattern']}"]
         return [f"c:{x}" for x in quest.get("hint_chunks") or [] if isinstance(x, str) and x][:10] or [""]
@@ -1337,6 +1391,7 @@ class GameMixin:
         quest = self._drop_quest(chat_id, qid, "bad")
         self._gate("quest_bad")
         SIGNALS.add_many("quest_bad", self._quest_items(quest), 1, chat_id, quest.get("lang") or "")
+        self._plan_outcome(chat_id, quest.get("lang") or self._game_lang(chat_id), "bad")
         self._remember_bad("quest", f"{quest.get('title', '')}: {quest.get('goal', '')}")
         if quest.get("kind") == "builder":
             return {"quests": self.quests(chat_id), "quest": self.builder_new(chat_id)}
@@ -1424,6 +1479,7 @@ class GameMixin:
                                     f"now, naturally: {quest['reward']}", after=uid)
         self._gain(chat_id, quest.get("lang") or self._game_lang(chat_id),
                    float(quest.get("xp") or self.QUEST_XP) if xp is None else float(xp), "quest")
+        self._plan_outcome(chat_id, quest.get("lang") or self._game_lang(chat_id), "done")
         self._event(chat_id, {"type": "quest_done", "quest": quest, "why": why})
         SIGNALS.add_many("quest_done", self._quest_items(quest), 1, chat_id, quest.get("lang") or "")
         self._badge(chat_id, "first_quest")
@@ -2108,7 +2164,7 @@ class GameMixin:
             keep = sorted(done, key=lambda k: done[k].get("at") or 0)[-3:]
             self.store.meta_set("learn_boss_done", {k: done[k] for k in keep})
 
-    def boss_check(self, boss_id, answers, reply="", chat_id=None, stop=None):
+    def boss_check(self, boss_id, answers, reply="", chat_id=None, stop=None, inserted=()):
         """Score a boss: the questions here (70 points), the reply through the correction (30: right 30, an attempt
         in the language 25, anything else 5), so three right answers pass, and two with an attempt at a reply. An
         English boss's reply asks for a structure (reply_pattern, _pattern_hit): used and right 30, used 25, English
@@ -2140,6 +2196,8 @@ class GameMixin:
             if self.dead or stop.is_set():
                 return None
             in_lang = self.own_words(reply, lang) > 0
+            if not in_lang and not pid and not self.free_writing(lang, b.get("band") or self.reader(lang)["band"]):
+                in_lang = self._short_attempt(reply, lang, inserted)  # A0/A1: a phrase chip or a short phrase
             ok = bool(fix and fix["ok"])
             if pid:  # the English boss asked for a structure: used and right 30, used 25, English 20, else 5
                 # the builder judge's gates: typos fixed, a real sentence, not the example or a line of the voicemail
@@ -2184,6 +2242,17 @@ class GameMixin:
                                       "next_before": before["next_band"], "chat_id": cid, "disputed": [],
                                       "at": round(time.time(), 3)})
         return res
+
+    def _short_attempt(self, reply, lang, inserted=()):
+        """A beginner's reply to a boss that is a full attempt: it uses a phrase of the kit (typed or as a chip), or it
+        is a short phrase (4 words at most) with a word of the language."""
+        if any(self._chip_used(reply, inserted, ch) for ch in GAME_CHUNKS.get(lang, [])):
+            return True
+        low = self.norm(reply)
+        if any(rx.search(low) for _, rx in self._chunk_patterns(lang)):
+            return True
+        words = TXT.words(reply)
+        return 1 <= len(words) <= 4 and (TXT.lang_of(reply) == lang or any(Freq.word_lang(w) == lang for w in words))
 
     def boss_dispute(self, boss_id, qi, chat_id=None):
         """The reader says an answer marked wrong is right ("This answer is right"): it counts as right (once per
@@ -2435,8 +2504,8 @@ class GameMixin:
         ...}, "badges", "daily": {"done_today", "due"}, "collection": {"total", "mastered"}, "quality": {gate: count}
         (what the quality gates caught), "bad": [{"kind", "text", "at"}] (what the reader marked bad, the last 20),
         "readers": {lang: reader}, "bosses": {lang: boss status}, "en_on": the English track, "quality_test": the last
-        quality test or None, "misses": pattern_misses() (sentences the builder patterns missed)}. "reader" and "boss"
-        are the story language's."""
+        quality test or None, "misses": pattern_misses() (sentences the builder patterns missed), "plan": the reader's
+        goals, tiredness and quiz switch (plan_state)}. "reader" and "boss" are the story language's."""
         chat = self.store.chat(chat_id) if chat_id else None
         c = self.prompt.ctx(chat_id) if chat else None
         on = bool(c) and Reader.game_on(c)
@@ -2453,4 +2522,5 @@ class GameMixin:
                 "daily": {"done_today": self._daily_done_today(), "due": due},
                 "collection": {"total": col["total"], "mastered": col["mastered"]}, "quality": self.quality(),
                 "bad": [x for x in self.store.meta_get("learn_bad") or [] if isinstance(x, dict)][-self.BAD_KEEP:],
-                "quality_test": self.quality_test_state(), "misses": self.pattern_misses()}
+                "quality_test": self.quality_test_state(), "misses": self.pattern_misses(),
+                "plan": self.plan_state(chat_id if chat else None)}

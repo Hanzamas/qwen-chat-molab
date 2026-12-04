@@ -105,7 +105,7 @@ class LearnError(RuntimeError):
     """A learning task failed in a way the reader is told as it is (not as "nothing to practice with")."""
 
 
-class Learner(GameMixin):
+class Learner(GameMixin, ReaderMixin):
     """The trilingual learning pack: the reader is Indonesian and learns German and English from the story.
     On request: corrections of the player's foreign lines, help writing a line, one sentence for every subject, a
     translation challenge from the story, a short daily session, and skill points. In the background (newest replies of
@@ -862,6 +862,11 @@ class Learner(GameMixin):
             elif self._rarity_due():  # game mode: old word cards get a rarity, a batch at a time
                 with LLM_CLIENT.lane(LLM.BACKGROUND):
                     self.fill_rarity(stop=e.bg_cancel)
+            else:
+                quiz = self._next_quiz()  # game mode: the comprehension quiz after a German reply (every 4 at most)
+                if quiz and not e.busy:
+                    with LLM_CLIENT.lane(LLM.BACKGROUND):
+                        self.quiz_make(*quiz, stop=e.bg_cancel)
         finally:
             e.end_bg()
 

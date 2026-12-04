@@ -48,6 +48,10 @@ GATE_WHY = {
     "story_slop": "The reply read like machine-made prose.",
     "story_garbled": "The reply broke, so it was written again.",
     "story_empty": "The reply came back empty, so it was written again.",
+    "quiz_shape": "A quick question came back in a broken form, so none was shown.",
+    "quiz_quote": "A quick question had no line from the reply behind it, so none was shown.",
+    "quiz_options": "A quick question had the same option twice, so none was shown.",
+    "quiz_match": "A quick question's answer did not match the line's meaning, so none was shown.",
 }
 
 # Short names of the checks (the "Why?" view's "Checked: ..." line).
@@ -57,6 +61,7 @@ GATE_LABEL = {
     "boss_options": "options", "boss_level": "level", "boss_match": "word matching", "boss_wrong_key": "answer key",
     "boss_guessable": "guessing", "quest_pick": "quest checks", "judge_no_quote": "quote",
     "builder_claim_no": "quote", "rarity_list": "word list", "correction_json": "form",
+    "quiz_shape": "form", "quiz_quote": "quote", "quiz_options": "options", "quiz_match": "meaning",
 }
 
 
@@ -66,7 +71,8 @@ KIND_LABEL = {
     "continuity": "Continuity check", "speaker": "Next speaker", "quest": "Quest", "judge": "Quest judge",
     "claim": "Quest check", "boss": "Boss", "rarity": "Word rarity", "correction": "Correction",
     "translate": "Translation", "word_order": "Word order", "study": "Study", "help_write": "Writing help",
-    "switch": "Sentence work", "meanings": "Meanings", "challenge": "Challenge", "other": "Other",
+    "switch": "Sentence work", "meanings": "Meanings", "challenge": "Challenge", "quiz": "Quick question",
+    "other": "Other",
 }
 
 
