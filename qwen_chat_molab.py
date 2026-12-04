@@ -4302,6 +4302,11 @@ def _(Freq, re):
     _BASE = (r"(?:tell|say|go|come|ask|call|do|see|know|take|bring|wait|listen|help|try|think|check|stay|leave|study|eat|"
              r"buy|give|make|send|forget|lose|find|meet|win|write|speak|break|pay|finish|sleep|answer|wake|stop|close|open|"
              r"clean|cook|learn|watch|look|use)")
+    # Base forms after a subject and have/had ("I have finish", "she had listen"): verbs only, no noun reading ("I had
+    # help", "we had break").
+    _BASE_VERB = (r"(?:tell|say|go|ask|do|see|know|take|bring|listen|think|eat|buy|give|make|send|forget|lose|find|meet|"
+                  r"win|write|speak|finish|wake|fall|begin|choose|steal|understand|hear|arrive|decide|forgive|sell|teach|"
+                  r"catch|throw|feel|spend|happen|realize|realise)")
     # Words ending in -ed that are no participle.
     _NOT_PART = (r"(?:talented|skilled|qualified|crooked|naked|wicked|sacred|beloved|indeed|need|speed|seed|bleed|feed|"
                  r"breed|red|bed|wed|shed)")
@@ -4340,21 +4345,28 @@ def _(Freq, re):
         ("because", "A2", "A reason with because",
          "Write your next action as one English sentence that says why, with 'because'.",
          "I open the window because it is hot.",
-         r"\bbecause\b|\bcause\s+(?:i|you|he|she|we|they|it|my|the|there|this)\b"
-         r"|\b(?:coz|cuz|cos|bcoz|bcuz|bcs|becoz)\s+\w+"),
+         r"^(?!\W*(?:because|cause|coz|cuz|cos|bcoz|bcuz|bcs|becoz|becuz|becos|bcos|bcz)\s+of\s+(?:[\w'’]+\W*){1,4}$).*?"
+         r"(?:\bbecause\b|\bcause\s+(?:i|you|he|she|we|they|it|my|the|there|this)\b"
+         r"|\b(?:coz|cuz|cos|bcoz|bcuz|bcs|becoz|becuz|becos|bcos|bcz)\s+\w+)"),
         ("so", "A2", "A result with so",
          "Write one English sentence that joins a fact and its result with 'so'.",
          "It was late, so we took a taxi.",
-         r"\bso\s+(?:i|you|he|she|we|they|it|there|the|my|our|his|her|their)\s+\w+"),
+         r"\bso\s+(?:i|you|he|she|we|they|it|there|the|my|our|his|her|their)\s+\w+"
+         # An order or a "let's" as the result, after a clause of two words or more ("It's late, so let's go").
+         r"|\b\w+\s+[\w'’]+[,;]\s*so\s+(?:let['’]?s|let|please|just|don['’]t|go|come|leave|tell|take|give|call|wait|stop|"
+         r"help|bring)\b"),
         ("but", "A2", "A contrast with but",
          "Write one English sentence that joins two different ideas with 'but'.",
          "I like coffee, but I don't like tea.",
-         r"^(?!.*\bnot\s+only\b).*?\b(?!(?:everyone|everybody|everything|anyone|anybody|anything|nobody|nothing|none|all|"
+         # "Everyone came but Dina": "but" is "except" (one word after it, an "everyone" before it).
+         r"^(?!.*\bnot\s+only\b)(?!.*\b(?:everyone|everybody|everything|anyone|anybody|anything|nobody|nothing|no\s+one|"
+         r"none|all)\b[^,;]*\bbut\s+[\w'’]+\W*$)"
+         r".*?\b(?!(?:everyone|everybody|everything|anyone|anybody|anything|nobody|nothing|none|all|"
          r"last|help|nowhere|anywhere)\b)\w+[,;]?\s+but\s+(?!also\b)\w+"),
         ("when", "A2", "A time clause with when",
          "Write one English sentence that says what happens when something else happens, with 'when'.",
          "When I see her, I always smile.",
-         r"^(?!.*\b(?:" + _ASK_IN + r"|since|say|said)\s+when\b)(?!\W*when\b.*\?\W*$).*?\bwhen\s+"
+         r"^(?!.*\b(?:" + _ASK_IN + r"|since|say|said)\s+wh?en\b)(?!\W*wh?en\b.*\?\W*$).*?\bwh?en\s+"
          r"(?!(?:is|are|was|were|do|does|did|will|would|can|could|should|shall|may|might|must|have|has|had|not|to)\b)"
          r"\w+\s+\w+"),
         ("there_is", "A2", "There is, there are",
@@ -4374,7 +4386,7 @@ def _(Freq, re):
         ("have_to", "A2", "Have to",
          "Say something you or someone has to do, with 'have to' or 'must'.",
          "I have to go to class now.",
-         r"\b(?:have|has|had|['’]ve)\s+(?:got\s+)?to\s+\w+|\bgotta\s+\w+|\bneed(?:s|ed)?\s+to\s+\w+"
+         r"\b(?:have|hav|has|had|['’]ve)\s+(?:got\s+)?to\s+\w+|\b(?:gotta|hafta)\s+\w+|\bneed(?:s|ed)?\s+to\s+\w+"
          r"|\bmust(?:n['’]t|\s+not)?\s+(?!have\s+(?:not\s+|never\s+|already\s+|just\s+)?" + _PPART + r"\b|['’]ve\b"
          r"|be\s+(?:so\s+|very\s+|really\s+)?(?:tired|exhausted|hungry|starving|thirsty|sleepy|joking|kidding|crazy|mad|"
          r"new|mistaken|lost|lonely|sad|upset|worried|nervous|scared|cold|freezing|sick|bored|confused|the|a|an|my|your|"
@@ -4387,15 +4399,16 @@ def _(Freq, re):
         ("polite", "A2", "A polite request",
          "Ask someone in this scene for something politely, with 'Could you' or 'Can you'.",
          "Could you help me with my bag, please?",
-         r"(?:^\W*|[,;:]\s*|\b(?:please|so|and|but|then|now|also|maybe|hey|sorry|excuse\s+me|hi|hello)\s+)"
-         r"(?:could|can|would|will)\s+you\s+(?:please\s+|maybe\s+|possibly\s+)?(?!(?:be|believe|imagine|like|love|not)\b)\w+"
-         r"|\b(?:would|do)\s+you\s+mind\b"
+         r"(?:^\W*|[,;:]\s*|\b(?:please|pls|plz|so|and|but|then|now|also|maybe|hey|sorry|excuse\s+me|hi|hello)\s+)"
+         r"(?:could|cud|can|would|will)\s+(?:you|u)\s+(?:please\s+|pls\s+|maybe\s+|possibly\s+)?"
+         r"(?!(?:be|believe|imagine|like|love|not)\b)\w+"
+         r"|\b(?:would|do)\s+(?:you|u)\s+mind\b"
          r"|(?:^\W*|[,;:]\s*|\b(?:please|so|and|but|then|now|hey|sorry|excuse\s+me|hi|hello)\s+)(?:could|can|may)\s+i\s+"
          r"(?:please\s+)?(?:have|get|ask|borrow|sit|use|try|see|come|take|order|pay|leave|join|speak|talk)\b"),
         ("too_enough", "A2", "Too and enough",
          "Write one English sentence with 'too ... to' or '... enough to'.",
          "The bag is too heavy to carry.",
-         r"\btoo\s+(?:\w+\s+)?\w+\s+(?:to|for)\s+\w+|\b\w+\s+enough\s+(?:to|for)\s+\w+|\benough\s+\w+\s+(?:to|for)\s+\w+"),
+         r"\btoo+\s+(?:\w+\s+)?\w+\s+(?:to|for)\s+\w+|\b\w+\s+enough\s+(?:to|for)\s+\w+|\benough\s+\w+\s+(?:to|for)\s+\w+"),
         # B1
         ("first_cond", "B1", "First conditional",
          "Write one English sentence with 'if' and 'will': what happens if something comes true.",
@@ -4406,6 +4419,8 @@ def _(Freq, re):
          "Compare two things or people in one English sentence, with '...er than' or 'more ... than'.",
          "This café is cheaper than the one on the corner.",
          r"\b(?!" + _NO_COMP + r"\b)(?:\w+er|more\s+\w+|less\s+\w+|better|worse)\s+than\b"
+         r"|\b(?!" + _NO_COMP + r"\b)(?:\w+er|more\s+\w+|less\s+\w+|better|worse)\s+then\s+(?:me|you|him|her|us|them|mine|"
+         r"yours|his|hers|ours|theirs|the|my|your|our|their|before|yesterday|\w+['’]s)\b"
          r"|\b(?:more|less)\s+than\b(?!\s+(?:\d+|one|two|three|four|five|ten|a\s+(?:hundred|thousand|million))\b)"
          r"|\bas\s+(?!(?:well|soon|long|far|much|many|usual|always|if|though|for)\b)\w+\s+as\b"),
         ("going_to", "B1", "Going to",
@@ -4424,7 +4439,10 @@ def _(Freq, re):
          r"finally\s+|recently\s+|really\s+|also\s+)?(?!(?:got|" + _NOT_PART[3:-1] + r")\b)" + _PPART + r"\b"
          r"|['’]s\s+(?:never\s+|already\s+|just\s+)?(?:been|gone|done|had)\b"
          r"|\b(?:have|has|haven['’]t|hasn['’]t)\s+(?:i|you|he|she|it|we|they)\s+(?:ever\s+|never\s+|already\s+|just\s+|"
-         r"really\s+)?(?!(?:got|" + _NOT_PART[3:-1] + r")\b)" + _PPART + r"\b"),
+         r"really\s+)?(?!(?:got|" + _NOT_PART[3:-1] + r")\b)" + _PPART + r"\b"
+         r"|\b(?:i|you|he|she|it|we|they)\s+(?:have|has|['’]ve)\s+(?:never\s+|already\s+|just\s+|ever\s+|not\s+)?"
+         + _BASE_VERB + r"\b"
+         r"|\b(?:have|has)\s+(?:i|you|he|she|it|we|they)\s+(?:ever\s+|never\s+|already\s+|just\s+)?" + _BASE_VERB + r"\b"),
         ("used_to", "B1", "Used to",
          "Tell something that was true before but is not now, with 'used to'.",
          "I used to live in Jakarta.",
@@ -4445,11 +4463,12 @@ def _(Freq, re):
          r"(?:i|you|he|she|we|they|is|are|was|were|has|have|had|can|could|will|would|\w+s|\w+ed)\b"
          r"|\b(?:something|anything|everything|nothing|someone|anyone|everyone|somebody|anybody|everybody|nobody|people|"
          r"one|thing|place|person)\s+that\s+(?:i|you|he|she|we|they|is|are|was|were|has|have|had|can|could|will|would|"
-         r"makes|made)\b"),
+         r"makes|made)\b"
+         r"|\bit(?:\s+is|\s+was|['’]s)\s+(?:not\s+)?(?:only\s+)?(?-i:[A-Z])\w+\s+that\s+\w+"),
         ("although", "B1", "Although",
          "Write one English sentence with 'although' or 'even though'.",
          "Although I was tired, I went to the party.",
-         r"\balthough\b|\balt(?:ho|hou)\s+\w+|\beven\s+(?:though|tho|thou)\b"
+         r"\balthough\b|\balt(?:ho|hou)\s+\w+|\beven\s*(?:though|tho|thou)\b"
          r"|(?<!\bas\s)\b(?:though|tho)\s+(?:i|you|he|she|we|they|it|the|my|there|his|her|our|their|this|that)\s+\w+"),
         ("unless", "B1", "Unless",
          "Write one English sentence with 'unless'.",
@@ -4464,8 +4483,11 @@ def _(Freq, re):
         ("passive", "B1", "The passive",
          "Write one English sentence about what is or was done to something (The door was opened...).",
          "The window was broken by the storm.",
-         r"\b(?:am|is|are|was|were|be|been|being|get|gets|got)\s+(?:not\s+|being\s+|already\s+|just\s+|never\s+|also\s+|"
+         r"\b(?:am|is|are|was|were|be|been|being)\s+(?:not\s+|being\s+|already\s+|just\s+|never\s+|also\s+|"
          r"always\s+)?(?!" + _ADJ_ED + r"\b)" + _PASSIVE_PART + r"\b"
+         # "get lost", "got stuck": no one did it to them.
+         r"|\b(?:get|gets|got|getting)\s+(?:not\s+|already\s+|just\s+|never\s+|also\s+|always\s+)?"
+         r"(?!(?:" + _ADJ_ED[3:-1] + r"|lost|stuck|started|dressed|drunk|engaged)\b)" + _PASSIVE_PART + r"\b"
          r"|['’](?:s|re|m)\s+(?:not\s+|being\s+|already\s+|just\s+|never\s+|also\s+|always\s+)?(?!" + _ADJ_ED + r"\b)"
          + _PASSIVE_PART + r"\b"
          r"|\b(?:is|are|was|were|be|been)\s+used\s+to\s+(?!" + _DET_PRON + r"\b)(?!\w{3,}ing\b)\w+"
@@ -4476,7 +4498,9 @@ def _(Freq, re):
          r"\b(?:said(?!\s+to\s+(?:have|be)\b)|told\s+\w+(?:\s+\w+)?|explained|mentioned|promised|admitted|replied|answered"
          r"|asked(?:\s+\w+){0,2}\s+(?:if|whether|where|when|why|how|what|who|which))\s+(?:that\s+)?(?:\w+\s+){1,3}?"
          r"(?:was|were|had|would|could|should|might|did|didn['’]t|wasn['’]t|weren['’]t|wanted|needed|liked|knew|will|"
-         r"won['’]t|is|are|can|has|\w{2,}ed)\b"),
+         r"won['’]t|is|are|can|has|\w{2,}ed)\b"
+         r"|\b(?:said|told\s+\w+)\s+(?:that\s+)?(?:i|you|he|she|we|they|it)\s+(?:\w+\s+)?" + _PAST + r"\b"
+         r"|\b(?:said|told\s+\w+)\s+that\s+(?:the|my|your|his|her|our|their)\s+(?:\w+\s+)?\w+\s+\w+"),
         ("rather", "B1", "I'd rather",
          "Say what you would prefer, with 'I'd rather' or 'I would prefer'.",
          "I'd rather walk than take the bus.",
@@ -4485,7 +4509,7 @@ def _(Freq, re):
          "Ask something politely in a longer way (Do you know where...?).",
          "Do you know where the library is?",
          r"\b(?:know|tell\s+me|wonder(?:ing)?|ask(?:ed)?(?:\s+\w+){0,2}|idea|sure|remember|explain|understand)\s+"
-         r"(?:if|whether|where|when|why|how|what|who|which)\s+(?!to\b)"
+         r"(?:if|whether|where|when|why|how|what|who|whose|which)\s+(?!to\b)"
          r"(?:i|you|he|she|we|they|it|the|this|that|there|my|your|his|her|our|their|\w+)\s+\w+"),
         # B2
         ("third_cond", "B2", "Third conditional",
@@ -4494,7 +4518,10 @@ def _(Freq, re):
          r"\bif\s+[^.!?]*?(?:\bhad|['’]d|\bhadn['’]t|\bwould\s+have|\bwould['’]ve)\s+(?:not\s+|never\s+)?\w+[^.!?]*?"
          r"\b(?:would|could|might|should)(?:n['’]t|\s+not)?(?:\s+have|['’]ve)\b"
          r"|\b(?:would|could|might)(?:n['’]t|\s+not)?(?:\s+have|['’]ve)\s+\w+[^.!?]*?\bif\s+[^.!?]*?"
-         r"\b(?:had|hadn['’]t|would\s+have)\s+"),
+         r"\b(?:had|hadn['’]t|would\s+have)\s+"
+         # The past simple where the past perfect belongs ("If I knew, I would have come"): a try that counts.
+         r"|\bif\s+[^.!?]*?\b" + _IF_PAST + r"\b[^.!?]*?\b(?:would|could|might)(?:n['’]t|\s+not)?(?:\s+have|['’]ve)\s+"
+         + _PPART + r"\b"),
         ("past_perfect", "B2", "Past perfect",
          "Tell what had already happened before something else, with 'had' + a past participle.",
          "When we arrived, the train had already left.",
@@ -4505,7 +4532,9 @@ def _(Freq, re):
          r"|^\W*(?:had|hadn['’]t)\s+(?:i|you|he|she|we|they|it|the\s+\w+)\s+(?:never\s+|already\s+|just\s+|not\s+|"
          r"ever\s+|only\s+)?" + _PPART + r"\b"
          r"|\b(?:hardly|scarcely|barely|no\s+sooner|never|seldom|rarely)\s+had\s+(?:i|you|he|she|we|they|it|the\s+\w+)\s+"
-         r"(?:\w+\s+)?" + _PPART + r"\b"),
+         r"(?:\w+\s+)?" + _PPART + r"\b"
+         r"|\b(?:i|you|he|she|we|they|it)\s+(?:had|hadn['’]t)\s+(?:never\s+|already\s+|just\s+|not\s+|ever\s+)?"
+         + _BASE_VERB + r"\b"),
         ("whose_where", "B2", "Whose and where",
          "Describe a person or place with 'whose' or 'where' (the café where we met...).",
          "This is the café where we first met.",
@@ -4518,16 +4547,17 @@ def _(Freq, re):
         ("wish", "B2", "I wish",
          "Say what you wish were different, with 'I wish' (I wish I had...).",
          "I wish I had more time.",
-         r"\bwish(?:ed|es)?\s+(?:that\s+)?(?:i|you|he|she|we|they|it|there|the|my|our|people)\s+(?:\w+\s+)?"
+         r"\bwh?ish(?:ed|es)?\s+(?:that\s+)?(?:i|you|he|she|we|they|it|there|the|my|our|people)\s+(?:\w+\s+)?"
          r"(?:was|were|had|could|would|knew|did|didn['’]t|wasn['’]t|weren['’]t|hadn['’]t|couldn['’]t|wouldn['’]t|went|"
          r"saw|came|got|made|spoke|took|gave|found|felt|left|met|ran|sat|wrote|understood|lost|bought|brought|told|said|"
          r"thought|heard|\w{2,}ed)\b"
-         r"|\bwish(?:ed|es)?\s+(?:that\s+)?(?:i|we)\s+(?:have|has|can|am|is|are|will)\b|\bif\s+only\s+\w+"),
+         r"|\bwh?ish(?:ed|es)?\s+(?:that\s+)?(?:i|we)\s+(?:have|has|can|am|is|are|will)\b|\bif\s+only\s+\w+"),
         ("modal_perfect", "B2", "Should have, might have",
          "Talk about the past with 'should have', 'must have' or 'might have'.",
          "You should have told me earlier.",
          r"\b(?:should|must|might|may|could|ought\s+to)(?:n['’]t|\s+not)?(?:\s+have|['’]ve|\s+of)\s+"
-         r"(?:not\s+|never\s+|already\s+)?(?:" + _PART + "|" + _ERR_PART + "|" + _BASE + r")\b"
+         r"(?:not\s+|never\s+|already\s+|just\s+|really\s+|probably\s+|definitely\s+|easily\s+|even\s+|also\s+|"
+         r"totally\s+)?(?:" + _PART + "|" + _ERR_PART + "|" + _BASE + r")\b"
          r"|\b(?:shoulda|coulda|musta|mighta)\s+\w+"),
         ("not_only", "B2", "Not only ... but also",
          "Write one English sentence with 'not only ... but (also)'.",
@@ -4536,12 +4566,15 @@ def _(Freq, re):
         ("so_that", "B2", "So ... that",
          "Write one English sentence with 'so ... that' or 'such a ... that'.",
          "It was so cold that we stayed inside.",
-         r"\b(?:so\s+(?:\w+\s+)?\w+|such\s+(?:a\s+|an\s+)?(?:\w+\s+){0,2}\w+)\s+that\s+(?:i|you|he|she|we|they|it|the|my|"
-         r"there|nobody|everyone|no\s+one|people)\b"),
+         r"\b(?:so+\s+(?:\w+\s+)?\w+|such\s+(?:a\s+|an\s+)?(?:\w+\s+){0,2}\w+)\s+that\s+(?:i|you|he|she|we|they|it|the|my|"
+         r"there|nobody|everyone|no\s+one|people)\b"
+         # "that" left out: a result that could not or nearly did not happen ("so tired I couldn't think").
+         r"|\bso+\s+(?!that\b)(?:\w+\s+)?\w+\s+(?:i|you|he|she|we|they|it|everyone|nobody|people)\s+"
+         r"(?:could(?:n['’]t|\s+not)?|can['’]t|cannot|can\s+not|didn['’]t|almost|nearly|had\s+to)\b"),
         ("the_more", "B2", "The more ..., the more",
          "Write one English sentence with 'the more ..., the more' (or 'the better').",
          "The more I practise, the better I get.",
-         r"\bthe\s+" + _MORE + r"\b[^.!?]*?,?\s*\bthe\s+" + _MORE + r"\b"
+         r"\bthe\s+" + _MORE + r"\s+(?!the\b)\w[^.!?]*?,?\s*\bthe\s+" + _MORE + r"\b"
          r"|^\W*(?:more|less)\s+(?:i|you|he|she|we|they)\s+\w+[^.!?]*?\b(?:more|less)\s+(?:i|you|he|she|we|they)\b"),
         ("no_matter", "B2", "No matter what",
          "Write one English sentence with 'no matter what/how' or 'whatever'.",
@@ -4553,26 +4586,36 @@ def _(Freq, re):
         ("participle", "C1", "A participle clause",
          "Start one English sentence with an -ing or -ed clause (Walking to the door, I...).",
          "Walking to the door, I hear someone laugh.",
-         r"^\W*(?:having\s+(?:not\s+)?\w+|(?:not\s+)?(?!(?:something|nothing|anything|everything|morning|evening|during|"
-         r"king|thing|ring|bring|sing|spring|string|wing|ceiling|building|darling|pudding|wedding|meeting|ending|"
+         r"^\W*(?:having\s+(?:not\s+)?\w+|(?:being|(?:not\s+)?(?!(?:something|nothing|anything|everything|morning|evening|"
+         r"during|king|thing|ring|bring|sing|spring|string|wing|ceiling|building|darling|pudding|wedding|meeting|ending|"
          r"beginning|amazing|interesting|boring|exciting|surprising|annoying|embarrassing|disappointing|shocking|"
          r"confusing|relaxing|charming|stunning|frightening|terrifying|tiring|according|including|regarding|concerning|"
-         r"excluding|following|pending)\b)\w{3,}ing\b[^,.!?]{0,80},|(?!" + _NOT_PART + r"\b)" + _PART
+         # An -ing word with its own verb before the comma is the subject ("Being late is bad, I know"): no clause.
+         r"excluding|following|pending)\b)\w{3,}ing)\b(?:(?!\b(?:is|are|was|were|makes|made)\b)[^,.!?]){0,80},"
+         # A participle that is also the base form starts an order ("Come on, ...", "Put it down, ...").
+         r"|(?!(?:" + _NOT_PART[3:-1] + r"|come|become|run|put|let|shut|cut|hit)\b)" + _PART
          + r"\s+(?:by|in|with|from|at|for|after|of|on|into|about|over|under)\b[^,.!?]{0,80},)"),
         ("inversion", "C1", "Inversion",
          "Start one English sentence with 'Never have I...', 'Rarely do...' or 'Not only did...'.",
          "Never have I seen such a beautiful sunset.",
-         r"^\W*(?:never\s+(?:before\s+)?|rarely|seldom|hardly|scarcely|little|no\s+sooner|not\s+once|not\s+only|nowhere|"
+         r"^\W*(?:never(?:\s+before)?|rarely|seldom|hardly|scarcely|little|no\s+sooner|not\s+once|not\s+only|nowhere|"
          r"at\s+no\s+time|under\s+no\s+circumstances|only\s+(?:then|later|now|once|after\s+\w+|when\s+\w+(?:\s+\w+)?))"
+         r"(?:\s+in\s+(?:all\s+)?(?:my|his|her|our|their|your|the)(?:\s+\w+){1,3}?)?"
          r"\s*,?\s*(?:have|has|had|did|do|does|was|were|is|are|will|would|could|can|should|shall|might|must)\s+"
          r"(?:i|you|he|she|we|they|it|there|the|my|anyone|nobody|someone)\b"),
         ("cleft", "C1", "A cleft sentence",
          "Put weight on one part, with 'What I need is...' or 'It was ... who...'.",
          "What I really need is a strong coffee.",
-         r"^\W*(?:all\s+)?what\s+(?:i|you|he|she|we|they)\s+(?:\w+\s+){0,4}?(?:is|was)\b"
-         r"|\bit\s+(?:is|was|['’]s)\s+(?:not\s+)?(?:only\s+)?(?:the|my|your|his|her|our|their|this|that|you|him|me|us|them)"
+         r"^\W*(?:all\s+)?what\s+(?:i|you|he|she|we|they)\s+(?:[\w'’]+\s+){0,4}?(?:is|was)\b"
+         r"|^(?![^?]*\?)\W*what\s+(?!(?:is|was|does|did|has|had|do|are|were)\b)\w+(?:s|ed)\s+(?:[\w'’]+\s+){0,4}?"
+         r"(?:is|was)\b"
+         r"|\bit(?:\s+is|\s+was|['’]s)\s+(?:not\s+)?(?:only\s+)?(?-i:[A-Z])\w+\s+(?:who|that)\s+"
+         r"(?!(?:is|was)\s+(?:so|too|very)\b)\w+"
+         r"|\bit(?:\s+is|\s+was|['’]s)\s+(?:not\s+)?(?:only\s+)?"
+         r"(?:the|my|your|his|her|our|their|this|that|you|him|me|us|them)"
          r"\s+(?:\w+\s+){0,3}?(?:who|that)\s+(?!(?:is|was)\s+(?:so|too|very)\b)\w+"
-         r"|\bit\s+(?:is|was|['’]s)\s+(?:not\s+)?(?:only\s+)?(?:in|at|on|from|because\s+of|after|before|during|with|for)\s+"
+         r"|\bit(?:\s+is|\s+was|['’]s)\s+(?:not\s+)?(?:only\s+)?"
+         r"(?:in|at|on|from|because\s+of|after|before|during|with|for)\s+"
          r"(?:\w+\s+){0,3}?that\s+(?:i|you|he|she|we|they|it|the|my)\b"),
         ("had_i", "C1", "Had I known...",
          "Start one English sentence with 'Had I...', 'Were I...' or 'Should you...' instead of 'if'.",
@@ -4583,7 +4626,7 @@ def _(Freq, re):
          "Write one English sentence with 'seems to have' or 'is said to have' + a past participle.",
          "She seems to have forgotten our meeting.",
          r"\b(?:seems?|seemed|appears?|appeared|said|supposed|expected|believed|thought|known|likely|happy|glad|sorry|"
-         r"lucky|pretend(?:s|ed)?|claim(?:s|ed)?)\s+(?:not\s+)?to\s+have\s+(?:not\s+|never\s+|already\s+|just\s+|"
+         r"lucky|pretend(?:s|ed)?|claim(?:s|ed)?)\s+(?:not\s+)?to\s+(?:have|has)\s+(?:not\s+|never\s+|already\s+|just\s+|"
          r"really\s+|finally\s+|all\s+)?(?:" + _PART + "|" + _ERR_PART + "|" + _BASE + r")\b"),
         ("high_time", "C1", "It's high time",
          "Say that something should happen now, with 'It's (high) time we...'.",
@@ -4602,7 +4645,7 @@ def _(Freq, re):
     # Real English words one edit from a keyword that the frequency list (Zipf 4.0 and up) leaves out: wordfreq gives them
     # Zipf 3.0 to 4.0, so they are never "fixed" ("hose" stays "hose", "goin" stays "goin").
     _EN_NEAR_REAL = frozenset("whore hose whos theres theyre ther mould gould shoulda wight mather prefers goin gong batter "
-                              "matte mater matteo fatter whomever stems seams deems".split())
+                              "matte mater matteo fatter whomever stems seams deems whish".split())
     # Contractions written without the apostrophe (always the contraction in a chat).
     _EN_APOS = {"im": "i'm", "ive": "i've", "youre": "you're", "youve": "you've", "theyre": "they're", "theyve": "they've",
                 "weve": "we've", "dont": "don't", "doesnt": "doesn't", "didnt": "didn't", "cant": "can't", "wont": "won't",

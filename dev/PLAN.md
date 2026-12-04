@@ -958,5 +958,8 @@ Alasan: meter pembaca naik 7-10 poin sehari (A0 → B1 dalam seminggu), padahal 
       struktur + benar 30, struktur 25, bahasa Inggris saja 20, lainnya 5.
 - [x] Quality test (tab Play → Quality checks): 10 boss per bahasa + 10 ronde quest di lane latar belakang, tanpa
       menyimpan boss/quest/XP; tabel per bahasa, contoh boss, "Copy result".
-- [ ] Belum: jalankan Quality test di Molab dengan Qwen asli dan setel ambang/prompt dari hasilnya; set uji pola
-      terpisah (belum pernah dilihat saat menyetel regex).
+- [x] Set uji terpisah 297 kalimat, ditulis tanpa melihat regex: angka jujur sebelum perbaikan presisi 0,945 /
+      recall 0,892 (23 pola di bawah 0,9). Celah umum ditutup (becuz, wen, hav to, "It's X that", reported tanpa
+      that, …): sekarang 0,996 / 0,989; set penyetelan tetap 1,00. Set ini sekarang juga sudah "terlihat", jadi
+      angka jujur berikutnya butuh kalimat baru (dari "I did use it" di pemakaian asli).
+- [ ] Belum: jalankan Quality test di Molab dengan Qwen asli dan setel ambang/prompt dari hasilnya.
