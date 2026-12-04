@@ -6470,28 +6470,30 @@ def _(
             return out | set(Freq.tokens(cls.EXAMPLES.get(code, "")))
 
         @classmethod
-        def amount(cls, lines, code, band, skip=(), known=(), unknown=()):
+        def amount(cls, lines, code, band, skip=(), known=(), unknown=(), cover=None):
             """Whether the target-language lines of a reply suit a reader at a beginner band (no model involved). None when
             they do (or the band has no limits), else {"lines", "longest", "coverage", "max_lines", "max_words", "top",
             "why": [what is over], "way_over": twice the lines or the words}. known / unknown: the reader's own evidence
-            (the profile): known words count as everyday words, unknown ones never do."""
+            (the profile): known words count as everyday words, unknown ones never do. cover: the everyday words' share to
+            reach (COVER unless the tuning moved it)."""
             if band not in cls.LIMITS or not lines:
                 return None
             max_lines, max_words, top = cls.LIMITS[band]
             sizes = [len(Freq.tokens(x)) for x in lines]
             longest = max(sizes)
-            cover = Freq.coverage(" ".join(lines), code, top, skip=skip, known=cls.known(code, band) | set(known or ()),
-                                  unknown=unknown)
+            cov = Freq.coverage(" ".join(lines), code, top, skip=skip, known=cls.known(code, band) | set(known or ()),
+                                unknown=unknown)
             why = []
             if max_lines and len(lines) > max_lines:
                 why.append(f"{len(lines)} lines (at most {max_lines})")
             if longest > max_words:
                 why.append(f"a line of {longest} words (at most {max_words})")
-            if cover < cls.COVER:
-                why.append(f"{round(cover * 100)}% everyday words (at least {round(cls.COVER * 100)}%)")
+            need = cls.COVER if cover is None else cover
+            if cov < need:
+                why.append(f"{round(cov * 100)}% everyday words (at least {round(need * 100)}%)")
             if not why:
                 return None
-            return {"lines": len(lines), "longest": longest, "coverage": round(cover, 3), "max_lines": max_lines,
+            return {"lines": len(lines), "longest": longest, "coverage": round(cov, 3), "max_lines": max_lines,
                     "max_words": max_words, "top": top, "why": why,
                     "way_over": bool((max_lines and len(lines) > 2 * max_lines) or longest > 2 * max_words)}
 
@@ -7768,8 +7770,9 @@ def _(STORE, TXT, json, math, re, secrets, threading, time):
         """The trace: one row per model request (recorded by LLM.chat), what it was for and how it went: {at, chat_id, mid
         (the message it belongs to, when known), turn (the story turn's id), run (the gate run's id), kind, lane, ms, ttft_ms
         (first token), prompt_tokens, output_tokens, finish, try, gates (the gates that fired), reasons, checked (the gates
-        that ran), ok (passed its gates; None: not checked), fallback, error (short), extra: {by, test, tpl}}. Never a
-        prompt, an output or a message: they are big and private. Rows of the last KEEP_TURNS turns and the side requests
+        that ran), ok (passed its gates; None: not checked), fallback, error (short), extra: {by, test (True: the
+        quality test, "bench": the bench), tpl, pv (the prompt version)}}. Never a prompt, an output or a message: they
+        are big and private. Rows of the last KEEP_TURNS turns and the side requests
         around them stay (pruned on write); writes go through a queue (StoreQueue) and never block or break a turn."""
 
         KEEP_TURNS = 200
@@ -7806,7 +7809,7 @@ def _(STORE, TXT, json, math, re, secrets, threading, time):
             be queued. Never raises."""
             try:
                 rid = "r" + secrets.token_hex(6)
-                extra = {k: v for k, v in (rec.get("extra") or {}).items() if k in ("by", "test", "tpl") and v}
+                extra = {k: v for k, v in (rec.get("extra") or {}).items() if k in ("by", "test", "tpl", "pv") and v}
                 ok = rec.get("ok")
                 row = (rid, float(rec.get("at") or time.time()), self._int(rec.get("chat_id")), self._int(rec.get("mid")),
                        self._text(rec.get("turn"), 40) or None, self._text(rec.get("run"), 40) or None,
@@ -7903,7 +7906,9 @@ def _(STORE, TXT, json, math, re, secrets, threading, time):
                     "finish": r["finish"], "try": r["attempt"], "gates": load(r.get("gates"), []),
                     "reasons": load(r.get("reasons"), []), "checked": load(r.get("checked"), []),
                     "ok": None if r["ok"] is None else bool(r["ok"]), "fallback": bool(r["fallback"]), "error": r["error"],
-                    "by": extra.get("by", ""), "test": bool(extra.get("test")), "tpl": extra.get("tpl", "")}
+                    "by": extra.get("by", ""), "tpl": extra.get("tpl", ""),
+                    "test": "bench" if extra.get("test") == "bench" else bool(extra.get("test")),
+                    "pv": extra.get("pv", "")}
 
         def rows(self, where="1", args=(), limit=None):
             sql = f"SELECT * FROM trace WHERE {where} ORDER BY at, id" + (f" LIMIT {int(limit)}" if limit else "")
@@ -7926,10 +7931,10 @@ def _(STORE, TXT, json, math, re, secrets, threading, time):
         def summary(self, rows=None):
             """Per kind: {"requests", "runs", "checked" (runs whose gates ran), "first_try" (of those, passed on the first
             try), "pass_rate" (first_try / checked, None without checks), "fallbacks", "errors", "avg_ms", "avg_prompt",
-            "avg_output"}."""
+            "avg_output"}. The tuning log rows (kind "tune", not requests) are left out."""
             rows = self.rows() if rows is None else rows
             out = {}
-            for kind in sorted({r["kind"] for r in rows}):
+            for kind in sorted({r["kind"] for r in rows} - {"tune"}):
                 rs = [r for r in rows if r["kind"] == kind]
                 runs = {}
                 for r in rs:
@@ -8495,7 +8500,7 @@ def _(CFG, SERVERS, Sys, TRACE, json, re, threading, time, urllib):
         # what the reader is waiting for (word order, writing help, an asked translation), and background work.
         STORY, ASKED, BACKGROUND = 0, 1, 5
 
-        TRACE_FIELDS = ("kind", "chat_id", "mid", "try", "turn", "run", "by", "test", "tpl")
+        TRACE_FIELDS = ("kind", "chat_id", "mid", "try", "turn", "run", "by", "test", "tpl", "pv")
 
         def __init__(self, servers, tracer=None):
             self.servers = servers
@@ -8520,7 +8525,8 @@ def _(CFG, SERVERS, Sys, TRACE, json, re, threading, time, urllib):
 
         def trace(self, **fields):
             """with LLM_CLIENT.trace(kind="quest", chat_id=..., mid=...): requests this thread makes inside the block are
-            recorded in the trace with these fields (kind, chat_id, mid, try_ (the attempt), turn, run, by, test, tpl). Frames
+            recorded in the trace with these fields (kind, chat_id, mid, try_ (the attempt), turn, run, by, test, tpl,
+            pv: the prompt version). Frames
             nest like lane(): an inner one's fields win, a None clears one. A request outside any kind is kind "other". The
             frame (.set(**fields), .rids, .ids(kinds, try_))."""
             return _TraceFrame(self, self._trace_fields(fields))
@@ -8572,7 +8578,7 @@ def _(CFG, SERVERS, Sys, TRACE, json, re, threading, time, urllib):
                                   "prompt_tokens": usage.get("prompt_tokens"), "output_tokens": usage.get("completion_tokens"),
                                   "finish": acc.get("finish") or ("error" if err is not None else None), "try": attempt,
                                   "error": self._short_error(err) if err is not None else "",
-                                  "extra": {k: f[k] for k in ("by", "test", "tpl") if f.get(k)}})
+                                  "extra": {k: f[k] for k in ("by", "test", "tpl", "pv") if f.get(k)}})
                 if rid:
                     for fr in self._trace_stack():
                         fr.made.append((rid, kind, attempt))
@@ -8765,13 +8771,292 @@ def _(CFG, SERVERS, Sys, TRACE, json, re, threading, time, urllib):
 
 
 @app.cell(hide_code=True)
+def _(SERVERS, STORE, TRACE, os, random, threading, time):
+    class _BanditPin:
+        def __init__(self, tls, version):
+            self.tls, self.version = tls, version
+
+        def __enter__(self):
+            self.prev = getattr(self.tls, "pin", None)
+            self.tls.pin = self.version
+            return self
+
+        def __exit__(self, *exc):
+            self.tls.pin = self.prev
+            return False
+
+
+    class PromptBandit:
+        """Which version of the boss, quest and correction prompts a request uses. Each has two (v1, the first; v2, a
+        stricter rewrite). pick() draws one by Thompson sampling on how often each version passed its gates on the first
+        try (prior Beta(1, 1) on both), then gives the other version the pick 10% of the time (FLOOR), so neither starves.
+        The counts are the reader's own runs (Gates.tally, never the quality test's or the bench's sink) and belong to one
+        model preset: when the preset changes they start again. Off (the Quality checks switch): always v1.
+        Stored in meta learn_bandit: {"on", "preset", "stats": {kind: {version: {"n", "ok"}}}}."""
+
+        KEY = "learn_bandit"
+        KINDS = ("boss", "quest", "correction")
+        VERSIONS = ("v1", "v2")
+        FLOOR = 0.1
+        LABEL = {"boss": "Boss prompt", "quest": "Quest prompt", "correction": "Correction prompt"}
+
+        def __init__(self, store, servers=None):
+            self.store, self.servers = store, servers
+            self._tls = threading.local()
+            self.rng = random.Random()
+
+        def preset(self):
+            """The model preset the stats belong to ("external": a server the chat did not start)."""
+            try:
+                return str((self.servers.state or {}).get("preset") or "external")
+            except Exception:
+                return "external"
+
+        def _load(self):
+            try:
+                d = self.store.meta_get(self.KEY) or {}
+            except Exception:
+                d = {}
+            return d if isinstance(d, dict) else {}
+
+        def on(self):
+            return self._load().get("on", True) is not False
+
+        def set_on(self, on):
+            """Turn the choice on or off (off: v1 only). The counts stay."""
+            with self.store.lock:
+                d = self._load()
+                d["on"] = bool(on)
+                self.store.meta_set(self.KEY, d)
+            return self.view()
+
+        def stats(self):
+            """{kind: {version: {"n", "ok"}}} of the current preset ({} when the stored counts are another preset's)."""
+            d = self._load()
+            if d.get("preset") != self.preset():
+                return {}
+            raw = d.get("stats") if isinstance(d.get("stats"), dict) else {}
+            out = {}
+            for kind in self.KINDS:
+                rows = raw.get(kind) if isinstance(raw.get(kind), dict) else {}
+                out[kind] = {}
+                for v in self.VERSIONS:
+                    r = rows.get(v) if isinstance(rows.get(v), dict) else {}
+                    n = max(0, int(r.get("n") or 0))
+                    out[kind][v] = {"n": n, "ok": min(n, max(0, int(r.get("ok") or 0)))}
+            return out
+
+        def pin(self, version):
+            """with BANDIT.pin("v2"): this thread's picks are that version (the bench); None: picked as in play."""
+            return _BanditPin(self._tls, version if version in self.VERSIONS else None)
+
+        def pick(self, kind):
+            """The version a request of `kind` uses now. Never raises; changes nothing."""
+            pinned = getattr(self._tls, "pin", None)
+            if pinned in self.VERSIONS:
+                return pinned
+            forced = os.environ.get("QCHAT_PROMPT_VERSION", "")
+            if forced in self.VERSIONS:
+                return forced
+            try:
+                if kind not in self.KINDS or not self.on():
+                    return "v1"
+                rows = self.stats().get(kind) or {}
+                draws = {v: self.rng.betavariate(1 + rows.get(v, {}).get("ok", 0),
+                                                 1 + rows.get(v, {}).get("n", 0) - rows.get(v, {}).get("ok", 0))
+                         for v in self.VERSIONS}
+                best = max(self.VERSIONS, key=lambda v: draws[v])
+                if self.rng.random() < self.FLOOR:
+                    best = next(v for v in self.VERSIONS if v != best)
+                return best
+            except Exception:
+                return "v1"
+
+        def record(self, kind, version, ok):
+            """One run of `kind` with `version` passed its gates on the first try (ok) or not. Counts of another preset are
+            dropped first. Never raises."""
+            if kind not in self.KINDS or version not in self.VERSIONS:
+                return
+            try:
+                with self.store.lock:
+                    d = self._load()
+                    pre = self.preset()
+                    if d.get("preset") != pre:
+                        d = {"on": d.get("on", True) is not False, "preset": pre, "stats": {}}
+                    stats = d.get("stats") if isinstance(d.get("stats"), dict) else {}
+                    rows = stats.get(kind) if isinstance(stats.get(kind), dict) else {}
+                    old = rows.get(version) if isinstance(rows.get(version), dict) else {}
+                    row = {"n": int(old.get("n") or 0) + 1, "ok": int(old.get("ok") or 0) + int(bool(ok))}
+                    d["stats"] = {**stats, kind: {**rows, version: row}}
+                    self.store.meta_set(self.KEY, d)
+            except Exception:
+                pass
+
+        def view(self):
+            """For Quality checks: {"on", "preset", "lines": ["Boss prompt v2 passes first time 78% (9 runs), v1 64% (11
+            runs)", ...], "stats"}."""
+            st = self.stats()
+            lines = []
+            for kind in self.KINDS:
+                rows = st.get(kind) or {}
+                seen = [v for v in self.VERSIONS if rows.get(v, {}).get("n")]
+                if not seen:
+                    continue
+                seen.sort(key=lambda v: (-rows[v]["ok"] / rows[v]["n"], v))
+                parts = [f"{v} {round(100 * rows[v]['ok'] / rows[v]['n'])}% ({rows[v]['n']} "
+                         f"{'run' if rows[v]['n'] == 1 else 'runs'})" for v in seen]
+                lines.append(f"{self.LABEL[kind]} {parts[0].split(' ', 1)[0]} passes first time "
+                             f"{parts[0].split(' ', 1)[1]}" + "".join(", " + p for p in parts[1:]))
+            return {"on": self.on(), "preset": self.preset(), "lines": lines, "stats": st}
+
+
+    class Tuning:
+        """Thresholds that follow how the reader is doing, inside fixed limits. A knob per language: after every WINDOW
+        outcomes, a pass rate of HIGH or more moves it one step harder, LOW or less one step easier, else it stays.
+        boss_cover: the everyday words a boss voicemail must have (GameMixin.BOSS_COVER; outcome: a boss passed or not).
+        story_cover: the everyday words the story's target-language lines must have for a beginner reader (Reader.COVER;
+        outcome: a quick question answered right without leaning on word hovers). Harder is fewer everyday words. Every
+        change goes to the trace (kind "tune") and the log; Reset puts every knob back. Nothing in play shows it: only
+        Quality checks. Stored in meta learn_tuning: {"knobs": {"<knob>:<lang>": {"value", "n", "ok"}}, "log": [...]}."""
+
+        KEY = "learn_tuning"
+        WINDOW, HIGH, LOW = 5, 0.9, 0.3
+        LOG_MAX = 30
+        KNOBS = {"boss_cover": {"label": "Boss everyday words", "lo": 0.85, "hi": 0.95, "step": 0.02, "what": "bosses"},
+                 "story_cover": {"label": "Story everyday words", "lo": 0.80, "hi": 0.90, "step": 0.02,
+                                 "what": "quick questions"}}
+        LANG = {"de": "German", "en": "English", "id": "Indonesian"}
+
+        def __init__(self, store, tracer=None):
+            self.store, self.tracer = store, tracer
+
+        def _load(self):
+            try:
+                d = self.store.meta_get(self.KEY) or {}
+            except Exception:
+                d = {}
+            d = d if isinstance(d, dict) else {}
+            knobs = d.get("knobs") if isinstance(d.get("knobs"), dict) else {}
+            log = [x for x in d.get("log") or [] if isinstance(x, dict)] if isinstance(d.get("log"), list) else []
+            return {"knobs": {k: v for k, v in knobs.items() if isinstance(v, dict)}, "log": log}
+
+        def _bound(self, knob, v):
+            k = self.KNOBS[knob]
+            return round(min(k["hi"], max(k["lo"], float(v))), 2)
+
+        def value(self, knob, lang, base):
+            """The knob's value for `lang` now (base until it moved). Never raises."""
+            try:
+                if knob not in self.KNOBS:
+                    return base
+                row = self._load()["knobs"].get(f"{knob}:{lang}") or {}
+                return self._bound(knob, row["value"]) if row.get("value") is not None else base
+            except Exception:
+                return base
+
+        def _trace(self, line):
+            if self.tracer is None:
+                return
+            try:
+                self.tracer.add({"kind": "tune", "reasons": [line]})
+            except Exception:
+                pass
+
+        def outcome(self, knob, lang, ok, base):
+            """One outcome for the knob of `lang` (ok: passed). Every WINDOW of them it may move a step. Returns the change
+            ({"at", "knob", "lang", "from", "to", "rate", "n", "why"}) or None. Never raises."""
+            if knob not in self.KNOBS or not lang:
+                return None
+            try:
+                spec = self.KNOBS[knob]
+                with self.store.lock:
+                    d = self._load()
+                    key = f"{knob}:{lang}"
+                    row = dict(d["knobs"].get(key) or {})
+                    cur = self._bound(knob, row["value"]) if row.get("value") is not None else round(float(base), 2)
+                    n, good = int(row.get("n") or 0) + 1, int(row.get("ok") or 0) + int(bool(ok))
+                    change = None
+                    if n >= self.WINDOW:
+                        rate = good / n
+                        new = cur
+                        if rate >= self.HIGH:
+                            new, why = self._bound(knob, cur - spec["step"]), "harder"
+                        elif rate <= self.LOW:
+                            new, why = self._bound(knob, cur + spec["step"]), "easier"
+                        if new != cur:
+                            change = {"at": time.time(), "knob": knob, "lang": lang, "from": cur, "to": new,
+                                      "rate": round(rate, 2), "n": n, "why": why}
+                            d["log"] = (d["log"] + [change])[-self.LOG_MAX:]
+                            cur = new
+                        n, good = 0, 0
+                    d["knobs"][key] = {"value": cur, "n": n, "ok": good}
+                    self.store.meta_set(self.KEY, d)
+                if change:
+                    self._trace(self.line(change))
+                return change
+            except Exception:
+                return None
+
+        def line(self, ch):
+            """One log entry in plain words."""
+            if ch.get("why") == "reset":
+                return "Tuning reset: every threshold back to its start."
+            spec = self.KNOBS.get(ch.get("knob"), {})
+            lang = self.LANG.get(ch.get("lang"), ch.get("lang") or "")
+            return (f"{spec.get('label', ch.get('knob'))} ({lang}) {round(100 * ch['from'])}% to {round(100 * ch['to'])}% "
+                    f"({ch['why']}): {round(ch['rate'] * ch['n'])} of {ch['n']} {spec.get('what', 'runs')} passed")
+
+        def reset(self):
+            """Every knob back to its start, the counts cleared (logged). Returns view()."""
+            with self.store.lock:
+                d = self._load()
+                entry = {"at": time.time(), "knob": "", "lang": "", "from": None, "to": None, "rate": None, "n": 0,
+                         "why": "reset"}
+                self.store.meta_set(self.KEY, {"knobs": {}, "log": (d["log"] + [entry])[-self.LOG_MAX:]})
+            self._trace(self.line(entry))
+            return self.view()
+
+        def view(self, bases=None):
+            """For Quality checks: {"knobs": [{"knob", "lang", "label", "value", "lo", "hi", "n", "window"}], "lines",
+            "log": [newest first: {"at", "line", ...}], "moved": any knob off its start}. bases: {knob: start value}."""
+            d = self._load()
+            bases = bases or {}
+            knobs, lines = [], []
+            for key in sorted(d["knobs"]):
+                knob, _, lang = key.partition(":")
+                if knob not in self.KNOBS:
+                    continue
+                spec, row = self.KNOBS[knob], d["knobs"][key]
+                val = self._bound(knob, row.get("value")) if row.get("value") is not None else bases.get(knob)
+                item = {"knob": knob, "lang": lang, "label": spec["label"], "value": val, "base": bases.get(knob),
+                        "lo": spec["lo"], "hi": spec["hi"], "n": int(row.get("n") or 0), "window": self.WINDOW}
+                knobs.append(item)
+                if val is not None:
+                    start = f", start {round(100 * item['base'])}%" if item["base"] is not None else ""
+                    lines.append(f"{spec['label']} ({self.LANG.get(lang, lang)}): {round(100 * val)}% (limits "
+                                 f"{round(100 * spec['lo'])}-{round(100 * spec['hi'])}%{start}); next check after "
+                                 f"{self.WINDOW - item['n']} more {spec['what']}")
+            log = [{**x, "line": self.line(x)} for x in reversed(d["log"][-10:])]
+            moved = any(k["base"] is not None and k["value"] is not None and abs(k["value"] - k["base"]) > 1e-9
+                        for k in knobs)
+            return {"knobs": knobs, "lines": lines, "log": log, "moved": moved}
+
+
+    BANDIT = PromptBandit(STORE, SERVERS)
+    TUNE = Tuning(STORE, TRACE)
+    return BANDIT, TUNE
+
+
+@app.cell(hide_code=True)
 def _(
+    BANDIT,
     LLM_CLIENT,
     PROFILE,
     Reader,
     SLOP,
     STORE,
     TRACE,
+    TUNE,
     TXT,
     secrets,
     threading,
@@ -8850,7 +9135,7 @@ def _(
         "claim": "Quest check", "boss": "Boss", "rarity": "Word rarity", "correction": "Correction",
         "translate": "Translation", "word_order": "Word order", "study": "Study", "help_write": "Writing help",
         "switch": "Sentence work", "meanings": "Meanings", "challenge": "Challenge", "quiz": "Quick question",
-        "other": "Other",
+        "tune": "Tuning", "other": "Other",
     }
 
 
@@ -8879,12 +9164,14 @@ def _(
 
 
     class GateSink(dict):
-        """The quality test's own tally for one item: {gate: count} (a plain dict of the counts) and .kinds, the runs'
-        outcomes ({kind: {"runs", "first_try", ...}}). Nothing of it reaches the reader's quality line."""
+        """The quality test's (and the bench's) own tally for one item: {gate: count} (a plain dict of the counts), .kinds,
+        the runs' outcomes ({kind: {"runs", "first_try", ...}}), and .runs, each run as (kind, outcome, prompt version).
+        Nothing of it reaches the reader's quality line or the prompt versions' counts."""
 
         def __init__(self):
             super().__init__()
             self.kinds = {}
+            self.runs = []
 
 
     class _GateSinkCtx:
@@ -8924,8 +9211,8 @@ def _(
 
         OUTCOMES = ("first_try", "retries", "fallbacks", "failed")
 
-        def __init__(self, store, llm=None, tracer=None):
-            self.store, self.llm, self.tracer = store, llm, tracer
+        def __init__(self, store, llm=None, tracer=None, bandit=None):
+            self.store, self.llm, self.tracer, self.bandit = store, llm, tracer, bandit
             self._tls = threading.local()
 
         # ---------- counting ----------
@@ -8937,6 +9224,10 @@ def _(
 
         def _sink(self):
             return getattr(self._tls, "sink", None)
+
+        def sinking(self):
+            """True inside GATES.sink() in this thread (a quality test or bench item: nothing is counted for real)."""
+            return self._sink() is not None
 
         def count(self, name, n=1, store=None):
             """Count a gate decision (learn_stats["gates"], or this thread's sink). n 0: nothing. Never raises."""
@@ -8951,9 +9242,11 @@ def _(
             except Exception:
                 pass  # bookkeeping never stops the game
 
-        def tally(self, kind, outcome, store=None):
+        def tally(self, kind, outcome, store=None, version=None):
             """One run of `kind` ended in `outcome` (first_try, retries, fallbacks, failed): learn_stats["by_kind"][kind]
-            {"runs", "first_try", "retries", "fallbacks", "failed"} (or this thread's sink). Never raises."""
+            {"runs", "first_try", "retries", "fallbacks", "failed"} (or this thread's sink). version: the prompt version it
+            used; whether it passed first time goes to the prompt versions' counts (BANDIT; never from a sink). Never
+            raises."""
             if outcome not in self.OUTCOMES or not kind:
                 return
             sink = self._sink()
@@ -8961,7 +9254,13 @@ def _(
                 row = sink.kinds.setdefault(kind, dict.fromkeys(("runs",) + self.OUTCOMES, 0))
                 row["runs"] += 1
                 row[outcome] += 1
+                sink.runs.append((kind, outcome, version))
                 return
+            if version and self.bandit is not None:
+                try:
+                    self.bandit.record(kind, version, outcome == "first_try")
+                except Exception:
+                    pass
             st = store or self.store
             try:
                 with st.lock:
@@ -9039,14 +9338,15 @@ def _(
             return out, step
 
         def run(self, kind, make, gates=(), tries=1, fallback=None, ctx=None, error=None, fail_gate=None,
-                fallback_gate=None, store=None, tpl="", trace=None):
+                fallback_gate=None, store=None, tpl="", trace=None, version=None):
             """Make an output and check it. make(reasons, attempt) calls the model (attempt 1, 2, ...; reasons: what the
             last try failed on, [] at first) and raises GateStop when cancelled. The gates run in order; the first that
             fails ends the try and its reasons go to the next make. After `tries` failed tries: fallback(ctx) (counted as
             fallback_gate; None from it means no output), else fail_gate is counted and `error` raised (a friendly
             LearnError), else no output. Every gate that fired is counted by its name, the run's outcome per kind, and the
             tries' requests in the trace get their checks (trace: more fields for them, e.g. {"chat_id", "mid"}; tpl: the
-            prompt template's name). Returns (out or None, record): record {"kind", "tries": [{"try",
+            prompt template's name; version: its version, "v1" or "v2", traced as pv and counted for the prompt versions'
+            choice). Returns (out or None, record): record {"kind", "tries": [{"try",
             "gates", "reasons", "checked", "ok"}], "ok", "fallback", "cancelled"}."""
             ctx = {} if ctx is None else ctx
             rec = {"kind": kind, "tries": [], "ok": False, "fallback": False, "cancelled": False}
@@ -9055,7 +9355,8 @@ def _(
             for attempt in range(1, max(1, int(tries)) + 1):
                 step = {"try": attempt, "gates": [], "reasons": [], "checked": [], "ok": False}
                 rec["tries"].append(step)
-                fields = {**dict(trace or {}), "kind": kind, "try_": attempt, "run": run_id, **({"tpl": tpl} if tpl else {})}
+                fields = {**dict(trace or {}), "kind": kind, "try_": attempt, "run": run_id, **({"tpl": tpl} if tpl else {}),
+                          **({"pv": version} if version else {})}
                 with self._frame(**fields) as fr:
                     try:
                         out = make(list(reasons), attempt)
@@ -9066,13 +9367,13 @@ def _(
                         return None, rec
                     except BaseException:
                         self.note(fr.rids, {**step, "ok": False})
-                        self.tally(kind, "failed", store)
+                        self.tally(kind, "failed", store)  # an error, not the prompt's gates: no version counted
                         raise
                     last = list(fr.rids)
                 self.note(last, step)
                 if not failed:
                     rec["ok"] = True
-                    self.tally(kind, "first_try" if attempt == 1 else "retries", store)
+                    self.tally(kind, "first_try" if attempt == 1 else "retries", store, version)
                     return out, rec
                 reasons = list(step["reasons"])
             if fallback is not None:
@@ -9083,9 +9384,9 @@ def _(
                         self.count(fallback_gate, 1, store)
                         rec["tries"][-1]["gates"].append(fallback_gate)
                     self.note(last, rec["tries"][-1], fallback=True)
-                    self.tally(kind, "fallbacks", store)
+                    self.tally(kind, "fallbacks", store, version)
                     return out, rec
-            self.tally(kind, "failed", store)
+            self.tally(kind, "failed", store, version)
             if error is not None:
                 if fail_gate:
                     self.count(fail_gate, 1, store)
@@ -9106,7 +9407,8 @@ def _(
         if lv and lv.get("reader_band") in Reader.LIMITS:  # game mode, a beginner reader (no model call)
             known, unknown = PROFILE.known(lv["code"], lv["reader_band"])  # the reader's own evidence first
             much = Reader.amount(TXT.lines_in(full, lv["code"]), lv["code"], lv["reader_band"],
-                                 skip=Reader.names(ctx["cards"]), known=known, unknown=unknown)
+                                 skip=Reader.names(ctx["cards"]), known=known, unknown=unknown,
+                                 cover=TUNE.value("story_cover", lv["code"], Reader.COVER))  # tuned inside its limits
         ctx["much"] = much
         return list(much["why"]) if much else None
 
@@ -9195,7 +9497,7 @@ def _(
         return out or ["No model request was recorded for this reply."]
 
 
-    GATES = Gates(STORE, LLM_CLIENT, TRACE)
+    GATES = Gates(STORE, LLM_CLIENT, TRACE, BANDIT)
     return GATES, Gate, GateHit, GateStop, STORY_GATES, trace_lines, traced
 
 
@@ -9387,13 +9689,26 @@ def _(
 
         def system_text(self, chat_id):
             chat = self.store.chat(chat_id)
+            text = self._snap_text(chat_id, chat)
+            if text is not None:
+                return text
+            # None yet, or built on a branch that is no longer active (a swipe or regenerate after compaction): its story
+            # book, chronicle and pinned moments belong to that branch. Built again from the active path, same epoch.
+            return self._freeze(chat_id, chat)
+
+        def _snap_text(self, chat_id, chat):
+            """The stored frozen prompt of the chat's epoch when it still holds (else None)."""
             snap = self.store.one("SELECT text, head_id FROM snapshots WHERE chat_id = ? AND epoch = ?", (chat_id, chat["epoch"]))
             if snap is not None and (not snap["head_id"] or snap["head_id"] in self.store.visible_ids(chat_id)) \
                     and self._game_fits(chat, snap["text"]):
                 return snap["text"]
-            # None yet, or built on a branch that is no longer active (a swipe or regenerate after compaction): its story
-            # book, chronicle and pinned moments belong to that branch. Built again from the active path, same epoch.
-            return self._freeze(chat_id, chat)
+            return None
+
+        def system_peek(self, chat_id):
+            """The frozen prompt the next turn sends, never stored (the bench): the stored one, or one built and thrown
+            away."""
+            text = self._snap_text(chat_id, self.store.chat(chat_id))
+            return text if text is not None else self.build_snapshot(chat_id)
 
         def _game_fits(self, chat, text):
             """The frozen prompt says what game mode needs exactly when game mode is on (switched, or on by default for a
@@ -9577,8 +9892,8 @@ def _(
                 notes.append(f"the manual system prompt after {cut['system']} of {full} characters")
             return notes
 
-        def frozen_memory_ids(self, chat_id):
-            snap = self.system_text(chat_id)
+        def frozen_memory_ids(self, chat_id, system=None):
+            snap = self.system_text(chat_id) if system is None else system
             return {int(x) for x in re.findall(r"\(#(\d+)\)", snap)}
 
         # ---------- history ----------
@@ -9829,12 +10144,13 @@ def _(
                                           ((m.get("meta") or {}).get("ephemeral") or ""), re.M))
             return set()
 
-        def ephemeral(self, chat_id, path, user_text, extra=None, length=None):
-            """The temporary block for the last user message, plus what it used (for marking events shown)."""
+        def ephemeral(self, chat_id, path, user_text, extra=None, length=None, system=None):
+            """The temporary block for the last user message, plus what it used (for marking events shown). system: the
+            frozen prompt the request sends (None: system_text)."""
             c = self.ctx(chat_id)
             if c["kind"] not in ("rp", "group", "studio"):
                 notes = []
-                recall = self.mem.recall(user_text, c["mem"], exclude=self.frozen_memory_ids(chat_id))
+                recall = self.mem.recall(user_text, c["mem"], exclude=self.frozen_memory_ids(chat_id, system))
                 if recall:
                     notes.append("Relevant memory:\n" + "\n".join(f"- (#{r['id']}) {r['text']}" for r in recall))
                 if c["settings"].get("note"):
@@ -9956,13 +10272,13 @@ def _(
             facts = self.mem.fact_lookup(user_text, world["id"] if world else None, limit=5)
             if facts:
                 lines.append("Fact book:\n" + "\n".join(f"- {f['claim']} ({f['source_title'] or f['source_url']})" for f in facts))
-            recall = self.mem.recall(recent, c["mem"], exclude=self.frozen_memory_ids(chat_id))
+            recall = self.mem.recall(recent, c["mem"], exclude=self.frozen_memory_ids(chat_id, system))
             if recall:
                 lines.append("Relevant memory:\n" + "\n".join(f"- (#{r['id']}) {r['text']}" for r in recall))
             if c["settings"].get("note"):
                 lines.append("Author's note: " + c["settings"]["note"])
             if (self.gm(c).get("state_check") or "ya") == "ya":
-                system = self.system_text(chat_id)
+                system = self.system_text(chat_id) if system is None else system
                 if RECORD_MARK in system or RECORD_MARK_OLD in system:  # this epoch's prompt already leaves them to the checker
                     lines.append("What characters know, relationships, and story threads are recorded by the checker from your "
                                  "narration; focus on the narration. Still record time, dice, and status yourself.")
@@ -9994,12 +10310,13 @@ def _(
 
         # ---------- requests ----------
 
-        def build(self, chat_id, path=None, ephemeral=True, extra=None, also=None, length=None):
+        def build(self, chat_id, path=None, ephemeral=True, extra=None, also=None, length=None, system=None):
             """Messages for the main request. Returns (messages, used). also: lines added in every round of the turn but
             not stored with the user message (a group speaker, a correction). length: None = the style's target,
-            False = none, or a target dict."""
+            False = none, or a target dict. system: the frozen prompt to send (None: system_text, stored if new)."""
             path = path if path is not None else self.store.path(chat_id)
-            msgs = [{"role": "system", "content": self.system_text(chat_id)}] + self.history(chat_id, path)
+            msgs = [{"role": "system", "content": self.system_text(chat_id) if system is None else system}] \
+                + self.history(chat_id, path)
             used = {}
             note, target = "", None
             if ephemeral and msgs[-1]["role"] == "user":
@@ -10007,7 +10324,7 @@ def _(
                 if path and path[-1].get("ooc") and (self.store.chat(chat_id) or {}).get("kind") in ("rp", "group"):
                     note, used = OOC_NOTE, {"ooc": True}  # out of character: no scene, no length, no bookkeeping
                 else:
-                    note, used = self.ephemeral(chat_id, path, user_text, extra, length=length)
+                    note, used = self.ephemeral(chat_id, path, user_text, extra, length=length, system=system)
                 used = {**used, "note": note}
                 target = msgs[-1]
             elif ephemeral:
@@ -13972,6 +14289,575 @@ def _(
 
 
 @app.cell(hide_code=True)
+def _():
+    # The bench's built-in material (BenchMixin). Sentences as an Indonesian learner writes them (German A0-B1, English
+    # B1), each with its one known mistake: "span" (the learner's wrong words, as written), "fix" (the right form, for the
+    # reader of a result) and "type" (from Learner.GRAMMAR_TYPES). The last ten are right ("span" and "type" empty): a
+    # change to one of them is a false alarm.
+    BENCH_CORRECTIONS = [
+        # German: word order
+        {"id": "de01", "lang": "de", "text": "Gestern ich habe Pizza gegessen.", "span": "ich habe", "fix": "habe ich",
+         "type": "word_order"},
+        {"id": "de02", "lang": "de", "text": "Ich weiß nicht, wo ist der Bahnhof.", "span": "ist der Bahnhof",
+         "fix": "der Bahnhof ist", "type": "word_order"},
+        {"id": "de03", "lang": "de", "text": "Heute ich gehe nicht zur Arbeit.", "span": "ich gehe", "fix": "gehe ich",
+         "type": "word_order"},
+        # German: article
+        {"id": "de04", "lang": "de", "text": "Ich habe einen Schwester.", "span": "einen", "fix": "eine", "type": "article"},
+        {"id": "de05", "lang": "de", "text": "Der Sonne scheint heute schön.", "span": "Der", "fix": "Die", "type": "article"},
+        {"id": "de06", "lang": "de", "text": "Ich brauche ein Tasche für die Reise.", "span": "ein", "fix": "eine",
+         "type": "article"},
+        # German: case
+        {"id": "de07", "lang": "de", "text": "Ich fahre mit der Bus zur Uni.", "span": "der", "fix": "dem", "type": "case"},
+        {"id": "de08", "lang": "de", "text": "Ich gebe die Frau das Buch.", "span": "die", "fix": "der", "type": "case"},
+        {"id": "de09", "lang": "de", "text": "Wir warten auf dem Zug.", "span": "dem", "fix": "den", "type": "case"},
+        {"id": "de10", "lang": "de", "text": "Ich danke dich für die Hilfe.", "span": "dich", "fix": "dir", "type": "case"},
+        # German: verb form
+        {"id": "de11", "lang": "de", "text": "Er haben keine Zeit heute.", "span": "haben", "fix": "hat",
+         "type": "verb_form"},
+        {"id": "de12", "lang": "de", "text": "Kannst du mir hilfst?", "span": "hilfst", "fix": "helfen", "type": "verb_form"},
+        {"id": "de13", "lang": "de", "text": "Ich bin gestern nach Hause gegeht.", "span": "gegeht", "fix": "gegangen",
+         "type": "verb_form"},
+        # German: tense
+        {"id": "de14", "lang": "de", "text": "Vor zwei Tagen kaufe ich ein Handy.", "span": "kaufe",
+         "fix": "habe ich ein Handy gekauft", "type": "tense"},
+        {"id": "de15", "lang": "de", "text": "Letztes Jahr wohne ich in Jakarta.", "span": "wohne", "fix": "habe ich gewohnt",
+         "type": "tense"},
+        {"id": "de16", "lang": "de", "text": "Gestern Abend esse ich mit meiner Familie.", "span": "esse",
+         "fix": "habe ich gegessen", "type": "tense"},
+        # German: preposition
+        {"id": "de17", "lang": "de", "text": "Morgen fahre ich in Berlin.", "span": "in", "fix": "nach",
+         "type": "preposition"},
+        {"id": "de18", "lang": "de", "text": "Ich warte für den Bus.", "span": "für", "fix": "auf", "type": "preposition"},
+        {"id": "de19", "lang": "de", "text": "Ich komme von Indonesien.", "span": "von", "fix": "aus", "type": "preposition"},
+        # German: spelling
+        {"id": "de20", "lang": "de", "text": "Ich trinke gerne Kafee am Morgen.", "span": "Kafee", "fix": "Kaffee",
+         "type": "spelling"},
+        {"id": "de21", "lang": "de", "text": "Das ist sehr schwirig für mich.", "span": "schwirig", "fix": "schwierig",
+         "type": "spelling"},
+        {"id": "de22", "lang": "de", "text": "Heute muss ich lange arbeitten.", "span": "arbeitten", "fix": "arbeiten",
+         "type": "spelling"},
+        # German: word choice
+        {"id": "de23", "lang": "de", "text": "Ich weiß Lisa schon lange.", "span": "weiß", "fix": "kenne",
+         "type": "word_choice"},
+        {"id": "de24", "lang": "de", "text": "Das Essen war lecker, ich bin voll.", "span": "voll", "fix": "satt",
+         "type": "word_choice"},
+        {"id": "de25", "lang": "de", "text": "Mein Bruder ist sehr lang.", "span": "lang", "fix": "groß",
+         "type": "word_choice"},
+        # English: tense
+        {"id": "en01", "lang": "en", "text": "Yesterday I go to the market with my mother.", "span": "go", "fix": "went",
+         "type": "tense"},
+        {"id": "en02", "lang": "en", "text": "Last week we watch a movie at the cinema.", "span": "watch", "fix": "watched",
+         "type": "tense"},
+        {"id": "en03", "lang": "en", "text": "I live here since 2020.", "span": "live", "fix": "have lived", "type": "tense"},
+        # English: article
+        {"id": "en04", "lang": "en", "text": "She is teacher at my school.", "span": "is teacher", "fix": "is a teacher",
+         "type": "article"},
+        {"id": "en05", "lang": "en", "text": "I want to buy a umbrella.", "span": "a", "fix": "an", "type": "article"},
+        {"id": "en06", "lang": "en", "text": "The life in Jakarta is very busy.", "span": "The", "fix": "(no word)",
+         "type": "article"},
+        # English: preposition
+        {"id": "en07", "lang": "en", "text": "We discussed about the plan yesterday.", "span": "about", "fix": "(no word)",
+         "type": "preposition"},
+        {"id": "en08", "lang": "en", "text": "I am good in cooking.", "span": "in", "fix": "at", "type": "preposition"},
+        {"id": "en09", "lang": "en", "text": "She arrived to the airport late.", "span": "to", "fix": "at",
+         "type": "preposition"},
+        # English: word order
+        {"id": "en10", "lang": "en", "text": "I very like this song.", "span": "very like", "fix": "really like",
+         "type": "word_order"},
+        {"id": "en11", "lang": "en", "text": "Can you tell me where is the station?", "span": "is the station",
+         "fix": "the station is", "type": "word_order"},
+        {"id": "en12", "lang": "en", "text": "I always am late on Monday.", "span": "always am", "fix": "am always",
+         "type": "word_order"},
+        # English: verb form
+        {"id": "en13", "lang": "en", "text": "He can speaks English very well.", "span": "speaks", "fix": "speak",
+         "type": "verb_form"},
+        {"id": "en14", "lang": "en", "text": "I am interesting in music.", "span": "interesting", "fix": "interested",
+         "type": "verb_form"},
+        {"id": "en15", "lang": "en", "text": "She didn't came to class today.", "span": "came", "fix": "come",
+         "type": "verb_form"},
+        # English: agreement
+        {"id": "en16", "lang": "en", "text": "He don't like spicy food.", "span": "don't", "fix": "doesn't",
+         "type": "agreement"},
+        {"id": "en17", "lang": "en", "text": "My friends lives near the campus.", "span": "lives", "fix": "live",
+         "type": "agreement"},
+        {"id": "en18", "lang": "en", "text": "There is many people at the station.", "span": "is", "fix": "are",
+         "type": "agreement"},
+        {"id": "en19", "lang": "en", "text": "My sister have two cats.", "span": "have", "fix": "has", "type": "agreement"},
+        # English: spelling
+        {"id": "en20", "lang": "en", "text": "I recieved your message this morning.", "span": "recieved", "fix": "received",
+         "type": "spelling"},
+        {"id": "en21", "lang": "en", "text": "This place is very beautifull.", "span": "beautifull", "fix": "beautiful",
+         "type": "spelling"},
+        {"id": "en22", "lang": "en", "text": "I will meet you tommorow at the cafe.", "span": "tommorow", "fix": "tomorrow",
+         "type": "spelling"},
+        # English: word choice
+        {"id": "en23", "lang": "en", "text": "Please borrow me your pen.", "span": "borrow", "fix": "lend",
+         "type": "word_choice"},
+        {"id": "en24", "lang": "en", "text": "I will make my homework tonight.", "span": "make", "fix": "do",
+         "type": "word_choice"},
+        {"id": "en25", "lang": "en", "text": "Can you open the lamp? It is dark here.", "span": "open", "fix": "turn on",
+         "type": "word_choice"},
+        # right sentences: nothing to fix
+        {"id": "ok01", "lang": "de", "text": "Ich heiße Rina und ich komme aus Indonesien.", "span": "", "fix": "",
+         "type": ""},
+        {"id": "ok02", "lang": "de", "text": "Kannst du mir bitte helfen?", "span": "", "fix": "", "type": ""},
+        {"id": "ok03", "lang": "de", "text": "Ich trinke gern Tee mit Milch.", "span": "", "fix": "", "type": ""},
+        {"id": "ok04", "lang": "de", "text": "Wir treffen uns morgen um acht Uhr.", "span": "", "fix": "", "type": ""},
+        {"id": "ok05", "lang": "de", "text": "Das Wetter ist heute schön.", "span": "", "fix": "", "type": ""},
+        {"id": "ok06", "lang": "en", "text": "Could you tell me where the station is?", "span": "", "fix": "", "type": ""},
+        {"id": "ok07", "lang": "en", "text": "I have lived in Bandung for three years.", "span": "", "fix": "", "type": ""},
+        {"id": "ok08", "lang": "en", "text": "She works at a small cafe near my house.", "span": "", "fix": "", "type": ""},
+        {"id": "ok09", "lang": "en", "text": "We watched a movie last night.", "span": "", "fix": "", "type": ""},
+        {"id": "ok10", "lang": "en", "text": "Thank you for helping me with my homework.", "span": "", "fix": "", "type": ""},
+    ]
+
+    # The bench's story turns: what the player writes, one turn after another, on a copy of the current story that is
+    # never stored. Plain moves any scene can take (look, greet, ask, say something in English, wait).
+    BENCH_SCENES = [
+        {"id": "look", "text": "Aku melihat sekeliling dengan pelan. Ada apa di sini?"},
+        {"id": "greet", "text": "„Hallo! Wie geht's?“ Aku tersenyum dan melambaikan tangan."},
+        {"id": "ask", "text": "Aku mendekat dan bertanya pelan, „Kannst du mir helfen?“"},
+        {"id": "english", "text": "I tell them in English that I'm new here and a bit lost."},
+        {"id": "wait", "text": "Aku diam saja dan menunggu apa yang terjadi selanjutnya."},
+    ]
+    return BENCH_CORRECTIONS, BENCH_SCENES
+
+
+@app.cell(hide_code=True)
+def _(
+    BANDIT,
+    BENCH_CORRECTIONS,
+    BENCH_SCENES,
+    Freq,
+    GATES,
+    LLM,
+    LLM_CLIENT,
+    Lang,
+    Reader,
+    STORY_GATES,
+    Sys,
+    TRACE,
+    TXT,
+    json,
+    re,
+    secrets,
+    threading,
+    time,
+):
+    import difflib as _difflib
+
+
+    class BenchMixin:
+        """The bench (Quality checks): one run measures the model and the prompt versions on fixed material and keeps the
+        numbers, so two runs can be compared. Like the quality test the reader starts it with a click; every request is in
+        the background lane, one at a time, in the background slot (never during a reply; a new turn takes the slot and the
+        item runs again after it), stoppable, and nothing is left behind: no chat, message, XP, quest, boss or profile
+        change; its gates go to a sink (never the quality line or by_kind), never to the prompt versions' counts or the
+        tuning. Its requests are marked test "bench" in the trace.
+        Parts, in this order: story (BENCH_SCENES, one turn each on a copy of the story's path held in memory: each reply is
+        checked and the next turn follows it, never stored), boss and quest (as the quality test, `rounds` of each), and
+        correction (BENCH_CORRECTIONS, their mistakes known). version "v1" or "v2" pins the boss, quest and correction
+        prompts; "auto" picks them as in play.
+        Stored in meta learn_bench: {"runs": [the last BENCH_KEEP runs, oldest first; the newest BENCH_ROWS keep their item
+        rows]}."""
+
+        BENCH_KEY = "learn_bench"
+        BENCH_KEEP, BENCH_ROWS = 20, 3
+        BENCH_ROUNDS, BENCH_ROUNDS_MAX = 3, 10
+        BENCH_PARTS = ("story", "boss", "quest", "correction")
+        BENCH_VERSIONS = ("auto", "v1", "v2")
+        BENCH_LEVEL = {"de": "A2", "en": "B1"}  # the learner level the correction prompt names: fixed, so runs compare
+        # key, label, higher is better, unit ("%": a share 0..1, "s": seconds, "": a number)
+        BENCH_METRICS = (
+            ("boss_made", "Bosses made", True, "%"),
+            ("boss_first", "Bosses passing first time", True, "%"),
+            ("boss_tries", "Tries per boss", False, ""),
+            ("boss_s", "Seconds per boss", False, "s"),
+            ("quest_model", "Quest rounds from the model", True, "%"),
+            ("quest_s", "Seconds per quest round", False, "s"),
+            ("story_amount", "Story turns with the right German amount", True, "%"),
+            ("story_slop", "Slop tells per story turn", False, ""),
+            ("story_names", "Story turns with names spelled right", True, "%"),
+            ("story_player", "Story turns that leave the player alone", True, "%"),
+            ("story_length", "Story turns of the right length", True, "%"),
+            ("story_s", "Seconds per story reply", False, "s"),
+            ("story_ttft", "Seconds to the first token", False, "s"),
+            ("story_tps", "Tokens per second", True, ""),
+            ("corr_caught", "Mistakes caught", True, "%"),
+            ("corr_type", "Caught with the right type", True, "%"),
+            ("corr_false", "False alarms on right sentences", False, "%"),
+            ("corr_first", "Corrections usable first time", True, "%"),
+        )
+
+        def _bench_init(self):
+            self._bench = None  # the running bench: {"stop", "chat_id", "id"} (under _qt_lock with the quality test)
+
+        # ---------- stored runs ----------
+
+        def _bench_load(self):
+            d = self.store.meta_get(self.BENCH_KEY)
+            runs = d.get("runs") if isinstance(d, dict) and isinstance(d.get("runs"), list) else []
+            return [r for r in runs if isinstance(r, dict) and r.get("id")]
+
+        def _bench_put(self, run):
+            with self.store.lock:
+                runs = [r for r in self._bench_load() if r["id"] != run["id"]] + [run]
+                runs = runs[-self.BENCH_KEEP:]
+                for r in runs[:-self.BENCH_ROWS]:
+                    r.pop("rows", None)  # older runs keep their numbers, not their items
+                self.store.meta_set(self.BENCH_KEY, {"runs": runs})
+
+        def _bench_save(self, run_id, **values):
+            with self.store.lock:
+                runs = self._bench_load()
+                for r in runs:
+                    if r["id"] == run_id:
+                        r.update(values)
+                self.store.meta_set(self.BENCH_KEY, {"runs": runs})
+
+        def _bench_public(self, r, rows=False):
+            cur = self._bench
+            out = {k: r.get(k) for k in ("id", "at", "finished", "preset", "version", "rounds", "langs", "parts", "done",
+                                         "total", "stopped", "metrics", "by_version", "detail")}
+            out["running"] = bool(cur and cur.get("id") == r["id"])
+            if rows:
+                out["rows"] = list(r.get("rows") or [])
+            return out
+
+        def bench_state(self):
+            """For Quality checks: {"running", "current" (the running run's id), "runs": [newest first: {"id", "at",
+            "finished", "preset", "version", "rounds", "langs", "parts", "done", "total", "stopped", "running", "metrics":
+            {key: value or None}, "by_version", "detail"}], "metrics": [{"key", "label", "higher", "unit"}]}."""
+            cur = self._bench
+            return {"running": cur is not None, "current": cur["id"] if cur else None,
+                    "runs": [self._bench_public(r) for r in reversed(self._bench_load())],
+                    "metrics": [{"key": k, "label": lb, "higher": hi, "unit": u} for k, lb, hi, u in self.BENCH_METRICS]}
+
+        def bench_result(self, run_id):
+            """One run as stored, with its item rows while it is one of the newest BENCH_ROWS. A friendly error when it is
+            gone."""
+            r = next((x for x in self._bench_load() if x["id"] == str(run_id)), None)
+            if not r:
+                raise self.Error("That bench run is gone. Run the bench again.")
+            return self._bench_public(r, rows=True)
+
+        def bench_copy(self, run_id):
+            """One run as JSON text for the clipboard ("Copy result"): no prompt or reply text, keys and tokens taken
+            out."""
+            return Sys.redact(json.dumps(self.bench_result(run_id), ensure_ascii=False, indent=1))
+
+        def bench_compare(self, a, b):
+            """Two runs side by side: {"a", "b" (the runs), "rows": [{"key", "label", "unit", "higher", "a", "b", "better":
+            "a", "b", "same" or None (not measured in both)}]}."""
+            runs = {r["id"]: r for r in self._bench_load()}
+            if str(a) not in runs or str(b) not in runs:
+                raise self.Error("Pick two bench runs to compare.")
+            ra, rb = runs[str(a)], runs[str(b)]
+            out = []
+            for key, label, higher, unit in self.BENCH_METRICS:
+                va, vb = (ra.get("metrics") or {}).get(key), (rb.get("metrics") or {}).get(key)
+                better = None
+                if isinstance(va, (int, float)) and isinstance(vb, (int, float)):
+                    better = "same" if abs(va - vb) < 1e-9 else ("a" if (va > vb) == higher else "b")
+                out.append({"key": key, "label": label, "unit": unit, "higher": higher, "a": va, "b": vb, "better": better})
+            return {"a": self._bench_public(ra), "b": self._bench_public(rb), "rows": out}
+
+        # ---------- a run ----------
+
+        def bench_begin(self, chat_id, version="auto", rounds=None, parts=None):
+            """The start of a bench run, no model call: the checks (a story chat with a language, a known version, no
+            quality test or other bench running: a friendly error otherwise), the plan, the run stored as running. The
+            plan for bench_run."""
+            sid = chat_id if chat_id and (self.store.chat(chat_id) or {}).get("kind") in ("rp", "group") else None
+            if not sid:
+                raise self.Error("The bench needs a story chat. Open one first.")
+            c = self.prompt.ctx(sid)
+            story = Lang.code(c["cards"])
+            if not story:
+                raise self.Error("This story has no language to learn (Style: target language).")
+            version = str(version or "auto").strip().lower()
+            if version not in self.BENCH_VERSIONS:
+                raise self.Error("Pick a prompt version: v1, v2, or as in play.")
+            try:
+                rounds = max(1, min(self.BENCH_ROUNDS_MAX, int(self.BENCH_ROUNDS if rounds is None else rounds)))
+            except (TypeError, ValueError):
+                raise self.Error("The number of rounds must be a number.")
+            want = [str(p).strip().lower() for p in parts] if parts else list(self.BENCH_PARTS)
+            parts = [p for p in self.BENCH_PARTS if p in want]
+            if not parts:
+                raise self.Error("Pick at least one part of the bench.")
+            langs = [story] + (["en"] if story != "en" and Reader.en_on(c) else [])
+            items = [("story", s["id"]) for s in BENCH_SCENES] if "story" in parts else []
+            for _ in range(rounds):
+                items += [("boss", x) for x in langs] if "boss" in parts else []
+                items += [("quest", story)] if "quest" in parts else []
+            items += [("correction", x["id"]) for x in BENCH_CORRECTIONS] if "correction" in parts else []
+            rid = "b" + secrets.token_hex(4)
+            with self._qt_lock:
+                if self._qt is not None:
+                    raise self.Error("A quality test is running. Wait for it, or press Stop.")
+                if self._bench is not None:
+                    raise self.Error("The bench is running already. Wait for it, or press Stop.")
+                self._bench = run = {"stop": threading.Event(), "chat_id": sid, "id": rid}
+            try:
+                self._bench_put({"id": rid, "at": round(time.time(), 1), "finished": None, "preset": BANDIT.preset(),
+                                 "version": version, "chat_id": sid, "rounds": rounds, "langs": langs, "parts": parts,
+                                 "stopped": False, "done": 0, "total": len(items), "metrics": {}, "by_version": {},
+                                 "detail": {}, "rows": []})
+            except BaseException:
+                with self._qt_lock:
+                    self._bench = None
+                raise
+            self._event(sid, {"type": "bench", "id": rid, "done": 0, "total": len(items)})
+            return {"chat_id": sid, "id": rid, "items": items, "run": run, "version": version}
+
+        def bench(self, chat_id, version="auto", rounds=None, parts=None, stop=None):
+            """A whole bench run (bench_begin, then bench_run). Returns bench_result of the run."""
+            return self.bench_run(self.bench_begin(chat_id, version, rounds, parts), stop)
+
+        def bench_run(self, plan, stop=None):
+            """Run a bench that bench_begin started; stop (or bench_stop) ends it, what was done stays. Events bench
+            {"id", "done", "total"} ({..., finished, stopped} at the end). Returns bench_result of the run."""
+            run, sid, rid, total = plan["run"], plan["chat_id"], plan["id"], len(plan["items"])
+            pin = None if plan["version"] == "auto" else plan["version"]
+            rows, chain = [], {"path": None, "system": None, "n": 0}
+            scenes = {s["id"]: s for s in BENCH_SCENES}
+            corr = {x["id"]: x for x in BENCH_CORRECTIONS}
+            try:
+                for kind, arg in plan["items"]:
+                    if self.dead or run["stop"].is_set() or (stop is not None and stop.is_set()):
+                        break
+                    if kind == "story":
+                        make, lang = (lambda s, c, _l, cancel, sc=scenes[arg]: self._bench_story(s, c, sc, chain, cancel)), ""
+                    elif kind == "correction":
+                        make, lang = (lambda s, c, _l, cancel, it=corr[arg]: self._bench_correction(s, c, it, cancel)), \
+                            corr[arg]["lang"]
+                    else:
+                        make, lang = (self._qt_boss if kind == "boss" else self._qt_quest), arg
+                    row = self._qt_item(sid, kind, lang, run["stop"], stop, make=make, pin=pin, test="bench")
+                    if row is None:
+                        break
+                    row.pop("sample", None)
+                    if kind in ("story", "correction"):
+                        row.setdefault("item", arg)
+                    if row.get("error"):
+                        row["error"] = Sys.redact(row["error"])
+                    rows.append(row)
+                    self._bench_save(rid, rows=rows, done=len(rows), **self._bench_summary(rows))
+                    self._event(sid, {"type": "bench", "id": rid, "done": len(rows), "total": total})
+            finally:
+                stopped = len(rows) < total
+                self._bench_save(rid, stopped=stopped, finished=round(time.time(), 1))
+                with self._qt_lock:
+                    self._bench = None
+                self._event(sid, {"type": "bench", "id": rid, "done": len(rows), "total": total, "finished": True,
+                                  "stopped": stopped})
+            return self.bench_result(rid)
+
+        def bench_stop(self):
+            """Stop the running bench: the request in flight is cancelled, what was done stays. bench_state() (no error
+            when none runs)."""
+            run = self._bench
+            if run:
+                run["stop"].set()
+            return self.bench_state()
+
+        # ---------- the items ----------
+
+        def _bench_msg(self, sid, role, content, chain):
+            """A message row that lives only in the bench's memory (a negative id: never one of the store's)."""
+            chain["n"] += 1
+            parent = chain["path"][-1]["id"] if chain["path"] else None
+            return {"id": -chain["n"], "chat_id": sid, "parent_id": parent, "role": role, "content": content,
+                    "reasoning": "", "tool_calls": None, "tool_call_id": None, "ooc": 0, "pinned": 0, "status": "done",
+                    "meta": {}, "created": time.time()}
+
+        def _bench_story(self, sid, c, scene, chain, stop):
+            """One story turn of the bench: the scene's player message after the copy of the path (the story's path up to
+            its last reply, then the bench's own turns), the reply made as a story turn would be (the same prompt and
+            tools, which it may not call) but nothing stored, then checked: the German amount for the reader's band, slop
+            tells, the cards' names spelled right, the player left alone, the length; its time, first token and tokens per
+            second from the trace. The next scene follows this reply."""
+            if chain["path"] is None:
+                path = self.store.path(sid)
+                while path and path[-1]["role"] != "assistant":
+                    path.pop()  # a player message waiting for its reply: the bench's own message takes its place
+                chain["path"], chain["system"] = path, self.prompt.system_peek(sid)
+            user = self._bench_msg(sid, "user", scene["text"], chain)
+            path = chain["path"] + [user]
+            msgs, used = self.prompt.build(sid, path, system=chain["system"])
+            t0 = time.time()
+            with LLM_CLIENT.lane(LLM.BACKGROUND), self.llm.trace(kind="story", by="bench") as fr:
+                acc = self.llm.complete(msgs, kwargs=self.prompt.kwargs(c), sampling=self.prompt.sampling(c),
+                                        max_tokens=self.engine._default_max_tokens(c),
+                                        tools=self.engine.tools.specs(c) or None, stop=stop)
+            full = str((acc or {}).get("content") or "").strip()
+            row = {"kind": "story", "lang": "", "item": scene["id"], "made": bool(full)}
+            row.update(self._bench_speed(fr.rids, acc, t0))
+            if not full:
+                row["error"] = "The model gave no reply."
+                return row
+            narr = (self.prompt.narration_lang(c) or "Indonesia").lower()
+            expected = "id" if narr.startswith(("indo", "id")) else "de" if narr.startswith(("jer", "deu", "ger", "de")) \
+                else "en"
+            lv = used.get("lang")
+            sg = {"expected": expected, "lv": lv, "cards": c["cards"]}
+            GATES.check("story", full, STORY_GATES, sg, store=self.store)  # in the bench's sink: counted for it alone
+            names = self._bench_names(full, c["cards"])
+            acts = TXT.acts_for_user(full, (c["cards"].get("persona") or {}).get("name", ""))
+            row.update(lang=(lv or {}).get("code") or "",
+                       amount_ok=(sg.get("much") is None) if lv and lv.get("reader_band") in Reader.LIMITS else None,
+                       slop=len(sg.get("slop") or []) if expected == "en" else None,
+                       names_ok=not names, misspelled=names[:5], player_ok=not acts,
+                       length_ok=self._bench_length(full, used.get("length")))
+            chain["path"] = path + [self._bench_msg(sid, "assistant", full, chain)]
+            return row
+
+        @staticmethod
+        def _bench_length(full, tgt):
+            """The reply against the length target: not clearly short (as a turn is continued: under half the sentences,
+            not handing over) and not over twice the most sentences. None without a target."""
+            if not tgt:
+                return None
+            paras, sents = TXT.shape(full)
+            last = full.rstrip().split("\n\n")[-1]
+            handed_over = re.search(r"\?\s*[\"”“»«']?\s*$", last) or re.search(r"[\"“”„«»]", last)
+            short = paras < tgt["paragraphs"] - 1 and sum(sents) * 2 < tgt["paragraphs"] * tgt["sent_lo"] and not handed_over
+            return not short and sum(sents) <= 2 * tgt["paragraphs"] * tgt["sent_hi"]
+
+        @staticmethod
+        def _bench_names(text, cards):
+            """Names of the cards spelled wrong in a reply: capitalised words close to a name word (similarity 0.8 or more)
+            that are no name word and no common word of German, English or Indonesian."""
+            names = Reader.names(cards)
+            long_names = [n for n in names if len(n) >= 4]
+            out = []
+            for w in re.findall(r"\b[A-ZÄÖÜ][\w'’-]{3,}", text or ""):
+                low = Freq.norm(w)
+                if low in names or any(Freq.zipf(low, code) >= 2.5 for code in Freq.LANGS):
+                    continue
+                if any(_difflib.SequenceMatcher(None, low, n).ratio() >= 0.8 for n in long_names) and w not in out:
+                    out.append(w)
+            return out
+
+        @staticmethod
+        def _bench_speed(rids, acc, t0):
+            """A request's time, first token and tokens per second, from its trace row (from the answer if the row is not
+            there)."""
+            rows = []
+            if rids:
+                TRACE.flush(2.0)
+                rows = TRACE.rows(f"rid IN ({', '.join('?' * len(rids))})", list(rids))
+            r = rows[-1] if rows else {}
+            acc = acc if isinstance(acc, dict) else {}
+            ms = r.get("ms") if r.get("ms") is not None else round((time.time() - t0) * 1000)
+            first = acc.get("t_think") or acc.get("t_answer")
+            ttft = r.get("ttft_ms") if r.get("ttft_ms") is not None else (round((first - t0) * 1000) if first else None)
+            out = r.get("output_tokens") if r.get("output_tokens") is not None else \
+                ((acc.get("usage") or {}).get("completion_tokens") if isinstance(acc.get("usage"), dict) else None)
+            gen = (ms - (ttft or 0)) / 1000
+            return {"ms": ms, "ttft_ms": ttft, "tokens": out, "tps": round(out / gen, 1) if out and gen > 0 else None}
+
+        def _bench_correction(self, sid, c, item, stop):
+            """One built-in sentence through the correction (its prompt version picked or pinned; nothing stored): whether
+            the known mistake was caught (a fix touches its words) and named with the right type, or for a right sentence
+            whether anything was changed (a false alarm)."""
+            lang = item["lang"]
+            with LLM_CLIENT.lane(LLM.BACKGROUND):
+                data, rec, kinds = self._correct_run(sid, lang, [lang], item["text"], c, stop, {"chat_id": sid},
+                                                     level=self.BENCH_LEVEL.get(lang))
+            first = bool(rec.get("ok")) and len(rec.get("tries") or []) == 1
+            row = {"kind": "correction", "lang": lang, "item": item["id"], "made": bool(data), "first": first,
+                   "want": item["type"] or None}
+            if not data:
+                row["error"] = "The model gave no usable correction."
+                return row
+            if item["span"]:
+                caught = self._bench_caught(item["text"], data["corrected"], item["span"])
+                row.update(caught=caught, type_ok=bool(caught and item["type"] in kinds), types=list(kinds)[:4])
+            else:
+                row["false_alarm"] = not data["ok"]
+            return row
+
+        @staticmethod
+        def _bench_caught(text, corrected, span):
+            """Whether the correction changed the learner's wrong words (a replaced or dropped word in the span, or a word
+            put in next to it)."""
+            a, b, s = Freq.tokens(text), Freq.tokens(corrected), Freq.tokens(span)
+            at = next((i for i in range(len(a) - len(s) + 1) if s and a[i:i + len(s)] == s), None)
+            if at is None:
+                return a != b
+            lo, hi = at, at + len(s)
+            for tag, i1, i2, _j1, _j2 in _difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+                if tag == "insert" and lo <= i1 <= hi:
+                    return True
+                if tag in ("replace", "delete") and i1 < hi and i2 > lo:
+                    return True
+            return False
+
+        # ---------- numbers ----------
+
+        def _bench_summary(self, rows):
+            """{"metrics": {key: value or None}, "by_version": {version: {kind: {"runs", "first_try", "rate"}}}, "detail":
+            {"bosses": the quality test's summary of the boss and quest rows, "corrections": {lang: {"n", "caught",
+            "type", "false"}}}}."""
+            def share(xs):
+                xs = [x for x in xs if x is not None]
+                return round(sum(1 for x in xs if x) / len(xs), 3) if xs else None
+
+            def avg(xs, nd=2):
+                xs = [x for x in xs if isinstance(x, (int, float)) and not isinstance(x, bool)]
+                return round(sum(xs) / len(xs), nd) if xs else None
+            bs = [r for r in rows if r["kind"] == "boss"]
+            qs = [r for r in rows if r["kind"] == "quest"]
+            ss = [r for r in rows if r["kind"] == "story" and r.get("made")]
+            cs = [r for r in rows if r["kind"] == "correction"]
+            done = [r for r in cs if r.get("made")]
+            m = {"boss_made": share([bool(r.get("made")) for r in bs]),
+                 "boss_first": share([bool(r.get("made")) and r.get("tries") == 1 for r in bs]),
+                 "boss_tries": avg([r.get("tries") for r in bs if r.get("tries")]),
+                 "boss_s": avg([r.get("seconds") for r in bs], 1),
+                 "quest_model": share([bool(r.get("picked")) for r in qs]),
+                 "quest_s": avg([r.get("seconds") for r in qs], 1),
+                 "story_amount": share([r.get("amount_ok") for r in ss]),
+                 "story_slop": avg([r.get("slop") for r in ss]),
+                 "story_names": share([r.get("names_ok") for r in ss]),
+                 "story_player": share([r.get("player_ok") for r in ss]),
+                 "story_length": share([r.get("length_ok") for r in ss]),
+                 "story_s": avg([r["ms"] / 1000 for r in ss if isinstance(r.get("ms"), (int, float))], 1),
+                 "story_ttft": avg([r["ttft_ms"] / 1000 for r in ss if isinstance(r.get("ttft_ms"), (int, float))]),
+                 "story_tps": avg([r.get("tps") for r in ss], 1),
+                 "corr_caught": share([r.get("caught") for r in done if r.get("want")]),
+                 "corr_type": share([r.get("type_ok") for r in done if r.get("caught")]),
+                 "corr_false": share([r.get("false_alarm") for r in done if not r.get("want")]),
+                 "corr_first": share([bool(r.get("first")) for r in cs])}
+            by = {}
+            for r in rows:
+                for kind, outcome, version in r.get("runs") or []:
+                    if not version:
+                        continue
+                    row = by.setdefault(version, {}).setdefault(kind, {"runs": 0, "first_try": 0})
+                    row["runs"] += 1
+                    row["first_try"] += int(outcome == "first_try")
+            for v in by.values():
+                for row in v.values():
+                    row["rate"] = round(row["first_try"] / row["runs"], 3) if row["runs"] else None
+            corrs = {}
+            for lang in dict.fromkeys(r["lang"] for r in cs):
+                mine = [r for r in done if r["lang"] == lang]
+                corrs[lang] = {"n": len([r for r in cs if r["lang"] == lang]),
+                               "caught": share([r.get("caught") for r in mine if r.get("want")]),
+                               "type": share([r.get("type_ok") for r in mine if r.get("caught")]),
+                               "false": share([r.get("false_alarm") for r in mine if not r.get("want")])}
+            return {"metrics": m, "by_version": by,
+                    "detail": {"bosses": self._qt_summary([r for r in rows if r["kind"] in ("boss", "quest")]),
+                               "corrections": corrs}}
+
+    return (BenchMixin,)
+
+
+@app.cell(hide_code=True)
 def _(
     EngineView,
     GAME_CHUNKS,
@@ -13983,6 +14869,7 @@ def _(
     Reader,
     SIGNALS,
     SignalLog,
+    TUNE,
     TXT,
     random,
     re,
@@ -14623,6 +15510,7 @@ def _(
             gain = 0.0
             if first:
                 right = bool(quiz["right"])
+                self._tune_story(chat_id, right)
                 SIGNALS.add_many("quiz", SignalLog.words("de", quiz.get("quote") or "", self.QUIZ_WORDS), int(right),
                                  chat_id, "de")
                 SIGNALS.add("quiz", "", int(right), chat_id, "de")
@@ -14630,6 +15518,24 @@ def _(
                     gain = self._day_gain(chat_id, "de", "quiz", self.QUIZ_XP, cap=self.DAY_CAP)
                 self.engine.emit("history", chat_id)
             return {"quiz": self.public_quiz(quiz, self._root_content(chat_id, root)), "gain": gain, "first": first}
+
+        QUIZ_HOVERS = 3  # German word hovers since the last quick question that make a right answer one leaning on help
+
+        def _tune_story(self, chat_id, right):
+            """A quick question's first answer is an outcome for the story's German amount (Tuning story_cover): a pass
+            when it is right and the reader hovered fewer than QUIZ_HOVERS German words since the last one (10 minutes at
+            most). Nothing in play shows it. Never raises."""
+            try:
+                SIGNALS.flush(0.5)
+                now = time.time()
+                last = self.store.one("SELECT MAX(at) AS at FROM signals WHERE kind = 'quiz' AND item = '' AND lang = 'de' "
+                                      "AND chat_id = ?", (chat_id,))
+                since = max(float((last or {}).get("at") or 0), now - 600)
+                n = self.store.one("SELECT COUNT(*) AS n FROM signals WHERE kind = 'hover' AND lang = 'de' AND chat_id = ? "
+                                   "AND at >= ?", (chat_id, since))["n"]
+                TUNE.outcome("story_cover", "de", bool(right) and n < self.QUIZ_HOVERS, Reader.COVER)
+            except Exception:
+                pass
 
         def _root_content(self, chat_id, root):
             item = next((it for it in self.engine.display(chat_id, 200)["items"]
@@ -15055,6 +15961,8 @@ def _(
 @app.cell(hide_code=True)
 def _(
     AnyEvent,
+    BANDIT,
+    BenchMixin,
     Freq,
     GATES,
     GameMixin,
@@ -15103,6 +16011,29 @@ def _(
       nothing is wrong.
     - "types": one entry per fix, in the order of "why": the kind of mistake, one of {types}, or "other". Empty when
       nothing is wrong."""
+
+    # The second version of LEARN_CORRECT (the same slots): the JSON shape spelled out (one type per fix, strings only) and
+    # the rules numbered, so the answer is usable the first time more often. PromptBandit picks one per request.
+    LEARN_CORRECT_V2 = """A {level} learner of {lang} wrote this in a roleplay chat:
+    {text}
+
+    Correct the {langs} in it, the way a kind teacher marks a page: only what is really wrong. Return ONLY JSON, nothing
+    before or after it:
+    {{"corrected": "...", "natural": "...", "natural_tr": "...", "natural_id": "...", "why": ["..."], "types": ["..."]}}
+    Rules:
+    1. "corrected": the learner's whole text with only the real mistakes fixed (grammar, word order, endings, gender, case,
+       spelling, a wrong word). Keep their meaning, their words and their tone wherever they work. Never rewrite what is
+       already correct and never make it fancier. If nothing is wrong, return the text unchanged.
+    2. Correct only the {langs}. Indonesian words, names, and text in parentheses stay exactly as they are.
+    3. "natural": how a native speaker would say the same thing in this moment: the same meaning in everyday {lang}.
+    4. "natural_tr": {tr_rule}
+    5. "natural_id": the meaning of "natural" in Indonesian. {id_style}
+    6. "why": one entry per fix that says why, in short plain English (at most 15 words, no grammar terms a learner would
+       not know), naming the words. Example: "The verb comes second: 'Dann gehe ich', not 'Dann ich gehe'." Empty when
+       nothing is wrong.
+    7. "types": exactly one entry for each entry of "why", in the same order: the kind of that mistake, one of {types}, or
+       "other". Empty when nothing is wrong.
+    Every value is a string or a list of strings."""
 
     LEARN_HELP_WRITE = """A learner wants their character in a roleplay to say something in {lang}. Their draft may be
     Indonesian, English, broken {lang}, or a mix:
@@ -15186,7 +16117,7 @@ def _(
         """A learning task failed in a way the reader is told as it is (not as "nothing to practice with")."""
 
 
-    class Learner(GameMixin, ReaderMixin):
+    class Learner(GameMixin, ReaderMixin, BenchMixin):
         """The trilingual learning pack: the reader is Indonesian and learns German and English from the story.
         On request: corrections of the player's foreign lines, help writing a line, one sentence for every subject, a
         translation challenge from the story, a short daily session, and skill points. In the background (newest replies of
@@ -15227,6 +16158,7 @@ def _(
             self._tries = {}   # (root, text hash) -> failed attempts; a reply is given up after two
             self._recent = []  # lines the last challenges used, not offered again soon
             self._game_init()
+            self._bench_init()
             engine.player_hooks.append(self.on_player_message)
             if os.environ.get("QCHAT_IDLE", "1") != "0":  # same switch as the engine's idle loop (tests run without it)
                 threading.Thread(target=self._loop, daemon=True).start()
@@ -15572,22 +16504,7 @@ def _(
                 return None
             stop = stop or self.halt
             c = self.prompt.ctx(chat_id)
-            prompt = self._correct_prompt(chat_id, lang, langs, original, c)
-
-            def make(_why, _attempt):
-                got = self._ask_json(c, prompt, 1500 + len(original) // 2, stop, temperature=0.2)
-                if self.dead or stop.is_set():
-                    raise GateStop()
-                return got
-
-            kinds = []
-
-            def usable(got, _ctx):  # the gate: a correction in the answer (_correction: its shape, quote marks unquoted)
-                data = self._correction(lang, original, got)
-                kinds[:] = self.grammar_types(lang, got) if data and not data["ok"] else []
-                return GateHit(fail=False, n=0, out=data) if data else "no usable correction"
-            data, rec = GATES.run("correction", make, [Gate("correction_json", "correction", usable, counted=False)],
-                                  store=self.store, tpl="LEARN_CORRECT", trace={"chat_id": chat_id, "mid": uid})
+            data, rec, kinds = self._correct_run(chat_id, lang, langs, original, c, stop, {"chat_id": chat_id, "mid": uid})
             if rec["cancelled"]:
                 return None  # cancelled, not failed: done again later
             if not data:
@@ -15620,6 +16537,29 @@ def _(
             self.engine.emit("history", chat_id)
             return data
 
+        def _correct_run(self, chat_id, lang, langs, original, c, stop, trace, level=None):
+            """One correction request through the gate pipeline (nothing stored): (the correction shape or None, the run's
+            record, the kinds of mistake). The prompt's version is picked here (PromptBandit). level: the learner's level
+            for the prompt (the chat's when None)."""
+            pv = BANDIT.pick("correction")
+            prompt = self._correct_prompt(chat_id, lang, langs, original, c, version=pv, level=level)
+
+            def make(_why, _attempt):
+                got = self._ask_json(c, prompt, 1500 + len(original) // 2, stop, temperature=0.2)
+                if self.dead or stop.is_set():
+                    raise GateStop()
+                return got
+
+            kinds = []
+
+            def usable(got, _ctx):  # the gate: a correction in the answer (_correction: its shape, quote marks unquoted)
+                data = self._correction(lang, original, got)
+                kinds[:] = self.grammar_types(lang, got) if data and not data["ok"] else []
+                return GateHit(fail=False, n=0, out=data) if data else "no usable correction"
+            data, rec = GATES.run("correction", make, [Gate("correction_json", "correction", usable, counted=False)],
+                                  store=self.store, tpl="LEARN_CORRECT", trace=trace, version=pv)
+            return data, rec, list(kinds)
+
         def _correction_signals(self, chat_id, lang, langs, data, inserted=(), types=()):
             """A correction as signals. The words of the reader's own sentences in each language of the message
             (lang_sentences: inserted text and translations out): 1 for a word the fix kept, 0 for one it changed (at most
@@ -15651,12 +16591,13 @@ def _(
             except Exception:
                 pass
 
-        def _correct_prompt(self, chat_id, lang, langs, text, c):
+        def _correct_prompt(self, chat_id, lang, langs, text, c, version="v1", level=None):
             names = " and ".join(Lang.LABEL.get(x, x) for x in langs)
-            return LEARN_CORRECT.format(level=self.level(chat_id, lang, c), lang=Lang.LABEL[lang], langs=names, text=text,
-                                        tr_rule='always "" (empty).' if lang == "en" else 'the English of "natural".',
-                                        id_style=LEARN_ID_STYLE,
-                                        types=", ".join(self.GRAMMAR_TYPES.get(lang, self.GRAMMAR_TYPES["en"])))
+            tmpl = LEARN_CORRECT_V2 if version == "v2" else LEARN_CORRECT
+            return tmpl.format(level=level or self.level(chat_id, lang, c), lang=Lang.LABEL[lang], langs=names, text=text,
+                               tr_rule='always "" (empty).' if lang == "en" else 'the English of "natural".',
+                               id_style=LEARN_ID_STYLE,
+                               types=", ".join(self.GRAMMAR_TYPES.get(lang, self.GRAMMAR_TYPES["en"])))
 
         # the kinds of mistake a correction names (LEARN_CORRECT "types"), per language; anything else is "other"
         GRAMMAR_TYPES = {"de": ("article", "case", "word_order", "verb_form", "tense", "preposition", "spelling",
@@ -15688,9 +16629,14 @@ def _(
             """The correction shape for a text that is no stored message (a boss reply), or None. Nothing is stored."""
             lang = lang if lang in Lang.LABEL else "de"
             c = self._ctx(chat_id)
-            got = self._ask_json(c, self._correct_prompt(chat_id, lang, [lang], text, c), 1500 + len(text) // 2,
-                                 stop or self.halt, temperature=0.2)
-            return self._correction(lang, text, got)
+            pv = BANDIT.pick("correction")
+            with LLM_CLIENT.trace(pv=pv):
+                got = self._ask_json(c, self._correct_prompt(chat_id, lang, [lang], text, c, version=pv),
+                                     1500 + len(text) // 2, stop or self.halt, temperature=0.2)
+            out = self._correction(lang, text, got)
+            if not GATES.sinking() and not (self.dead or (stop or self.halt).is_set()):
+                BANDIT.record("correction", pv, out is not None)  # usable the first time, as a gated correction counts
+            return out
 
         # ---------- writing help, subjects, cards ----------
 
@@ -16124,6 +17070,7 @@ def _(
 @app.cell(hide_code=True)
 def _(
     AnyEvent,
+    BANDIT,
     Freq,
     GAME_CHUNKS,
     GAME_PATTERNS,
@@ -16138,6 +17085,7 @@ def _(
     PROFILE,
     Reader,
     SIGNALS,
+    TUNE,
     TXT,
     en_fix_keywords,
     hashlib,
@@ -16167,6 +17115,29 @@ def _(
       gets the meaning across counts; mistakes are fine.
     - "reward": something small and pleasant that happens in the story when it is done (a smile, a free cookie, a phone
       number, a useful tip). It fits the scene and does not end it."""
+
+    # The second version of GAME_QUEST (the same slots): the rules the quest gates check (about this scene, not a repeat)
+    # spelled out and numbered, so more of the three pass the first time. PromptBandit picks one per request.
+    GAME_QUEST_V2 = """Make three different small quests for a player who is learning {lang} through a roleplay story. It is a fun
+    game, not a test: each is one small thing their character can do in the current scene by saying something in {lang}.
+    The reader is at level {band}, so the {lang} it needs is {size}.
+    The scene (the latest story reply):
+    {scene}
+    Phrases the player knows from the game (id: phrase = meaning):
+    {kit}
+    {avoid}{focus}
+    Return ONLY JSON, nothing before or after it: {{"quests": [{{"title": "...", "goal": "...", "hint_chunks": ["id"], "check": "...",
+    "reward": "..."}}]}}
+    with three quests, the best one first. Rules for each, checked one by one:
+    1. "title": at most 5 English words, playful, like "Order a coffee" or "Ask her name".
+    2. "goal": one English sentence: what the player's character does in this scene by saying it in {lang}. Name a person,
+       a thing or a place from the scene above with the same word the scene uses, so it clearly happens here and now.
+    3. The three quests are about different things, and none is like one the player had lately.
+    4. "hint_chunks": up to 3 ids from the list above that help with the goal (an empty list when none fits).
+    5. "check": what counts as done, for a judge who reads the player's next messages. Be generous: an attempt in {lang}
+       that gets the meaning across counts; mistakes are fine.
+    6. "reward": something small and pleasant that happens in the story when it is done (a smile, a free cookie, a phone
+       number, a useful tip). It fits the scene and does not end it."""
 
     GAME_JUDGE = """A player who is learning {lang} has these small quests in a roleplay story:
     {quests}
@@ -16212,6 +17183,26 @@ def _(
         "tr_style": " Everyday Indonesian, the way people really talk, not word for word.",
         "paraphrase": "\n  Questions and options use other words than the message (say it in other words); the wrong options also"
                       "\n  use words from the message, so matching words does not find the answer."}
+
+    # The second version of GAME_BOSS (the same slots): the boss gates' rules (in the language, short everyday sentences,
+    # questions only the message answers, four different options) numbered and checked before answering, so the voicemail
+    # passes the first time more often. PromptBandit picks one per request.
+    GAME_BOSS_V2 = """Write a short voicemail that {who} leaves for the player in a roleplay story. The player is learning {lang}
+    and reads at level {band}; write it one step harder, at {step}: {size}. It fits the story so far:
+    {scene}
+
+    Return ONLY JSON, nothing before or after it: {{"text": "...", "{tr}": "...", "questions": [{{"q": "...", "options":
+    ["...", "...", "...", "..."], "answer": 0}}], "reply_prompt": "..."}}
+    Rules, checked one by one:
+    1. "text": what {who} says, only in {lang}: 2-5 short sentences of natural spoken {lang}, the way people talk on a
+      voicemail. Use the most common everyday words and keep every sentence short; names from the story are fine. No
+      translation in it.{structures}
+    2. "{tr}": the same message in natural {tr_lang}.{tr_style} Keep it sentence for sentence.
+    3. "questions": exactly 5 questions in simple English about what the message says. Each asks for a detail only the
+      message gives (a time, a place, a thing, a reason), never common sense. Each has 4 short options that are all
+      different; "answer" is the index (0-3) of the one right option.{paraphrase}
+    4. "reply_prompt": one short English line that asks the player to answer {who} in {lang} (a short phrase is fine).
+    Before you answer, check: 5 questions, 4 different options each, every "answer" between 0 and 3."""
 
     GAME_BOSS_SOLVE = """Read this {lang} voicemail, then answer each question about it.
     The voicemail:
@@ -17101,10 +18092,12 @@ def _(
                       if x.get("title") and x.get("kind") not in ("builder", "pick")]
             avoid = ("Not one of these (the player had them lately): " + "; ".join(dict.fromkeys(recent)) + "\n") \
                 if recent else ""
-            prompt = GAME_QUEST.format(lang=label, band=rd["band"], size=self.QUEST_SIZE.get(rd["band"], "a few sentences"),
-                                       scene=scene or "(the story is just starting)", avoid=avoid,
-                                       focus=(focus.strip() + "\n") if focus and focus.strip() else "",
-                                       kit="\n".join(f"{ch['id']}: {ch['text']} = {ch['en']}" for ch in kit) or "-")
+            pv = BANDIT.pick("quest")  # the prompt's version (PromptBandit): v1 GAME_QUEST, v2 GAME_QUEST_V2
+            prompt = (GAME_QUEST_V2 if pv == "v2" else GAME_QUEST).format(
+                lang=label, band=rd["band"], size=self.QUEST_SIZE.get(rd["band"], "a few sentences"),
+                scene=scene or "(the story is just starting)", avoid=avoid,
+                focus=(focus.strip() + "\n") if focus and focus.strip() else "",
+                kit="\n".join(f"{ch['id']}: {ch['text']} = {ch['en']}" for ch in kit) or "-")
             info = info if isinstance(info, dict) else {}
 
             def make(_why, _attempt):
@@ -17127,7 +18120,7 @@ def _(
                 return fields
             fields, _ = GATES.run("quest", make, [Gate("quest_pick", "quest", pick, counted=False)], fallback=template,
                                   fallback_gate="quest_template", store=self.store, tpl="GAME_QUEST",
-                                  trace={"chat_id": chat_id})
+                                  trace={"chat_id": chat_id}, version=pv)
             return fields
 
         def _pattern_pick(self, recent=()):
@@ -18059,7 +19052,7 @@ def _(
             top = self.BOSS_TOP.get(step)
             mine, unknown = PROFILE.known(lang, step)  # the reader's own evidence first, then the band's list
             if top and Freq.coverage(text, lang, top, skip=names, known=Reader.known(lang, step) | mine,
-                                     unknown=unknown) < self.BOSS_COVER:
+                                     unknown=unknown) < TUNE.value("boss_cover", lang, self.BOSS_COVER):
                 why.append("only the most common everyday words")
             if high and len(self._patterns_used(text)) < self.BOSS_STRUCTS_NEED:
                 why.append("at least two of these structures: " + ", ".join(p["title"] for p in structs or
@@ -18192,10 +19185,12 @@ def _(
             if en:
                 extra = {**GAME_BOSS_EN, "structures": GAME_BOSS_EN["structures"].format(
                     structs="; ".join(f'{p["title"]} ("{p["example"]}")' for p in structs)) if structs else ""}
-            base = GAME_BOSS.format(who=who, lang=label, band=rd["band"], step=step,
-                                    size=(self.BOSS_SIZE_EN if en else self.BOSS_SIZE).get(step, "sentences of 3-6 words"),
-                                    scene=self._last_reply(sid)[-1200:] or "(the story is just starting)",
-                                    tr="id" if en else "en", tr_lang="Indonesian" if en else "English", **extra)
+            pv = BANDIT.pick("boss")  # the prompt's version (PromptBandit): v1 GAME_BOSS, v2 GAME_BOSS_V2
+            base = (GAME_BOSS_V2 if pv == "v2" else GAME_BOSS).format(
+                who=who, lang=label, band=rd["band"], step=step,
+                size=(self.BOSS_SIZE_EN if en else self.BOSS_SIZE).get(step, "sentences of 3-6 words"),
+                scene=self._last_reply(sid)[-1200:] or "(the story is just starting)",
+                tr="id" if en else "en", tr_lang="Indonesian" if en else "English", **extra)
             ctx = {"seen": {}, "qs": [], "step": step, "structs": structs}
 
             def make(why, attempt):
@@ -18212,7 +19207,7 @@ def _(
                 data, _ = GATES.run("boss", make, self._boss_gates(c, lang, stop, names, trace, ctx), tries=self.BOSS_TRIES,
                                     ctx=ctx, fail_gate="boss_failed", store=self.store,
                                     error=self.Error("The boss could not be made well this time. Try again in a minute."),
-                                    tpl="GAME_BOSS+EN" if en else "GAME_BOSS", trace={"chat_id": sid})
+                                    tpl="GAME_BOSS+EN" if en else "GAME_BOSS", trace={"chat_id": sid}, version=pv)
             if data is None:
                 return None
             out = {"from": who, **data}
@@ -18380,6 +19375,7 @@ def _(
                 self.store.meta_set("learn_boss", data)
             if passed:
                 self._boss_pass(cid, lang, score, before["next_band"])
+            TUNE.outcome("boss_cover", lang, passed, self.BOSS_COVER)  # every 5 bosses: the voicemail's words may move
             res = {"score": score, "passed": passed, "right": right, "reply_fix": fix, "band_before": before["band"],
                    "band_after": self.reader(lang)["band"]}
             if pid:
@@ -18484,6 +19480,8 @@ def _(
             with self._qt_lock:
                 if self._qt is not None:
                     raise self.Error("A quality test is running already. Wait for it, or press Stop.")
+                if getattr(self, "_bench", None) is not None:
+                    raise self.Error("The bench is running. Wait for it, or press Stop.")
                 self._qt = run = {"stop": threading.Event(), "chat_id": sid}
             self.store.meta_set(self.QT_KEY, {"at": round(time.time(), 1), "n": n, "langs": langs, "chat_id": sid,
                                               "running": True, "stopped": False, "done": 0, "total": len(items), "rows": [],
@@ -18541,9 +19539,11 @@ def _(
                 run["stop"].set()
             return self.quality_test_state()
 
-        def _qt_item(self, sid, kind, lang, halt, stop=None):
+        def _qt_item(self, sid, kind, lang, halt, stop=None, make=None, pin=None, test=True):
             """One boss or quest round of the quality test in the background slot, its gates counted apart (this thread's
-            gate sink). Its row, or None when the test was stopped."""
+            gate sink). Its row, or None when the test was stopped. The bench's items come here too: make(sid, c, lang,
+            cancel) makes the row (then it gets "runs": the gate runs as [kind, outcome, prompt version]), pin the prompt
+            version (BANDIT.pin; None: picked as in play), test the trace's mark ("bench")."""
             e = self.engine
             mine = (halt,) + ((stop,) if stop is not None else ())
             end = time.time() + self.WAIT_LIMIT
@@ -18559,10 +19559,10 @@ def _(
                 cancel = AnyEvent(e.bg_cancel, self.halt, *mine)
                 t0 = time.time()
                 # this thread's gate counts go to the test, never to the reader's line; its requests are marked as the test's
-                with GATES.sink() as sink, LLM_CLIENT.trace(chat_id=sid, test=True, turn=None, mid=None):
+                with GATES.sink() as sink, BANDIT.pin(pin), LLM_CLIENT.trace(chat_id=sid, test=test, turn=None, mid=None):
                     try:
                         c = self.prompt.ctx(sid)
-                        row = (self._qt_boss if kind == "boss" else self._qt_quest)(sid, c, lang, cancel)
+                        row = (make or (self._qt_boss if kind == "boss" else self._qt_quest))(sid, c, lang, cancel)
                     except Exception as ex:
                         row = {"kind": kind, "lang": lang, "made": False,
                                "error": str(ex) if isinstance(ex, self.Error) else f"{type(ex).__name__}: {str(ex)[:200]}"}
@@ -18576,6 +19576,8 @@ def _(
                 row.update(seconds=round(time.time() - t0, 1), gates=dict(sink))
                 if kind == "quest":
                     row["reasons"] = sorted(sink)
+                if make is not None:
+                    row["runs"] = [list(x) for x in sink.runs]
                 return row
 
         def _qt_boss(self, sid, c, lang, stop):
@@ -18656,7 +19658,8 @@ def _(
             (what the quality gates caught), "bad": [{"kind", "text", "at"}] (what the reader marked bad, the last 20),
             "readers": {lang: reader}, "bosses": {lang: boss status}, "en_on": the English track, "quality_test": the last
             quality test or None, "misses": pattern_misses() (sentences the builder patterns missed), "plan": the reader's
-            goals, tiredness and quiz switch (plan_state)}. "reader" and "boss" are the story language's."""
+            goals, tiredness and quiz switch (plan_state), "bench": bench_state(), "prompts": the prompt versions
+            (BANDIT.view), "tuning": the tuned thresholds (TUNE.view)}. "reader" and "boss" are the story language's."""
             chat = self.store.chat(chat_id) if chat_id else None
             c = self.prompt.ctx(chat_id) if chat else None
             on = bool(c) and Reader.game_on(c)
@@ -18674,7 +19677,12 @@ def _(
                     "collection": {"total": col["total"], "mastered": col["mastered"]}, "quality": self.quality(),
                     "bad": [x for x in self.store.meta_get("learn_bad") or [] if isinstance(x, dict)][-self.BAD_KEEP:],
                     "quality_test": self.quality_test_state(), "misses": self.pattern_misses(),
-                    "plan": self.plan_state(chat_id if chat else None)}
+                    "plan": self.plan_state(chat_id if chat else None), "bench": self.bench_state(),
+                    "prompts": BANDIT.view(), "tuning": self.tuning_view()}
+
+        def tuning_view(self):
+            """The tuned thresholds for Quality checks (TUNE.view with their starts)."""
+            return TUNE.view({"boss_cover": self.BOSS_COVER, "story_cover": Reader.COVER})
 
     return (GameMixin,)
 
@@ -21106,6 +22114,14 @@ def _():
             if (ev.finished) { state.qtStop = false; toast(ev.stopped ? "The quality test stopped. What it made so far is in Quality checks." : "The quality test is done. See Quality checks."); }
             renderPlay();
             break; }
+          case "bench": {  // progress, no celebration; the game panel follows
+            const b = benchOf(state.game), r = benchRuns(state.game).find((x) => x.id === ev.id);
+            if (r) { r.done = Number(ev.done) || 0; r.total = Number(ev.total) || r.total; r.running = !ev.finished; if (ev.finished) r.stopped = !!ev.stopped; }
+            if (b) { b.running = !ev.finished; b.current = ev.finished ? null : ev.id || b.current; }
+            state.benchProg = ev.finished ? null : { done: Number(ev.done) || 0, total: Number(ev.total) || 0 };  // before the run is in the panel
+            if (ev.finished) { state.benchStop = false; toast(ev.stopped ? "The bench stopped. Its numbers so far are in Quality checks." : "The bench is done. See Quality checks."); }
+            renderPlay();
+            break; }
           case "xp":
             xpFloat(ev.gain);
             if (ev.reader && state.game) {
@@ -21214,7 +22230,8 @@ def _():
         const rows = Object.entries(q).map(([k, n]) => [k, Math.max(0, Math.round(Number(n) || 0))]).filter(([, n]) => n > 0)
           .sort((a, b) => b[1] - a[1]);
         const t = qtOf(g), run = qtRunning(g), nm = missesOf(g).length;
-        const line = run ? `Quality test ${qtProgress(t)}` : rows.length ? rows.slice(0, 2).map(([k, n]) => gateText(k, n, L)).join(", ") + (rows.length > 2 ? "…" : "") : "Nothing caught yet";
+        const bc = benchRunning(g) ? benchCur(g) : null;
+        const line = run ? `Quality test ${qtProgress(t)}` : bc ? `Bench ${fmtN(bc.done)}/${fmtN(bc.total)}` : rows.length ? rows.slice(0, 2).map(([k, n]) => gateText(k, n, L)).join(", ") + (rows.length > 2 ? "…" : "") : "Nothing caught yet";
         const bad = Array.isArray(g.bad) ? g.bad.filter((x) => x && typeof x === "object").slice(-5).reverse() : [];
         return `<details class="qr-gquality" data-key="g-quality" ${state.open.has("g-quality") ? "open" : ""}><summary>${icon("right", "qr-sum-i")}<b>Quality checks</b><span class="qr-muted">${esc(line)}</span></summary>
           <div class="qr-help">What the game caught before it reached you: a mistake of the model means another try or something simpler, never a penalty.</div>
@@ -21222,7 +22239,7 @@ def _():
           ${bad.length ? `<div class="qr-help">You marked lately:</div><ul class="qr-gq-list">${bad.map((x) => `<li>${x.kind === "quest" ? "Quest" : "Boss answer"}: ${esc(x.text || "")}</li>`).join("")}</ul>` : ""}
           ${nm ? `<div class="qr-row qr-wrap qr-gq-miss"><span>${fmtN(nm)} ${nm === 1 ? "sentence" : "sentences"} the quest check missed</span>
             <button type="button" class="qr-btn qr-sm" data-act="copy-misses" aria-label="Copy the ${fmtN(nm)} missed ${nm === 1 ? "sentence" : "sentences"} as JSON lines">Copy misses</button></div>` : ""}
-          ${qtHTML(g)}</details>`;
+          ${qtHTML(g)}${benchHTML(g)}${promptsHTML(g)}${tuningHTML(g)}</details>`;
       }
       // ---- the quality test: the real model makes bosses and quests in the background; nothing goes into the game ----
       const QT_ROUNDS = 10;
@@ -21270,6 +22287,95 @@ def _():
           <div class="qr-row qr-wrap qr-qt-ctl">${ctl}${rows.length ? `<button type="button" class="qr-btn qr-sm" data-act="qt-copy">${icon("copy")}Copy result</button>` : ""}</div>
           ${last}${sum.map(([lang, s]) => qtTableHTML(lang, s)).join("")}
           ${samples.length ? `<details class="qr-qt-s" data-key="qt-samples" ${state.open.has("qt-samples") ? "open" : ""}><summary>Sample bosses (${samples.length})</summary>${samples.map(qtSampleHTML).join("")}</details>` : ""}</div>`;
+      }
+      // ---- the bench: story turns, bosses, quests and built-in corrections, kept per run so two runs compare ----
+      const BENCH_VERSIONS = [["auto", "As in play"], ["v1", "Prompt v1"], ["v2", "Prompt v2"]];
+      const benchOf = (g) => (g && g.bench && typeof g.bench === "object" ? g.bench : null);
+      const benchRuns = (g) => { const b = benchOf(g); return b && Array.isArray(b.runs) ? b.runs.filter((r) => r && typeof r === "object" && r.id) : []; };
+      const benchRunning = (g) => { const b = benchOf(g); return !!(state.benchWait || (b && b.running)); };
+      const benchMetrics = (g) => { const b = benchOf(g); return b && Array.isArray(b.metrics) ? b.metrics.filter((m) => m && m.key) : []; };
+      const benchCur = (g) => { const b = benchOf(g); return b && b.current ? benchRuns(g).find((r) => r.id === b.current) || null : null; };
+      function benchVal(v, unit) {
+        if (v == null || !Number.isFinite(Number(v))) return "–";
+        const x = Number(v);
+        return unit === "%" ? `${Math.round(x * 100)}%` : unit === "s" ? `${x.toFixed(1)} s` : String(Math.round(x * 100) / 100);
+      }
+      const benchWhen = (at) => new Date((Number(at) || 0) * 1000).toLocaleString("en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+      function benchName(r) {
+        const v = (BENCH_VERSIONS.find(([k]) => k === r.version) || [r.version, String(r.version || "")])[1];
+        return `${benchWhen(r.at)} · ${v}${r.preset ? ` · ${r.preset}` : ""}${r.running ? " (running)" : r.stopped ? " (stopped)" : ""}`;
+      }
+      // the two runs compared: the ones picked, else the newest (B) and the one before it (A)
+      function benchPair(g) {
+        const runs = benchRuns(g), ids = runs.map((r) => r.id);
+        const b = ids.includes(state.benchB) ? state.benchB : ids[0] || "";
+        const a = ids.includes(state.benchA) && state.benchA !== b ? state.benchA : ids.find((x) => x !== b) || "";
+        return [runs.find((r) => r.id === a) || null, runs.find((r) => r.id === b) || null];
+      }
+      // the prompt versions a run used, per kind: first-try passes (bench by_version)
+      function benchVersionsLine(r) {
+        const by = r && r.by_version && typeof r.by_version === "object" ? r.by_version : {};
+        const name = { boss: "bosses", quest: "quest rounds", correction: "corrections" };
+        return Object.keys(by).sort().map((v) => `${v}: ${Object.entries(by[v] || {}).filter(([, x]) => x && x.runs)
+          .map(([k, x]) => `${fmtN(x.first_try)} of ${fmtN(x.runs)} ${name[k] || k} first time`).join(", ")}`).join(" · ");
+      }
+      function benchCmpHTML(g) {
+        const [a, b] = benchPair(g), ms = benchMetrics(g);
+        if (!b) return "";
+        const ma = (a && a.metrics) || {}, mb = b.metrics || {};
+        const mark = (m) => {
+          const x = ma[m.key], y = mb[m.key];
+          if (!a || x == null || y == null || !Number.isFinite(Number(x)) || !Number.isFinite(Number(y))) return ["", ""];
+          if (Math.abs(Number(x) - Number(y)) < 1e-9) return ["", ""];
+          const bBetter = (Number(y) > Number(x)) === !!m.higher;
+          return bBetter ? ["worse", "better"] : ["better", "worse"];
+        };
+        const cell = (v, m, word) => `<td class="${word}">${esc(benchVal(v, m.unit))}${word ? ` <span class="qr-bench-m">${word}</span>` : ""}</td>`;
+        const rows = ms.map((m) => { const [wa, wb] = mark(m);
+          return `<tr><th scope="row">${esc(m.label)}${m.higher ? "" : '<span class="qr-sr"> (lower is better)</span>'}</th>${a ? cell(ma[m.key], m, wa) : ""}${cell(mb[m.key], m, wb)}</tr>`; }).join("");
+        const vl = benchVersionsLine(b);
+        return `<table class="qr-qt-t qr-bench-t"><caption>${a ? "Run A and run B" : "The last run"}</caption>
+          <thead><tr><th scope="col">Measure</th>${a ? `<th scope="col">A: ${esc(benchName(a))}</th>` : ""}<th scope="col">${a ? "B: " : ""}${esc(benchName(b))}</th></tr></thead>
+          <tbody>${rows}</tbody></table>${vl ? `<div class="qr-muted qr-bench-v">Prompt versions in B: ${esc(vl)}</div>` : ""}`;
+      }
+      function benchHTML(g) {
+        const runs = benchRuns(g), run = benchRunning(g), cur = benchCur(g), starting = state.benchWait && !cur && !state.benchProg;
+        const ver = BENCH_VERSIONS.some(([k]) => k === state.benchVer) ? state.benchVer : "auto";
+        const P = cur || state.benchProg, prog = P ? `${fmtN(P.done)}/${fmtN(P.total)}` : "";
+        const ctl = run
+          ? `<span class="qr-qt-prog" role="status">${starting ? "Starting the bench…" : `Benching… ${prog}`}</span>
+            <button type="button" class="qr-btn qr-sm" data-act="bench-stop" aria-disabled="${!!state.benchStop}">${state.benchStop ? "Stopping…" : "Stop bench"}</button>`
+          : `<label class="qr-bench-l">Prompts <select class="qr-bench-ver" aria-label="Prompt versions the bench uses">${BENCH_VERSIONS.map(([k, t]) => `<option value="${k}" ${k === ver ? "selected" : ""}>${t}</option>`).join("")}</select></label>
+            <button type="button" class="qr-btn qr-sm" data-act="bench-run">Start bench</button>`;
+        const last = runs[0], [a, b] = benchPair(g);
+        const done = !run && last && last.total ? `<div class="qr-muted" role="status">${last.stopped ? `Last run stopped after ${fmtN(last.done)}/${fmtN(last.total)}.` : `Last run done: ${fmtN(last.done)}/${fmtN(last.total)}.`}</div>` : "";
+        const opts = (sel) => runs.map((r) => `<option value="${esc(r.id)}" ${r.id === sel ? "selected" : ""}>${esc(benchName(r))}</option>`).join("");
+        const pick = runs.length > 1 ? `<div class="qr-row qr-wrap qr-bench-pick">
+            <label class="qr-bench-l">Run A <select class="qr-bench-a" aria-label="Run A to compare">${opts(a ? a.id : "")}</select></label>
+            <label class="qr-bench-l">Run B <select class="qr-bench-b" aria-label="Run B to compare">${opts(b ? b.id : "")}</select></label></div>` : "";
+        const copy = b ? `<button type="button" class="qr-btn qr-sm" data-act="bench-copy" data-id="${esc(b.id)}" aria-label="Copy the result of ${esc(benchName(b))} as JSON">${icon("copy")}Copy result</button>` : "";
+        return `<div class="qr-qt qr-bench"><div class="qr-gsec-h"><b>Bench</b></div>
+          <div class="qr-help">Measures the model and the prompt versions on fixed material: 5 story turns on a copy of this story, bosses and quest rounds, and 60 sentences with known mistakes. It uses the model for several minutes, one request at a time; the chat stays usable. Nothing goes into your game or the story.</div>
+          <div class="qr-row qr-wrap qr-qt-ctl">${ctl}${copy}</div>${done}${pick}
+          <div class="qr-bench-cmp">${benchCmpHTML(g)}</div></div>`;
+      }
+      // ---- the prompt versions (the bandit) and the tuned thresholds: Quality checks only, never in play ----
+      const promptsOf = (g) => (g && g.prompts && typeof g.prompts === "object" ? g.prompts : { on: true, lines: [] });
+      function promptsHTML(g) {
+        const p = promptsOf(g), on = p.on !== false, lines = Array.isArray(p.lines) ? p.lines : [];
+        return `<div class="qr-qt qr-bandit"><div class="qr-en-row"><span class="qr-en-l"><b>Prompt versions</b><span class="qr-muted">Bosses, quests and corrections each have two prompts. The game uses the one that passes its checks first time more often; the other still gets at least one try in ten. Counts start again when the model changes.</span></span>
+          <button type="button" class="qr-switch" role="switch" aria-checked="${on}" data-act="bandit-toggle" aria-label="Try both prompt versions (off: version 1 only)">${on ? "On" : "Off"}</button></div>
+          ${lines.length ? `<ul class="qr-gq-list qr-bandit-lines">${lines.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>` : `<div class="qr-muted">No runs with this model yet.</div>`}
+          ${on ? "" : `<div class="qr-muted">Off: every request uses version 1.</div>`}</div>`;
+      }
+      const tuningOf = (g) => (g && g.tuning && typeof g.tuning === "object" ? g.tuning : { knobs: [], lines: [], log: [] });
+      function tuningHTML(g) {
+        const t = tuningOf(g), lines = Array.isArray(t.lines) ? t.lines : [], log = Array.isArray(t.log) ? t.log.filter((x) => x && x.line) : [];
+        return `<div class="qr-qt qr-tuning"><div class="qr-gsec-h"><b>Tuning</b></div>
+          <div class="qr-help">Two thresholds follow how you do, a small step after every five bosses or quick questions, inside fixed limits: how many everyday words a boss voicemail needs, and how many the story's German lines need.</div>
+          ${lines.length ? `<ul class="qr-gq-list qr-tuning-lines">${lines.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>` : `<div class="qr-muted">Nothing tuned yet: every threshold is at its start.</div>`}
+          ${log.length ? `<details class="qr-qt-s" data-key="tuning-log" ${state.open.has("tuning-log") ? "open" : ""}><summary>Changes (${fmtN(log.length)})</summary><ul class="qr-gq-list qr-tuning-log">${log.map((x) => `<li><span class="qr-muted">${esc(benchWhen(x.at))}</span> ${esc(x.line)}</li>`).join("")}</ul></details>` : ""}
+          <div class="qr-row qr-wrap qr-qt-ctl"><button type="button" class="qr-btn qr-sm" data-act="tuning-reset" ${lines.length || log.length ? "" : 'aria-disabled="true"'}>Reset tuning</button></div></div>`;
       }
       const missesOf = (g) => (g && Array.isArray(g.misses) ? g.misses.filter((x) => x && typeof x === "object") : []);
       function questsHTML(g) {
@@ -21438,7 +22544,8 @@ def _():
         if (QT_SWAP[k] && !box.querySelector(k)) k = QT_SWAP[k];  // the quality test started or ended under the focus
         refocus(k, box);
       }
-      const QT_SWAP = { '[data-act="qt-run"]': '[data-act="qt-stop"]', '[data-act="qt-stop"]': '[data-act="qt-run"]' };
+      const QT_SWAP = { '[data-act="qt-run"]': '[data-act="qt-stop"]', '[data-act="qt-stop"]': '[data-act="qt-run"]',
+        '[data-act="bench-run"]': '[data-act="bench-stop"]', '[data-act="bench-stop"]': '[data-act="bench-run"]' };
       function renderGame() { renderQuest(); renderPhrases(); renderPlay(); wantColl(); if (state.open.has("g-me")) wantMe(); }
       // ---- the daily five (the deck's review cards, five a day) ----
       function dailyStart(d) {
@@ -21614,16 +22721,19 @@ def _():
       const KIND_NAMES = { story: "Story reply", chat: "Chat reply", state: "State check", choices: "Choices", fact: "Fact check",
         continuity: "Continuity check", speaker: "Next speaker", quest: "Quest", judge: "Quest judge", claim: "Quest check",
         boss: "Boss", rarity: "Word rarity", correction: "Correction", translate: "Translation", word_order: "Word order",
-        study: "Study", help_write: "Writing help", switch: "Sentence work", meanings: "Meanings", challenge: "Challenge", other: "Other" };
+        study: "Study", help_write: "Writing help", switch: "Sentence work", meanings: "Meanings", challenge: "Challenge", quiz: "Quick question",
+        tune: "Tuning", other: "Other" };
       const kindName = (k) => KIND_NAMES[k] || String(k || "other").replace(/_/g, " ");
       const secs = (ms) => `${((Number(ms) || 0) / 1000).toFixed(1)} s`;
       const clock = (at) => new Date((Number(at) || 0) * 1000).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
       function askTrace() { state.traceWait = true; ask("trace", "trace", { kind: state.traceKind || null }); }
       function traceReqHTML(r) {
+        if (r.kind === "tune") return `<li>${esc(["Tuning", ...(Array.isArray(r.reasons) ? r.reasons : [])].join(" · "))}</li>`;
         const bits = [kindName(r.kind) + (r.by ? ` (${r.by})` : ""), `${LANE_NAMES[r.lane] ?? `lane ${r.lane ?? "?"}`} lane`, secs(r.ms)];
         if (r.prompt_tokens != null || r.output_tokens != null) bits.push(`${fmtN(r.prompt_tokens)} in, ${fmtN(r.output_tokens)} out`);
         if ((Number(r.try) || 1) > 1) bits.push(`try ${r.try}`);
-        if (r.test) bits.push("quality test");
+        if (r.test) bits.push(r.test === "bench" ? "bench" : "quality test");
+        if (r.pv) bits.push(`prompt ${r.pv}`);
         const gates = Array.isArray(r.gates) ? r.gates : [], checked = Array.isArray(r.checked) ? r.checked : [];
         const caught = gates.length ? ` · <span class="qr-tr-caught">caught: ${esc(gates.join(", "))}</span>` : checked.length ? " · checked, nothing caught" : "";
         return `<li class="${r.ok === false ? "bad" : ""}">${esc(bits.join(" · "))}${caught}${r.fallback ? " · <b>fallback</b>" : ""}${r.error ? ` · <span class="qr-error">${esc(r.error)}</span>` : ""}</li>`;
@@ -22001,6 +23111,14 @@ def _():
         } else if (t.classList.contains("qr-lc-pref")) { setPref("qr-lc", t.checked ? "1" : "0"); applyLearn(); if (!t.checked) closeCard(); }
         else if (t.classList.contains("qr-reader-sel")) ask("reader_set", "game", { lang: t.dataset.lang === "en" ? "en" : t.dataset.lang === "de" ? "de" : gameLang(), value: Number(t.value) });
         else if (t.classList.contains("qr-dlang")) { setPref("qr-dlang", t.value); syncMic(); }
+        else if (t.classList.contains("qr-bench-ver")) state.benchVer = t.value;
+        else if (t.classList.contains("qr-bench-a") || t.classList.contains("qr-bench-b")) {
+          // the table only (the selects keep focus): which runs are compared
+          if (t.classList.contains("qr-bench-a")) state.benchA = t.value; else state.benchB = t.value;
+          const box = dbody.querySelector(".qr-bench-cmp"), cp = dbody.querySelector('[data-act="bench-copy"]'), [, b] = benchPair(state.game);
+          if (box) box.innerHTML = benchCmpHTML(state.game);
+          if (cp && b) { cp.dataset.id = b.id; cp.setAttribute("aria-label", `Copy the result of ${benchName(b)} as JSON`); }
+        }
         else if (t.dataset.smp) {
           const s = { ...((get("chat").settings || {}).sampling || {}) };
           if (t.value === "") delete s[t.dataset.smp]; else s[t.dataset.smp] = Number(t.value);
@@ -22324,6 +23442,19 @@ def _():
             clearTimeout(state.qtTimer); state.qtTimer = setTimeout(() => { if (state.qtWait) { state.qtWait = 0; renderPlay(); failToast("The quality test did not start. Try again."); } }, 30000); break; }
           case "qt-stop": if (state.qtStop) break;
             state.qtStop = true; ask("quality_test_stop", "quality_test"); renderPlay('[data-act="qt-stop"]'); break;
+          case "bench-run": { if (benchRunning(state.game) || qtRunning(state.game) || !guard("bench-run", 1500)) break;
+            const sel = dbody.querySelector(".qr-bench-ver"), version = sel && BENCH_VERSIONS.some(([k]) => k === sel.value) ? sel.value : "auto";
+            state.benchVer = version; state.benchStop = false; state.benchWait = ask("bench", "bench", { version }); state.open.add("g-quality"); renderPlay('[data-act="bench-stop"]');
+            clearTimeout(state.benchTimer); state.benchTimer = setTimeout(() => { if (state.benchWait) { state.benchWait = 0; renderPlay(); failToast("The bench did not start. Try again."); } }, 30000); break; }
+          case "bench-stop": if (state.benchStop) break;
+            state.benchStop = true; ask("bench_stop", "bench"); renderPlay('[data-act="bench-stop"]'); break;
+          case "bench-copy": { const id = btn.dataset.id; if (!id || !guard(`bench-copy-${id}`, 1500)) break;
+            state.benchCopy = ask("bench_result", "bench_result", { id }); break; }
+          case "bandit-toggle": { const g = state.game; if (!g || !guard("bandit-toggle", 1200)) break;
+            const on = promptsOf(g).on === false; ask("bandit_set", "game", { on }); g.prompts = { ...promptsOf(g), on };
+            renderPlay('[data-act="bandit-toggle"]'); break; }
+          case "tuning-reset": { if (btn.getAttribute("aria-disabled") === "true" || !guard("tuning-reset", 1500)) break;
+            ask("tuning_reset", "game"); toast("Tuning reset: every threshold is back at its start."); break; }
           case "qt-copy": { const t = qtOf(state.game); if (!t) break;
             copyText(JSON.stringify(t, null, 2)).then((ok) => (ok ? toast("Copied.") : toast("Could not copy here. Select the text and press Ctrl+C.", "warn"))); break; }
           case "quest-new": { if (state.questWait) break; const lang = ["de", "en"].includes(btn.dataset.lang) ? btn.dataset.lang : gameLang();
@@ -22578,6 +23709,7 @@ def _():
               if (p.quiz_on === !!d.quiz_on) { state.game.plan = { ...p, quiz_on: !d.quiz_on }; renderGame(); }
             }
             else if (state.game && "goals" in d) { state.game.plan = { ...planOf(state.game), goals: state.goalsPrev || [] }; renderGame(); }
+            else if (state.game && "bandit_on" in d) { state.game.prompts = { ...promptsOf(state.game), on: !d.bandit_on }; renderGame(); }
             else if (state.game && "on" in d && state.game.on === d.on) { state.game.on = !d.on; renderGame(); }
             return;
           }
@@ -22592,6 +23724,21 @@ def _():
           if (state.game && d && typeof d === "object") state.game.quality_test = d;
           if (!d || !d.running) state.qtStop = false;
           renderPlay();
+        }
+        else if (a.kind === "bench") {  // the start or the stop: the bench's state, or {error}
+          state.benchWait = 0; clearTimeout(state.benchTimer);
+          if (failed) { state.benchStop = false; failToast(String(d.error)); renderPlay(); return; }
+          if (state.game && d && typeof d === "object") state.game.bench = d;
+          if (!d || !d.running) state.benchStop = false;
+          renderPlay();
+        }
+        else if (a.kind === "bench_result") {  // Copy result: the run as JSON; where copying is not allowed, shown to select
+          if (!state.benchCopy) return;
+          state.benchCopy = 0;
+          if (failed) { failToast(String(d.error)); return; }
+          const text = String((d && d.text) || "");
+          copyText(text).then((ok) => (ok ? toast("Copied the bench result.") : openModal("Bench result", `<div class="qr-help">Copying is not allowed here. Select the text and press Ctrl+C.</div>
+            <textarea class="qr-bench-json" readonly rows="14" aria-label="The bench result as JSON">${esc(text)}</textarea>`)));
         }
         else if (a.kind === "quest_claim") {
           if (!state.claimWait) return;
@@ -23533,6 +24680,15 @@ def _(UI_APP_JS, UI_BASE_JS, UI_PURIFY_JS):
     .qr-qt-q { margin:4px 0; padding-left:18px; }
     .qr-qt-q ul { margin:2px 0 4px; padding-left:16px; }
     .qr-qt-q li.ok b { color:var(--ok); }
+    .qr-bench-l { display:inline-flex; align-items:center; gap:6px; }
+    .qr-bench-l select { max-width:100%; min-width:0; }
+    .qr-bench-pick { gap:10px; margin:6px 0; }
+    .qr-bench-t th[scope="col"] { font-weight:600; color:var(--text); overflow-wrap:anywhere; }
+    .qr-bench-t th[scope="col"] ~ th { width:auto; }
+    .qr-bench-t td.better { color:var(--ok); } .qr-bench-t td.worse { color:var(--danger); }
+    .qr-bench-m { font-size:11.5px; font-weight:600; }
+    .qr-bench-v { margin:2px 0 6px; overflow-wrap:anywhere; }
+    .qr-bench-json { width:100%; box-sizing:border-box; font:12px/1.4 ui-monospace, monospace; }
     .qr-phrases { max-width:800px; margin:0 auto 6px; display:flex; gap:6px; align-items:center; overflow-x:auto; overscroll-behavior-x:contain;
       scrollbar-width:thin; padding-bottom:2px; }
     .qr-phr-k { display:inline-flex; align-items:center; gap:4px; flex:none; font-size:12px; color:var(--muted); }
@@ -23757,6 +24913,7 @@ def _(UI_APP_JS, UI_BASE_JS, UI_PURIFY_JS):
 @app.cell(hide_code=True)
 def _(
     BACKUP,
+    BANDIT,
     CARDS,
     CFG,
     CTX_CHOICES,
@@ -23785,6 +24942,7 @@ def _(
     THREADS,
     TOOLS,
     TRACE,
+    TUNE,
     TXT,
     Threads,
     Translator,
@@ -24411,6 +25569,10 @@ def _(
                    "boss_dispute": ("boss_result", {"id": "id", "qi": "qi"}),
                    "rebuild_next": ("rebuild", {"lang": "lang"}), "rebuild_check": ("rebuild_result", {"id": "id"}),
                    "quality_test": ("quality_test", {"rounds": "rounds"}), "quality_test_stop": ("quality_test", {}),
+                   # the bench and the self-tuning (Quality checks)
+                   "bench": ("bench", {"version": "version"}), "bench_stop": ("bench", {}),
+                   "bench_result": ("bench_result", {"id": "id"}), "bandit_set": ("game", {"bandit_on": "on"}),
+                   "tuning_reset": ("game", {}),
                    # the reader (Phase 2): comprehension quests, the quiz, goals, the Me view
                    "quest_answer": ("quest_answer", {"qid": "qid"}), "quiz_answer": ("quiz", {"root": "root"}),
                    "quiz_dismiss": ("quiz", {"root": "root"}), "quiz_set": ("game", {"quiz_on": "on"}),
@@ -25393,6 +26555,50 @@ def _(
         def c_quality_test_stop(self):
             """Stop the quality test (aux quality_test with its state; the last progress event follows)."""
             self._game_answer("quality_test", lambda cid: self.learner.quality_test_stop())
+
+        def c_bench(self, version="auto", rounds=None):
+            """The bench (Learner.bench): story turns, bosses, quest rounds and the built-in corrections, made in the
+            background and thrown away, the numbers kept per run. version: "v1", "v2" or "auto" (the prompt versions as in
+            play). Answers at once as aux bench (bench_state, or {error, version} when it cannot start); progress comes as
+            game events bench {id, done, total}, each with a fresh game panel."""
+            req, cid = self._req, self._cur()
+            try:
+                plan = self.learner.bench_begin(cid, version, rounds)
+            except (LearnError, ValueError) as e:
+                self._toast(str(e), "warn")
+                return self._aux("bench", {"error": str(e), "version": version}, req, cid)
+            self._aux("bench", self.learner.bench_state(), req, cid)
+
+            def job():
+                try:
+                    self.learner.bench_run(plan)
+                except Exception as e:
+                    self._toast(f"The bench stopped ({type(e).__name__}: {str(e)[:200]}).", "warn")
+                self._game_push()
+            ChatApp._spawn(job)
+
+        def c_bench_stop(self):
+            """Stop the bench (aux bench with its state; the last progress event follows)."""
+            self._game_answer("bench", lambda cid: self.learner.bench_stop())
+
+        def c_bench_result(self, id):
+            """One bench run as JSON for the clipboard (aux bench_result {id, text}; no prompt or reply text, no keys)."""
+            rid = str(id)
+            self._game_answer("bench_result", lambda cid: {"id": rid, "text": self.learner.bench_copy(rid)}, {"id": rid})
+
+        def c_bandit_set(self, on=True):
+            """Prompt versions picked by how often each passes first time (on), or v1 only (off). Answers aux game."""
+            def fn(cid):
+                BANDIT.set_on(bool(on))
+                return self.learner.game_state(cid)
+            self._game_answer("game", fn, {"bandit_on": on})
+
+        def c_tuning_reset(self):
+            """Every tuned threshold back to its start (logged). Answers aux game."""
+            def fn(cid):
+                TUNE.reset()
+                return self.learner.game_state(cid)
+            self._game_answer("game", fn)
 
         # pamor
         def c_fame_suggest(self):

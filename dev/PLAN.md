@@ -993,3 +993,20 @@ Alasan: meter pembaca naik 7-10 poin sehari (A0 → B1 dalam seminggu), padahal 
 - [x] Goals (maks 2) di tab Play; capek (lebih dari 45 menit, atau ≥6 dari 10 sinyal terakhir salah) → tugas ringan
       dan "Fresh tomorrow?". Tampilan "Me": band, kata dan pola dikuasai, "You're good at …", "Worth practising".
 - [ ] Belum: mutu kuis dan jenis kesalahan dari Qwen asli, alasan quest di adegan asli, browser dan TTS asli.
+
+### Harness tahap 3: bench, versi prompt, ambang yang menyetel diri (selesai; belum dites dengan model asli)
+
+- [x] Bench (Quality checks → Bench): boss dan quest seperti Quality test, plus 5 giliran cerita pada salinan cerita
+      (tidak ada yang tersimpan) dan 60 kalimat koreksi bawaan (25 Jerman, 25 Inggris dengan kesalahan yang
+      diketahui, 10 benar): tertangkap, jenis benar, alarm palsu; ms, token/detik, waktu token pertama. Lane latar
+      belakang, satu request sekaligus, bisa dihentikan. 20 run terakhir disimpan; bandingkan dua run (lebih
+      baik/lebih buruk), "Copy result".
+- [x] Versi prompt kedua untuk boss, quest, dan koreksi. Dipilih otomatis (Thompson sampling) dari seberapa sering
+      lolos cek di percobaan pertama, versi lain tetap dapat minimal 10%. Per preset model, reset saat model ganti;
+      bisa dimatikan (lalu v1 saja). Quality checks menampilkan "Boss prompt v2 passes first time …".
+- [x] Ambang menyetel diri dalam batas: kata sehari-hari di boss 0,85-0,95 (tiap 5 boss: ≥90% lulus → lebih sulit,
+      ≤30% → lebih mudah, langkah 0,02); di cerita 0,80-0,90 dari kuis dan hover. Tiap perubahan dicatat (Trace dan
+      Quality checks), tombol "Reset tuning".
+- [x] `dev/suggest_patterns.py`: dari kalimat yang terlewat ("Copy misses"), usulan perubahan regex yang dites ke dua
+      set uji. Regex tidak pernah berubah sendiri saat main.
+- [ ] Belum: jalankan Bench di Molab dengan Qwen asli (angka waktu asli, apakah v2 memang lebih sering lolos).
