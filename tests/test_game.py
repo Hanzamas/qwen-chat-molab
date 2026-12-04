@@ -539,7 +539,8 @@ def test_badges_and_game_state(engine, nb, fake, learner, monkeypatch):
     assert next(b for b in badges if b["id"] == "words_50")["at"] and next(b for b in badges if b["id"] == "first_boss")["at"] is None
     state = learner.game_state(chat)
     assert set(state) == {"chat_id", "on", "lang", "reader", "quests", "chunks", "boss", "badges", "daily", "collection",
-                          "quality", "bad", "readers", "bosses", "en_on", "quality_test", "misses", "plan"}
+                          "quality", "bad", "readers", "bosses", "en_on", "quality_test", "misses", "plan",
+                          "bench", "prompts", "tuning"}
     assert state["on"] and state["lang"] == "de" and state["reader"]["band"] == "A0" and len(state["chunks"]) == 6
     assert state["collection"] == {"total": 50, "mastered": 0} and state["daily"] == {"done_today": False, "due": 5}
     assert state["boss"]["ready"] is False and state["quests"]["active"] == []

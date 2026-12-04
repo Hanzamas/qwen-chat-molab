@@ -23,6 +23,29 @@ Rules:
 - "types": one entry per fix, in the order of "why": the kind of mistake, one of {types}, or "other". Empty when
   nothing is wrong."""
 
+# The second version of LEARN_CORRECT (the same slots): the JSON shape spelled out (one type per fix, strings only) and
+# the rules numbered, so the answer is usable the first time more often. PromptBandit picks one per request.
+LEARN_CORRECT_V2 = """A {level} learner of {lang} wrote this in a roleplay chat:
+{text}
+
+Correct the {langs} in it, the way a kind teacher marks a page: only what is really wrong. Return ONLY JSON, nothing
+before or after it:
+{{"corrected": "...", "natural": "...", "natural_tr": "...", "natural_id": "...", "why": ["..."], "types": ["..."]}}
+Rules:
+1. "corrected": the learner's whole text with only the real mistakes fixed (grammar, word order, endings, gender, case,
+   spelling, a wrong word). Keep their meaning, their words and their tone wherever they work. Never rewrite what is
+   already correct and never make it fancier. If nothing is wrong, return the text unchanged.
+2. Correct only the {langs}. Indonesian words, names, and text in parentheses stay exactly as they are.
+3. "natural": how a native speaker would say the same thing in this moment: the same meaning in everyday {lang}.
+4. "natural_tr": {tr_rule}
+5. "natural_id": the meaning of "natural" in Indonesian. {id_style}
+6. "why": one entry per fix that says why, in short plain English (at most 15 words, no grammar terms a learner would
+   not know), naming the words. Example: "The verb comes second: 'Dann gehe ich', not 'Dann ich gehe'." Empty when
+   nothing is wrong.
+7. "types": exactly one entry for each entry of "why", in the same order: the kind of that mistake, one of {types}, or
+   "other". Empty when nothing is wrong.
+Every value is a string or a list of strings."""
+
 LEARN_HELP_WRITE = """A learner wants their character in a roleplay to say something in {lang}. Their draft may be
 Indonesian, English, broken {lang}, or a mix:
 {text}
@@ -105,7 +128,7 @@ class LearnError(RuntimeError):
     """A learning task failed in a way the reader is told as it is (not as "nothing to practice with")."""
 
 
-class Learner(GameMixin, ReaderMixin):
+class Learner(GameMixin, ReaderMixin, BenchMixin):
     """The trilingual learning pack: the reader is Indonesian and learns German and English from the story.
     On request: corrections of the player's foreign lines, help writing a line, one sentence for every subject, a
     translation challenge from the story, a short daily session, and skill points. In the background (newest replies of
@@ -146,6 +169,7 @@ class Learner(GameMixin, ReaderMixin):
         self._tries = {}   # (root, text hash) -> failed attempts; a reply is given up after two
         self._recent = []  # lines the last challenges used, not offered again soon
         self._game_init()
+        self._bench_init()
         engine.player_hooks.append(self.on_player_message)
         if os.environ.get("QCHAT_IDLE", "1") != "0":  # same switch as the engine's idle loop (tests run without it)
             threading.Thread(target=self._loop, daemon=True).start()
@@ -491,22 +515,7 @@ class Learner(GameMixin, ReaderMixin):
             return None
         stop = stop or self.halt
         c = self.prompt.ctx(chat_id)
-        prompt = self._correct_prompt(chat_id, lang, langs, original, c)
-
-        def make(_why, _attempt):
-            got = self._ask_json(c, prompt, 1500 + len(original) // 2, stop, temperature=0.2)
-            if self.dead or stop.is_set():
-                raise GateStop()
-            return got
-
-        kinds = []
-
-        def usable(got, _ctx):  # the gate: a correction in the answer (_correction: its shape, quote marks unquoted)
-            data = self._correction(lang, original, got)
-            kinds[:] = self.grammar_types(lang, got) if data and not data["ok"] else []
-            return GateHit(fail=False, n=0, out=data) if data else "no usable correction"
-        data, rec = GATES.run("correction", make, [Gate("correction_json", "correction", usable, counted=False)],
-                              store=self.store, tpl="LEARN_CORRECT", trace={"chat_id": chat_id, "mid": uid})
+        data, rec, kinds = self._correct_run(chat_id, lang, langs, original, c, stop, {"chat_id": chat_id, "mid": uid})
         if rec["cancelled"]:
             return None  # cancelled, not failed: done again later
         if not data:
@@ -539,6 +548,29 @@ class Learner(GameMixin, ReaderMixin):
         self.engine.emit("history", chat_id)
         return data
 
+    def _correct_run(self, chat_id, lang, langs, original, c, stop, trace, level=None):
+        """One correction request through the gate pipeline (nothing stored): (the correction shape or None, the run's
+        record, the kinds of mistake). The prompt's version is picked here (PromptBandit). level: the learner's level
+        for the prompt (the chat's when None)."""
+        pv = BANDIT.pick("correction")
+        prompt = self._correct_prompt(chat_id, lang, langs, original, c, version=pv, level=level)
+
+        def make(_why, _attempt):
+            got = self._ask_json(c, prompt, 1500 + len(original) // 2, stop, temperature=0.2)
+            if self.dead or stop.is_set():
+                raise GateStop()
+            return got
+
+        kinds = []
+
+        def usable(got, _ctx):  # the gate: a correction in the answer (_correction: its shape, quote marks unquoted)
+            data = self._correction(lang, original, got)
+            kinds[:] = self.grammar_types(lang, got) if data and not data["ok"] else []
+            return GateHit(fail=False, n=0, out=data) if data else "no usable correction"
+        data, rec = GATES.run("correction", make, [Gate("correction_json", "correction", usable, counted=False)],
+                              store=self.store, tpl="LEARN_CORRECT", trace=trace, version=pv)
+        return data, rec, list(kinds)
+
     def _correction_signals(self, chat_id, lang, langs, data, inserted=(), types=()):
         """A correction as signals. The words of the reader's own sentences in each language of the message
         (lang_sentences: inserted text and translations out): 1 for a word the fix kept, 0 for one it changed (at most
@@ -570,12 +602,13 @@ class Learner(GameMixin, ReaderMixin):
         except Exception:
             pass
 
-    def _correct_prompt(self, chat_id, lang, langs, text, c):
+    def _correct_prompt(self, chat_id, lang, langs, text, c, version="v1", level=None):
         names = " and ".join(Lang.LABEL.get(x, x) for x in langs)
-        return LEARN_CORRECT.format(level=self.level(chat_id, lang, c), lang=Lang.LABEL[lang], langs=names, text=text,
-                                    tr_rule='always "" (empty).' if lang == "en" else 'the English of "natural".',
-                                    id_style=LEARN_ID_STYLE,
-                                    types=", ".join(self.GRAMMAR_TYPES.get(lang, self.GRAMMAR_TYPES["en"])))
+        tmpl = LEARN_CORRECT_V2 if version == "v2" else LEARN_CORRECT
+        return tmpl.format(level=level or self.level(chat_id, lang, c), lang=Lang.LABEL[lang], langs=names, text=text,
+                           tr_rule='always "" (empty).' if lang == "en" else 'the English of "natural".',
+                           id_style=LEARN_ID_STYLE,
+                           types=", ".join(self.GRAMMAR_TYPES.get(lang, self.GRAMMAR_TYPES["en"])))
 
     # the kinds of mistake a correction names (LEARN_CORRECT "types"), per language; anything else is "other"
     GRAMMAR_TYPES = {"de": ("article", "case", "word_order", "verb_form", "tense", "preposition", "spelling",
@@ -607,9 +640,14 @@ class Learner(GameMixin, ReaderMixin):
         """The correction shape for a text that is no stored message (a boss reply), or None. Nothing is stored."""
         lang = lang if lang in Lang.LABEL else "de"
         c = self._ctx(chat_id)
-        got = self._ask_json(c, self._correct_prompt(chat_id, lang, [lang], text, c), 1500 + len(text) // 2,
-                             stop or self.halt, temperature=0.2)
-        return self._correction(lang, text, got)
+        pv = BANDIT.pick("correction")
+        with LLM_CLIENT.trace(pv=pv):
+            got = self._ask_json(c, self._correct_prompt(chat_id, lang, [lang], text, c, version=pv),
+                                 1500 + len(text) // 2, stop or self.halt, temperature=0.2)
+        out = self._correction(lang, text, got)
+        if not GATES.sinking() and not (self.dead or (stop or self.halt).is_set()):
+            BANDIT.record("correction", pv, out is not None)  # usable the first time, as a gated correction counts
+        return out
 
     # ---------- writing help, subjects, cards ----------
 

@@ -74,8 +74,9 @@ class TraceLog:
     """The trace: one row per model request (recorded by LLM.chat), what it was for and how it went: {at, chat_id, mid
     (the message it belongs to, when known), turn (the story turn's id), run (the gate run's id), kind, lane, ms, ttft_ms
     (first token), prompt_tokens, output_tokens, finish, try, gates (the gates that fired), reasons, checked (the gates
-    that ran), ok (passed its gates; None: not checked), fallback, error (short), extra: {by, test, tpl}}. Never a
-    prompt, an output or a message: they are big and private. Rows of the last KEEP_TURNS turns and the side requests
+    that ran), ok (passed its gates; None: not checked), fallback, error (short), extra: {by, test (True: the
+    quality test, "bench": the bench), tpl, pv (the prompt version)}}. Never a prompt, an output or a message: they
+    are big and private. Rows of the last KEEP_TURNS turns and the side requests
     around them stay (pruned on write); writes go through a queue (StoreQueue) and never block or break a turn."""
 
     KEEP_TURNS = 200
@@ -112,7 +113,7 @@ class TraceLog:
         be queued. Never raises."""
         try:
             rid = "r" + secrets.token_hex(6)
-            extra = {k: v for k, v in (rec.get("extra") or {}).items() if k in ("by", "test", "tpl") and v}
+            extra = {k: v for k, v in (rec.get("extra") or {}).items() if k in ("by", "test", "tpl", "pv") and v}
             ok = rec.get("ok")
             row = (rid, float(rec.get("at") or time.time()), self._int(rec.get("chat_id")), self._int(rec.get("mid")),
                    self._text(rec.get("turn"), 40) or None, self._text(rec.get("run"), 40) or None,
@@ -209,7 +210,9 @@ class TraceLog:
                 "finish": r["finish"], "try": r["attempt"], "gates": load(r.get("gates"), []),
                 "reasons": load(r.get("reasons"), []), "checked": load(r.get("checked"), []),
                 "ok": None if r["ok"] is None else bool(r["ok"]), "fallback": bool(r["fallback"]), "error": r["error"],
-                "by": extra.get("by", ""), "test": bool(extra.get("test")), "tpl": extra.get("tpl", "")}
+                "by": extra.get("by", ""), "tpl": extra.get("tpl", ""),
+                "test": "bench" if extra.get("test") == "bench" else bool(extra.get("test")),
+                "pv": extra.get("pv", "")}
 
     def rows(self, where="1", args=(), limit=None):
         sql = f"SELECT * FROM trace WHERE {where} ORDER BY at, id" + (f" LIMIT {int(limit)}" if limit else "")
@@ -232,10 +235,10 @@ class TraceLog:
     def summary(self, rows=None):
         """Per kind: {"requests", "runs", "checked" (runs whose gates ran), "first_try" (of those, passed on the first
         try), "pass_rate" (first_try / checked, None without checks), "fallbacks", "errors", "avg_ms", "avg_prompt",
-        "avg_output"}."""
+        "avg_output"}. The tuning log rows (kind "tune", not requests) are left out."""
         rows = self.rows() if rows is None else rows
         out = {}
-        for kind in sorted({r["kind"] for r in rows}):
+        for kind in sorted({r["kind"] for r in rows} - {"tune"}):
             rs = [r for r in rows if r["kind"] == kind]
             runs = {}
             for r in rs:

@@ -605,6 +605,10 @@ class ChatApp:
                "boss_dispute": ("boss_result", {"id": "id", "qi": "qi"}),
                "rebuild_next": ("rebuild", {"lang": "lang"}), "rebuild_check": ("rebuild_result", {"id": "id"}),
                "quality_test": ("quality_test", {"rounds": "rounds"}), "quality_test_stop": ("quality_test", {}),
+               # the bench and the self-tuning (Quality checks)
+               "bench": ("bench", {"version": "version"}), "bench_stop": ("bench", {}),
+               "bench_result": ("bench_result", {"id": "id"}), "bandit_set": ("game", {"bandit_on": "on"}),
+               "tuning_reset": ("game", {}),
                # the reader (Phase 2): comprehension quests, the quiz, goals, the Me view
                "quest_answer": ("quest_answer", {"qid": "qid"}), "quiz_answer": ("quiz", {"root": "root"}),
                "quiz_dismiss": ("quiz", {"root": "root"}), "quiz_set": ("game", {"quiz_on": "on"}),
@@ -1587,6 +1591,50 @@ class ChatApp:
     def c_quality_test_stop(self):
         """Stop the quality test (aux quality_test with its state; the last progress event follows)."""
         self._game_answer("quality_test", lambda cid: self.learner.quality_test_stop())
+
+    def c_bench(self, version="auto", rounds=None):
+        """The bench (Learner.bench): story turns, bosses, quest rounds and the built-in corrections, made in the
+        background and thrown away, the numbers kept per run. version: "v1", "v2" or "auto" (the prompt versions as in
+        play). Answers at once as aux bench (bench_state, or {error, version} when it cannot start); progress comes as
+        game events bench {id, done, total}, each with a fresh game panel."""
+        req, cid = self._req, self._cur()
+        try:
+            plan = self.learner.bench_begin(cid, version, rounds)
+        except (LearnError, ValueError) as e:
+            self._toast(str(e), "warn")
+            return self._aux("bench", {"error": str(e), "version": version}, req, cid)
+        self._aux("bench", self.learner.bench_state(), req, cid)
+
+        def job():
+            try:
+                self.learner.bench_run(plan)
+            except Exception as e:
+                self._toast(f"The bench stopped ({type(e).__name__}: {str(e)[:200]}).", "warn")
+            self._game_push()
+        ChatApp._spawn(job)
+
+    def c_bench_stop(self):
+        """Stop the bench (aux bench with its state; the last progress event follows)."""
+        self._game_answer("bench", lambda cid: self.learner.bench_stop())
+
+    def c_bench_result(self, id):
+        """One bench run as JSON for the clipboard (aux bench_result {id, text}; no prompt or reply text, no keys)."""
+        rid = str(id)
+        self._game_answer("bench_result", lambda cid: {"id": rid, "text": self.learner.bench_copy(rid)}, {"id": rid})
+
+    def c_bandit_set(self, on=True):
+        """Prompt versions picked by how often each passes first time (on), or v1 only (off). Answers aux game."""
+        def fn(cid):
+            BANDIT.set_on(bool(on))
+            return self.learner.game_state(cid)
+        self._game_answer("game", fn, {"bandit_on": on})
+
+    def c_tuning_reset(self):
+        """Every tuned threshold back to its start (logged). Answers aux game."""
+        def fn(cid):
+            TUNE.reset()
+            return self.learner.game_state(cid)
+        self._game_answer("game", fn)
 
     # pamor
     def c_fame_suggest(self):

@@ -158,13 +158,26 @@ class Prompt:
 
     def system_text(self, chat_id):
         chat = self.store.chat(chat_id)
+        text = self._snap_text(chat_id, chat)
+        if text is not None:
+            return text
+        # None yet, or built on a branch that is no longer active (a swipe or regenerate after compaction): its story
+        # book, chronicle and pinned moments belong to that branch. Built again from the active path, same epoch.
+        return self._freeze(chat_id, chat)
+
+    def _snap_text(self, chat_id, chat):
+        """The stored frozen prompt of the chat's epoch when it still holds (else None)."""
         snap = self.store.one("SELECT text, head_id FROM snapshots WHERE chat_id = ? AND epoch = ?", (chat_id, chat["epoch"]))
         if snap is not None and (not snap["head_id"] or snap["head_id"] in self.store.visible_ids(chat_id)) \
                 and self._game_fits(chat, snap["text"]):
             return snap["text"]
-        # None yet, or built on a branch that is no longer active (a swipe or regenerate after compaction): its story
-        # book, chronicle and pinned moments belong to that branch. Built again from the active path, same epoch.
-        return self._freeze(chat_id, chat)
+        return None
+
+    def system_peek(self, chat_id):
+        """The frozen prompt the next turn sends, never stored (the bench): the stored one, or one built and thrown
+        away."""
+        text = self._snap_text(chat_id, self.store.chat(chat_id))
+        return text if text is not None else self.build_snapshot(chat_id)
 
     def _game_fits(self, chat, text):
         """The frozen prompt says what game mode needs exactly when game mode is on (switched, or on by default for a
@@ -348,8 +361,8 @@ class Prompt:
             notes.append(f"the manual system prompt after {cut['system']} of {full} characters")
         return notes
 
-    def frozen_memory_ids(self, chat_id):
-        snap = self.system_text(chat_id)
+    def frozen_memory_ids(self, chat_id, system=None):
+        snap = self.system_text(chat_id) if system is None else system
         return {int(x) for x in re.findall(r"\(#(\d+)\)", snap)}
 
     # ---------- history ----------
@@ -600,12 +613,13 @@ class Prompt:
                                       ((m.get("meta") or {}).get("ephemeral") or ""), re.M))
         return set()
 
-    def ephemeral(self, chat_id, path, user_text, extra=None, length=None):
-        """The temporary block for the last user message, plus what it used (for marking events shown)."""
+    def ephemeral(self, chat_id, path, user_text, extra=None, length=None, system=None):
+        """The temporary block for the last user message, plus what it used (for marking events shown). system: the
+        frozen prompt the request sends (None: system_text)."""
         c = self.ctx(chat_id)
         if c["kind"] not in ("rp", "group", "studio"):
             notes = []
-            recall = self.mem.recall(user_text, c["mem"], exclude=self.frozen_memory_ids(chat_id))
+            recall = self.mem.recall(user_text, c["mem"], exclude=self.frozen_memory_ids(chat_id, system))
             if recall:
                 notes.append("Relevant memory:\n" + "\n".join(f"- (#{r['id']}) {r['text']}" for r in recall))
             if c["settings"].get("note"):
@@ -727,13 +741,13 @@ class Prompt:
         facts = self.mem.fact_lookup(user_text, world["id"] if world else None, limit=5)
         if facts:
             lines.append("Fact book:\n" + "\n".join(f"- {f['claim']} ({f['source_title'] or f['source_url']})" for f in facts))
-        recall = self.mem.recall(recent, c["mem"], exclude=self.frozen_memory_ids(chat_id))
+        recall = self.mem.recall(recent, c["mem"], exclude=self.frozen_memory_ids(chat_id, system))
         if recall:
             lines.append("Relevant memory:\n" + "\n".join(f"- (#{r['id']}) {r['text']}" for r in recall))
         if c["settings"].get("note"):
             lines.append("Author's note: " + c["settings"]["note"])
         if (self.gm(c).get("state_check") or "ya") == "ya":
-            system = self.system_text(chat_id)
+            system = self.system_text(chat_id) if system is None else system
             if RECORD_MARK in system or RECORD_MARK_OLD in system:  # this epoch's prompt already leaves them to the checker
                 lines.append("What characters know, relationships, and story threads are recorded by the checker from your "
                              "narration; focus on the narration. Still record time, dice, and status yourself.")
@@ -765,12 +779,13 @@ class Prompt:
 
     # ---------- requests ----------
 
-    def build(self, chat_id, path=None, ephemeral=True, extra=None, also=None, length=None):
+    def build(self, chat_id, path=None, ephemeral=True, extra=None, also=None, length=None, system=None):
         """Messages for the main request. Returns (messages, used). also: lines added in every round of the turn but
         not stored with the user message (a group speaker, a correction). length: None = the style's target,
-        False = none, or a target dict."""
+        False = none, or a target dict. system: the frozen prompt to send (None: system_text, stored if new)."""
         path = path if path is not None else self.store.path(chat_id)
-        msgs = [{"role": "system", "content": self.system_text(chat_id)}] + self.history(chat_id, path)
+        msgs = [{"role": "system", "content": self.system_text(chat_id) if system is None else system}] \
+            + self.history(chat_id, path)
         used = {}
         note, target = "", None
         if ephemeral and msgs[-1]["role"] == "user":
@@ -778,7 +793,7 @@ class Prompt:
             if path and path[-1].get("ooc") and (self.store.chat(chat_id) or {}).get("kind") in ("rp", "group"):
                 note, used = OOC_NOTE, {"ooc": True}  # out of character: no scene, no length, no bookkeeping
             else:
-                note, used = self.ephemeral(chat_id, path, user_text, extra, length=length)
+                note, used = self.ephemeral(chat_id, path, user_text, extra, length=length, system=system)
             used = {**used, "note": note}
             target = msgs[-1]
         elif ephemeral:

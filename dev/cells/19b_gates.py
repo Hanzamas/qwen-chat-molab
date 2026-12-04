@@ -72,7 +72,7 @@ KIND_LABEL = {
     "claim": "Quest check", "boss": "Boss", "rarity": "Word rarity", "correction": "Correction",
     "translate": "Translation", "word_order": "Word order", "study": "Study", "help_write": "Writing help",
     "switch": "Sentence work", "meanings": "Meanings", "challenge": "Challenge", "quiz": "Quick question",
-    "other": "Other",
+    "tune": "Tuning", "other": "Other",
 }
 
 
@@ -101,12 +101,14 @@ class Gate:
 
 
 class GateSink(dict):
-    """The quality test's own tally for one item: {gate: count} (a plain dict of the counts) and .kinds, the runs'
-    outcomes ({kind: {"runs", "first_try", ...}}). Nothing of it reaches the reader's quality line."""
+    """The quality test's (and the bench's) own tally for one item: {gate: count} (a plain dict of the counts), .kinds,
+    the runs' outcomes ({kind: {"runs", "first_try", ...}}), and .runs, each run as (kind, outcome, prompt version).
+    Nothing of it reaches the reader's quality line or the prompt versions' counts."""
 
     def __init__(self):
         super().__init__()
         self.kinds = {}
+        self.runs = []
 
 
 class _GateSinkCtx:
@@ -146,8 +148,8 @@ class Gates:
 
     OUTCOMES = ("first_try", "retries", "fallbacks", "failed")
 
-    def __init__(self, store, llm=None, tracer=None):
-        self.store, self.llm, self.tracer = store, llm, tracer
+    def __init__(self, store, llm=None, tracer=None, bandit=None):
+        self.store, self.llm, self.tracer, self.bandit = store, llm, tracer, bandit
         self._tls = threading.local()
 
     # ---------- counting ----------
@@ -159,6 +161,10 @@ class Gates:
 
     def _sink(self):
         return getattr(self._tls, "sink", None)
+
+    def sinking(self):
+        """True inside GATES.sink() in this thread (a quality test or bench item: nothing is counted for real)."""
+        return self._sink() is not None
 
     def count(self, name, n=1, store=None):
         """Count a gate decision (learn_stats["gates"], or this thread's sink). n 0: nothing. Never raises."""
@@ -173,9 +179,11 @@ class Gates:
         except Exception:
             pass  # bookkeeping never stops the game
 
-    def tally(self, kind, outcome, store=None):
+    def tally(self, kind, outcome, store=None, version=None):
         """One run of `kind` ended in `outcome` (first_try, retries, fallbacks, failed): learn_stats["by_kind"][kind]
-        {"runs", "first_try", "retries", "fallbacks", "failed"} (or this thread's sink). Never raises."""
+        {"runs", "first_try", "retries", "fallbacks", "failed"} (or this thread's sink). version: the prompt version it
+        used; whether it passed first time goes to the prompt versions' counts (BANDIT; never from a sink). Never
+        raises."""
         if outcome not in self.OUTCOMES or not kind:
             return
         sink = self._sink()
@@ -183,7 +191,13 @@ class Gates:
             row = sink.kinds.setdefault(kind, dict.fromkeys(("runs",) + self.OUTCOMES, 0))
             row["runs"] += 1
             row[outcome] += 1
+            sink.runs.append((kind, outcome, version))
             return
+        if version and self.bandit is not None:
+            try:
+                self.bandit.record(kind, version, outcome == "first_try")
+            except Exception:
+                pass
         st = store or self.store
         try:
             with st.lock:
@@ -261,14 +275,15 @@ class Gates:
         return out, step
 
     def run(self, kind, make, gates=(), tries=1, fallback=None, ctx=None, error=None, fail_gate=None,
-            fallback_gate=None, store=None, tpl="", trace=None):
+            fallback_gate=None, store=None, tpl="", trace=None, version=None):
         """Make an output and check it. make(reasons, attempt) calls the model (attempt 1, 2, ...; reasons: what the
         last try failed on, [] at first) and raises GateStop when cancelled. The gates run in order; the first that
         fails ends the try and its reasons go to the next make. After `tries` failed tries: fallback(ctx) (counted as
         fallback_gate; None from it means no output), else fail_gate is counted and `error` raised (a friendly
         LearnError), else no output. Every gate that fired is counted by its name, the run's outcome per kind, and the
         tries' requests in the trace get their checks (trace: more fields for them, e.g. {"chat_id", "mid"}; tpl: the
-        prompt template's name). Returns (out or None, record): record {"kind", "tries": [{"try",
+        prompt template's name; version: its version, "v1" or "v2", traced as pv and counted for the prompt versions'
+        choice). Returns (out or None, record): record {"kind", "tries": [{"try",
         "gates", "reasons", "checked", "ok"}], "ok", "fallback", "cancelled"}."""
         ctx = {} if ctx is None else ctx
         rec = {"kind": kind, "tries": [], "ok": False, "fallback": False, "cancelled": False}
@@ -277,7 +292,8 @@ class Gates:
         for attempt in range(1, max(1, int(tries)) + 1):
             step = {"try": attempt, "gates": [], "reasons": [], "checked": [], "ok": False}
             rec["tries"].append(step)
-            fields = {**dict(trace or {}), "kind": kind, "try_": attempt, "run": run_id, **({"tpl": tpl} if tpl else {})}
+            fields = {**dict(trace or {}), "kind": kind, "try_": attempt, "run": run_id, **({"tpl": tpl} if tpl else {}),
+                      **({"pv": version} if version else {})}
             with self._frame(**fields) as fr:
                 try:
                     out = make(list(reasons), attempt)
@@ -288,13 +304,13 @@ class Gates:
                     return None, rec
                 except BaseException:
                     self.note(fr.rids, {**step, "ok": False})
-                    self.tally(kind, "failed", store)
+                    self.tally(kind, "failed", store)  # an error, not the prompt's gates: no version counted
                     raise
                 last = list(fr.rids)
             self.note(last, step)
             if not failed:
                 rec["ok"] = True
-                self.tally(kind, "first_try" if attempt == 1 else "retries", store)
+                self.tally(kind, "first_try" if attempt == 1 else "retries", store, version)
                 return out, rec
             reasons = list(step["reasons"])
         if fallback is not None:
@@ -305,9 +321,9 @@ class Gates:
                     self.count(fallback_gate, 1, store)
                     rec["tries"][-1]["gates"].append(fallback_gate)
                 self.note(last, rec["tries"][-1], fallback=True)
-                self.tally(kind, "fallbacks", store)
+                self.tally(kind, "fallbacks", store, version)
                 return out, rec
-        self.tally(kind, "failed", store)
+        self.tally(kind, "failed", store, version)
         if error is not None:
             if fail_gate:
                 self.count(fail_gate, 1, store)
@@ -328,7 +344,8 @@ def _story_amount(full, ctx):
     if lv and lv.get("reader_band") in Reader.LIMITS:  # game mode, a beginner reader (no model call)
         known, unknown = PROFILE.known(lv["code"], lv["reader_band"])  # the reader's own evidence first
         much = Reader.amount(TXT.lines_in(full, lv["code"]), lv["code"], lv["reader_band"],
-                             skip=Reader.names(ctx["cards"]), known=known, unknown=unknown)
+                             skip=Reader.names(ctx["cards"]), known=known, unknown=unknown,
+                             cover=TUNE.value("story_cover", lv["code"], Reader.COVER))  # tuned inside its limits
     ctx["much"] = much
     return list(much["why"]) if much else None
 
@@ -417,4 +434,4 @@ def trace_lines(rows, mids):
     return out or ["No model request was recorded for this reply."]
 
 
-GATES = Gates(STORE, LLM_CLIENT, TRACE)
+GATES = Gates(STORE, LLM_CLIENT, TRACE, BANDIT)

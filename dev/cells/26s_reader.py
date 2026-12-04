@@ -630,6 +630,7 @@ class ReaderMixin:
         gain = 0.0
         if first:
             right = bool(quiz["right"])
+            self._tune_story(chat_id, right)
             SIGNALS.add_many("quiz", SignalLog.words("de", quiz.get("quote") or "", self.QUIZ_WORDS), int(right),
                              chat_id, "de")
             SIGNALS.add("quiz", "", int(right), chat_id, "de")
@@ -637,6 +638,24 @@ class ReaderMixin:
                 gain = self._day_gain(chat_id, "de", "quiz", self.QUIZ_XP, cap=self.DAY_CAP)
             self.engine.emit("history", chat_id)
         return {"quiz": self.public_quiz(quiz, self._root_content(chat_id, root)), "gain": gain, "first": first}
+
+    QUIZ_HOVERS = 3  # German word hovers since the last quick question that make a right answer one leaning on help
+
+    def _tune_story(self, chat_id, right):
+        """A quick question's first answer is an outcome for the story's German amount (Tuning story_cover): a pass
+        when it is right and the reader hovered fewer than QUIZ_HOVERS German words since the last one (10 minutes at
+        most). Nothing in play shows it. Never raises."""
+        try:
+            SIGNALS.flush(0.5)
+            now = time.time()
+            last = self.store.one("SELECT MAX(at) AS at FROM signals WHERE kind = 'quiz' AND item = '' AND lang = 'de' "
+                                  "AND chat_id = ?", (chat_id,))
+            since = max(float((last or {}).get("at") or 0), now - 600)
+            n = self.store.one("SELECT COUNT(*) AS n FROM signals WHERE kind = 'hover' AND lang = 'de' AND chat_id = ? "
+                               "AND at >= ?", (chat_id, since))["n"]
+            TUNE.outcome("story_cover", "de", bool(right) and n < self.QUIZ_HOVERS, Reader.COVER)
+        except Exception:
+            pass
 
     def _root_content(self, chat_id, root):
         item = next((it for it in self.engine.display(chat_id, 200)["items"]

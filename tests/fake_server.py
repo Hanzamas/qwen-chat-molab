@@ -16,7 +16,10 @@ STATE = {"max_len": 200_000, "log": [], "script": [], "fail_next": False,
          # game prompts answered without a script (opt in: True): the boss voicemail (German, or English with an
          # Indonesian translation and two sentence structures), its blind solve (right) and guess check (wrong), and
          # three quests
-         "game": False}
+         "game": False,
+         # the bench's corrections (opt in): {learner text: {"corrected": ..., "types": [...]}, or None for an
+         # answer that is no JSON}
+         "bench": {}}
 
 # the game answers when STATE["game"] is on: questions whose options do not repeat the voicemail's words
 GAME_BOSS_DE = {
@@ -101,6 +104,23 @@ def _reader_reply(text, rules):
                                    "why": why, "types": types}, ensure_ascii=False)}
 
 
+def _bench_reply(text, answers):
+    """A correction of one of the bench's sentences (STATE["bench"]: learner text -> {"corrected", "types"}, or None:
+    an answer that is no JSON)."""
+    if "wrote this in a roleplay chat:" not in text or "Correct the" not in text:
+        return None
+    learner = text.split("wrote this in a roleplay chat:\n", 1)[1].split("\n\nCorrect the", 1)[0]
+    if learner not in answers:
+        return None
+    a = answers[learner]
+    if a is None:
+        return {"content": "I cannot correct this."}
+    types = list(a.get("types") or [])
+    return {"content": json.dumps({"corrected": a["corrected"], "natural": a["corrected"], "natural_tr": "",
+                                   "natural_id": "", "why": ["fixed"] * len(types), "types": types},
+                                  ensure_ascii=False)}
+
+
 def _quiz_reply(text):
     """The comprehension quiz (GAME_QUIZ): a question about the first German line with its translation in the reply."""
     import re
@@ -166,6 +186,10 @@ def _reply(body):
     text = _last_text(msgs)
     if STATE.get("game"):
         hit = _game_reply(text)
+        if hit is not None:
+            return hit
+    if STATE.get("bench"):
+        hit = _bench_reply(text, STATE["bench"])
         if hit is not None:
             return hit
     if STATE.get("reader"):

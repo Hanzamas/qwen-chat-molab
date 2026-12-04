@@ -17,6 +17,29 @@ with three quests, the best one first. Rules for each:
 - "reward": something small and pleasant that happens in the story when it is done (a smile, a free cookie, a phone
   number, a useful tip). It fits the scene and does not end it."""
 
+# The second version of GAME_QUEST (the same slots): the rules the quest gates check (about this scene, not a repeat)
+# spelled out and numbered, so more of the three pass the first time. PromptBandit picks one per request.
+GAME_QUEST_V2 = """Make three different small quests for a player who is learning {lang} through a roleplay story. It is a fun
+game, not a test: each is one small thing their character can do in the current scene by saying something in {lang}.
+The reader is at level {band}, so the {lang} it needs is {size}.
+The scene (the latest story reply):
+{scene}
+Phrases the player knows from the game (id: phrase = meaning):
+{kit}
+{avoid}{focus}
+Return ONLY JSON, nothing before or after it: {{"quests": [{{"title": "...", "goal": "...", "hint_chunks": ["id"], "check": "...",
+"reward": "..."}}]}}
+with three quests, the best one first. Rules for each, checked one by one:
+1. "title": at most 5 English words, playful, like "Order a coffee" or "Ask her name".
+2. "goal": one English sentence: what the player's character does in this scene by saying it in {lang}. Name a person,
+   a thing or a place from the scene above with the same word the scene uses, so it clearly happens here and now.
+3. The three quests are about different things, and none is like one the player had lately.
+4. "hint_chunks": up to 3 ids from the list above that help with the goal (an empty list when none fits).
+5. "check": what counts as done, for a judge who reads the player's next messages. Be generous: an attempt in {lang}
+   that gets the meaning across counts; mistakes are fine.
+6. "reward": something small and pleasant that happens in the story when it is done (a smile, a free cookie, a phone
+   number, a useful tip). It fits the scene and does not end it."""
+
 GAME_JUDGE = """A player who is learning {lang} has these small quests in a roleplay story:
 {quests}
 The story just before their message:
@@ -61,6 +84,26 @@ GAME_BOSS_EN = {
     "tr_style": " Everyday Indonesian, the way people really talk, not word for word.",
     "paraphrase": "\n  Questions and options use other words than the message (say it in other words); the wrong options also"
                   "\n  use words from the message, so matching words does not find the answer."}
+
+# The second version of GAME_BOSS (the same slots): the boss gates' rules (in the language, short everyday sentences,
+# questions only the message answers, four different options) numbered and checked before answering, so the voicemail
+# passes the first time more often. PromptBandit picks one per request.
+GAME_BOSS_V2 = """Write a short voicemail that {who} leaves for the player in a roleplay story. The player is learning {lang}
+and reads at level {band}; write it one step harder, at {step}: {size}. It fits the story so far:
+{scene}
+
+Return ONLY JSON, nothing before or after it: {{"text": "...", "{tr}": "...", "questions": [{{"q": "...", "options":
+["...", "...", "...", "..."], "answer": 0}}], "reply_prompt": "..."}}
+Rules, checked one by one:
+1. "text": what {who} says, only in {lang}: 2-5 short sentences of natural spoken {lang}, the way people talk on a
+  voicemail. Use the most common everyday words and keep every sentence short; names from the story are fine. No
+  translation in it.{structures}
+2. "{tr}": the same message in natural {tr_lang}.{tr_style} Keep it sentence for sentence.
+3. "questions": exactly 5 questions in simple English about what the message says. Each asks for a detail only the
+  message gives (a time, a place, a thing, a reason), never common sense. Each has 4 short options that are all
+  different; "answer" is the index (0-3) of the one right option.{paraphrase}
+4. "reply_prompt": one short English line that asks the player to answer {who} in {lang} (a short phrase is fine).
+Before you answer, check: 5 questions, 4 different options each, every "answer" between 0 and 3."""
 
 GAME_BOSS_SOLVE = """Read this {lang} voicemail, then answer each question about it.
 The voicemail:
@@ -950,10 +993,12 @@ class GameMixin:
                   if x.get("title") and x.get("kind") not in ("builder", "pick")]
         avoid = ("Not one of these (the player had them lately): " + "; ".join(dict.fromkeys(recent)) + "\n") \
             if recent else ""
-        prompt = GAME_QUEST.format(lang=label, band=rd["band"], size=self.QUEST_SIZE.get(rd["band"], "a few sentences"),
-                                   scene=scene or "(the story is just starting)", avoid=avoid,
-                                   focus=(focus.strip() + "\n") if focus and focus.strip() else "",
-                                   kit="\n".join(f"{ch['id']}: {ch['text']} = {ch['en']}" for ch in kit) or "-")
+        pv = BANDIT.pick("quest")  # the prompt's version (PromptBandit): v1 GAME_QUEST, v2 GAME_QUEST_V2
+        prompt = (GAME_QUEST_V2 if pv == "v2" else GAME_QUEST).format(
+            lang=label, band=rd["band"], size=self.QUEST_SIZE.get(rd["band"], "a few sentences"),
+            scene=scene or "(the story is just starting)", avoid=avoid,
+            focus=(focus.strip() + "\n") if focus and focus.strip() else "",
+            kit="\n".join(f"{ch['id']}: {ch['text']} = {ch['en']}" for ch in kit) or "-")
         info = info if isinstance(info, dict) else {}
 
         def make(_why, _attempt):
@@ -976,7 +1021,7 @@ class GameMixin:
             return fields
         fields, _ = GATES.run("quest", make, [Gate("quest_pick", "quest", pick, counted=False)], fallback=template,
                               fallback_gate="quest_template", store=self.store, tpl="GAME_QUEST",
-                              trace={"chat_id": chat_id})
+                              trace={"chat_id": chat_id}, version=pv)
         return fields
 
     def _pattern_pick(self, recent=()):
@@ -1908,7 +1953,7 @@ class GameMixin:
         top = self.BOSS_TOP.get(step)
         mine, unknown = PROFILE.known(lang, step)  # the reader's own evidence first, then the band's list
         if top and Freq.coverage(text, lang, top, skip=names, known=Reader.known(lang, step) | mine,
-                                 unknown=unknown) < self.BOSS_COVER:
+                                 unknown=unknown) < TUNE.value("boss_cover", lang, self.BOSS_COVER):
             why.append("only the most common everyday words")
         if high and len(self._patterns_used(text)) < self.BOSS_STRUCTS_NEED:
             why.append("at least two of these structures: " + ", ".join(p["title"] for p in structs or
@@ -2041,10 +2086,12 @@ class GameMixin:
         if en:
             extra = {**GAME_BOSS_EN, "structures": GAME_BOSS_EN["structures"].format(
                 structs="; ".join(f'{p["title"]} ("{p["example"]}")' for p in structs)) if structs else ""}
-        base = GAME_BOSS.format(who=who, lang=label, band=rd["band"], step=step,
-                                size=(self.BOSS_SIZE_EN if en else self.BOSS_SIZE).get(step, "sentences of 3-6 words"),
-                                scene=self._last_reply(sid)[-1200:] or "(the story is just starting)",
-                                tr="id" if en else "en", tr_lang="Indonesian" if en else "English", **extra)
+        pv = BANDIT.pick("boss")  # the prompt's version (PromptBandit): v1 GAME_BOSS, v2 GAME_BOSS_V2
+        base = (GAME_BOSS_V2 if pv == "v2" else GAME_BOSS).format(
+            who=who, lang=label, band=rd["band"], step=step,
+            size=(self.BOSS_SIZE_EN if en else self.BOSS_SIZE).get(step, "sentences of 3-6 words"),
+            scene=self._last_reply(sid)[-1200:] or "(the story is just starting)",
+            tr="id" if en else "en", tr_lang="Indonesian" if en else "English", **extra)
         ctx = {"seen": {}, "qs": [], "step": step, "structs": structs}
 
         def make(why, attempt):
@@ -2061,7 +2108,7 @@ class GameMixin:
             data, _ = GATES.run("boss", make, self._boss_gates(c, lang, stop, names, trace, ctx), tries=self.BOSS_TRIES,
                                 ctx=ctx, fail_gate="boss_failed", store=self.store,
                                 error=self.Error("The boss could not be made well this time. Try again in a minute."),
-                                tpl="GAME_BOSS+EN" if en else "GAME_BOSS", trace={"chat_id": sid})
+                                tpl="GAME_BOSS+EN" if en else "GAME_BOSS", trace={"chat_id": sid}, version=pv)
         if data is None:
             return None
         out = {"from": who, **data}
@@ -2229,6 +2276,7 @@ class GameMixin:
             self.store.meta_set("learn_boss", data)
         if passed:
             self._boss_pass(cid, lang, score, before["next_band"])
+        TUNE.outcome("boss_cover", lang, passed, self.BOSS_COVER)  # every 5 bosses: the voicemail's words may move
         res = {"score": score, "passed": passed, "right": right, "reply_fix": fix, "band_before": before["band"],
                "band_after": self.reader(lang)["band"]}
         if pid:
@@ -2333,6 +2381,8 @@ class GameMixin:
         with self._qt_lock:
             if self._qt is not None:
                 raise self.Error("A quality test is running already. Wait for it, or press Stop.")
+            if getattr(self, "_bench", None) is not None:
+                raise self.Error("The bench is running. Wait for it, or press Stop.")
             self._qt = run = {"stop": threading.Event(), "chat_id": sid}
         self.store.meta_set(self.QT_KEY, {"at": round(time.time(), 1), "n": n, "langs": langs, "chat_id": sid,
                                           "running": True, "stopped": False, "done": 0, "total": len(items), "rows": [],
@@ -2390,9 +2440,11 @@ class GameMixin:
             run["stop"].set()
         return self.quality_test_state()
 
-    def _qt_item(self, sid, kind, lang, halt, stop=None):
+    def _qt_item(self, sid, kind, lang, halt, stop=None, make=None, pin=None, test=True):
         """One boss or quest round of the quality test in the background slot, its gates counted apart (this thread's
-        gate sink). Its row, or None when the test was stopped."""
+        gate sink). Its row, or None when the test was stopped. The bench's items come here too: make(sid, c, lang,
+        cancel) makes the row (then it gets "runs": the gate runs as [kind, outcome, prompt version]), pin the prompt
+        version (BANDIT.pin; None: picked as in play), test the trace's mark ("bench")."""
         e = self.engine
         mine = (halt,) + ((stop,) if stop is not None else ())
         end = time.time() + self.WAIT_LIMIT
@@ -2408,10 +2460,10 @@ class GameMixin:
             cancel = AnyEvent(e.bg_cancel, self.halt, *mine)
             t0 = time.time()
             # this thread's gate counts go to the test, never to the reader's line; its requests are marked as the test's
-            with GATES.sink() as sink, LLM_CLIENT.trace(chat_id=sid, test=True, turn=None, mid=None):
+            with GATES.sink() as sink, BANDIT.pin(pin), LLM_CLIENT.trace(chat_id=sid, test=test, turn=None, mid=None):
                 try:
                     c = self.prompt.ctx(sid)
-                    row = (self._qt_boss if kind == "boss" else self._qt_quest)(sid, c, lang, cancel)
+                    row = (make or (self._qt_boss if kind == "boss" else self._qt_quest))(sid, c, lang, cancel)
                 except Exception as ex:
                     row = {"kind": kind, "lang": lang, "made": False,
                            "error": str(ex) if isinstance(ex, self.Error) else f"{type(ex).__name__}: {str(ex)[:200]}"}
@@ -2425,6 +2477,8 @@ class GameMixin:
             row.update(seconds=round(time.time() - t0, 1), gates=dict(sink))
             if kind == "quest":
                 row["reasons"] = sorted(sink)
+            if make is not None:
+                row["runs"] = [list(x) for x in sink.runs]
             return row
 
     def _qt_boss(self, sid, c, lang, stop):
@@ -2505,7 +2559,8 @@ class GameMixin:
         (what the quality gates caught), "bad": [{"kind", "text", "at"}] (what the reader marked bad, the last 20),
         "readers": {lang: reader}, "bosses": {lang: boss status}, "en_on": the English track, "quality_test": the last
         quality test or None, "misses": pattern_misses() (sentences the builder patterns missed), "plan": the reader's
-        goals, tiredness and quiz switch (plan_state)}. "reader" and "boss" are the story language's."""
+        goals, tiredness and quiz switch (plan_state), "bench": bench_state(), "prompts": the prompt versions
+        (BANDIT.view), "tuning": the tuned thresholds (TUNE.view)}. "reader" and "boss" are the story language's."""
         chat = self.store.chat(chat_id) if chat_id else None
         c = self.prompt.ctx(chat_id) if chat else None
         on = bool(c) and Reader.game_on(c)
@@ -2523,4 +2578,9 @@ class GameMixin:
                 "collection": {"total": col["total"], "mastered": col["mastered"]}, "quality": self.quality(),
                 "bad": [x for x in self.store.meta_get("learn_bad") or [] if isinstance(x, dict)][-self.BAD_KEEP:],
                 "quality_test": self.quality_test_state(), "misses": self.pattern_misses(),
-                "plan": self.plan_state(chat_id if chat else None)}
+                "plan": self.plan_state(chat_id if chat else None), "bench": self.bench_state(),
+                "prompts": BANDIT.view(), "tuning": self.tuning_view()}
+
+    def tuning_view(self):
+        """The tuned thresholds for Quality checks (TUNE.view with their starts)."""
+        return TUNE.view({"boss_cover": self.BOSS_COVER, "story_cover": Reader.COVER})
