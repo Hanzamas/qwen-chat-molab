@@ -976,3 +976,20 @@ Alasan: meter pembaca naik 7-10 poin sehari (A0 → B1 dalam seminggu), padahal 
       menjawab, skip/give up/too hard/too easy, klaim, quest selesai, hasil koreksi per kata, rebuild, nilai kartu,
       jawaban boss. Bahan untuk profil pembaca di tahap 2. Tidak ada request model baru.
 - [ ] Belum: jejak dan sinyal di bawah beban asli di Molab; clipboard di browser asli.
+
+### Harness tahap 2: pembaca, planner, peran bahasa (selesai; belum dites dengan model/browser asli)
+
+- [x] Profil pembaca (sel `18c_profile.py`, tabel `profile`): tiap kata, pola, jenis grammar, dan chunk punya daya
+      ingat (half-life). Benar → lebih lama diingat, salah → lebih cepat lupa; hover dan dengar ulang menggeser
+      sedikit. Mulai dari daftar frekuensi band. Status pola: baru / latihan / dikuasai.
+- [x] Koreksi sekarang juga memberi jenis kesalahan (artikel, kasus, urutan kata, tense, …) tanpa request tambahan.
+- [x] Planner quest (sel `26s_reader.py`): sekitar 70% dari kelemahan dan yang jatuh tempo, 30% baru; target
+      berhasil sekitar 80%, menyesuaikan setelah 5 quest. Tiap quest punya satu baris "Why this quest?".
+- [x] Peran bahasa: Jerman A0/A1 = memahami (Pick the meaning, Listen and pick, Answer with a phrase; balasan boss
+      boleh pakai chip frasa), menulis mulai A2. Inggris = menulis/bicara. Indonesia = pendukung, tidak dikoreksi.
+- [x] Kuis pemahaman: maks tiap 4 balasan Jerman, satu request kecil di lane latar belakang, jawaban harus didukung
+      kutipan dari balasan; +0,3 XP; bisa dimatikan. Kartu kecil di bawah balasan, bukan pop-up.
+- [x] Cek level cerita dan boss sekarang pakai kata yang kamu kenal (dari profil), bukan cuma band.
+- [x] Goals (maks 2) di tab Play; capek (lebih dari 45 menit, atau ≥6 dari 10 sinyal terakhir salah) → tugas ringan
+      dan "Fresh tomorrow?". Tampilan "Me": band, kata dan pola dikuasai, "You're good at …", "Worth practising".
+- [ ] Belum: mutu kuis dan jenis kesalahan dari Qwen asli, alasan quest di adegan asli, browser dan TTS asli.

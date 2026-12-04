@@ -1667,6 +1667,12 @@ def _(CFG, Path, json, os, re, sqlite3, threading, time):
     );
     CREATE INDEX IF NOT EXISTS signals_kind_item ON signals (kind, item);
     CREATE INDEX IF NOT EXISTS signals_item ON signals (item);
+    CREATE TABLE IF NOT EXISTS profile (
+        item TEXT PRIMARY KEY, lang TEXT NOT NULL DEFAULT '', h REAL NOT NULL DEFAULT 1, last REAL NOT NULL DEFAULT 0,
+        right INTEGER NOT NULL DEFAULT 0, wrong INTEGER NOT NULL DEFAULT 0, seen INTEGER NOT NULL DEFAULT 0,
+        hist TEXT NOT NULL DEFAULT '', hover REAL NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS profile_lang ON profile (lang);
     """
 
 
@@ -3097,19 +3103,22 @@ def _(FREQ_DATA, base64, re, threading, zlib):
             return ""
 
         @classmethod
-        def coverage(cls, text_or_words, lang, top, skip=(), known=()):
+        def coverage(cls, text_or_words, lang, top, skip=(), known=(), unknown=()):
             """The share of the words (a text, or a list of words) among the `top` most common words of the language. Words
-            in `skip` (names) are left out; words in `known` (ones the reader is known to have met) count as common. 1.0
-            when no word is left."""
+            in `skip` (names) are left out; words in `known` (ones the reader is known to have met) count as common; words
+            in `unknown` (the reader's profile says they are not known yet) never do. 1.0 when no word is left."""
             words = cls.tokens(text_or_words) if isinstance(text_or_words, str) else \
                 [t for w in text_or_words for t in cls.tokens(w)]
             skip = {t for s in skip or () for t in cls.tokens(s)}
             known = {t for s in known or () for t in cls.tokens(s)}
+            unknown = {t for s in unknown or () for t in cls.tokens(s)}
             words = [w for w in words if w and w not in skip]
             if not words:
                 return 1.0
             hit = 0
             for w in words:
+                if w in unknown:
+                    continue
                 r = cls.rank(w, lang)
                 hit += w in known or (r is not None and r <= top)
             return hit / len(words)
@@ -6461,16 +6470,18 @@ def _(
             return out | set(Freq.tokens(cls.EXAMPLES.get(code, "")))
 
         @classmethod
-        def amount(cls, lines, code, band, skip=()):
+        def amount(cls, lines, code, band, skip=(), known=(), unknown=()):
             """Whether the target-language lines of a reply suit a reader at a beginner band (no model involved). None when
             they do (or the band has no limits), else {"lines", "longest", "coverage", "max_lines", "max_words", "top",
-            "why": [what is over], "way_over": twice the lines or the words}."""
+            "why": [what is over], "way_over": twice the lines or the words}. known / unknown: the reader's own evidence
+            (the profile): known words count as everyday words, unknown ones never do."""
             if band not in cls.LIMITS or not lines:
                 return None
             max_lines, max_words, top = cls.LIMITS[band]
             sizes = [len(Freq.tokens(x)) for x in lines]
             longest = max(sizes)
-            cover = Freq.coverage(" ".join(lines), code, top, skip=skip, known=cls.known(code, band))
+            cover = Freq.coverage(" ".join(lines), code, top, skip=skip, known=cls.known(code, band) | set(known or ()),
+                                  unknown=unknown)
             why = []
             if max_lines and len(lines) > max_lines:
                 why.append(f"{len(lines)} lines (at most {max_lines})")
@@ -7972,7 +7983,7 @@ def _(STORE, TXT, json, math, re, secrets, threading, time):
         (StoreQueue): they never wait, and a failure is ignored. Nothing here is ever trusted for XP."""
 
         KINDS = ("hover", "listen", "relisten", "shadow", "answer_ms", "quest_skip", "quest_giveup", "quest_bad", "too_hard",
-                 "too_easy", "claim", "quest_done", "correction", "rebuild", "card", "boss_answer", "boss_reply")
+                 "too_easy", "claim", "quest_done", "correction", "rebuild", "card", "boss_answer", "boss_reply", "quiz")
         PAGE_KINDS = ("hover", "listen", "relisten", "shadow")  # the page's own (c_signals); values 0..1
         KEEP, PRUNE_EVERY = 20000, 200
         BATCH_MAX = 200    # page signals per command at most
@@ -7985,6 +7996,7 @@ def _(STORE, TXT, json, math, re, secrets, threading, time):
             self.writer = writer or StoreQueue(store)
             self._n = 0
             self._lock = threading.Lock()
+            self.after = []   # fn(conn) run by the writer right after the rows went in (the reader's profile); errors ignored
 
         @classmethod
         def item(cls, item):
@@ -8051,6 +8063,11 @@ def _(STORE, TXT, json, math, re, secrets, threading, time):
 
             def op(conn):
                 conn.executemany("INSERT INTO signals (at, chat_id, lang, kind, item, value) VALUES (?, ?, ?, ?, ?, ?)", rows)
+                for fn in list(self.after):  # before the prune: nothing is pruned before the profile read it
+                    try:
+                        fn(conn)
+                    except Exception:
+                        pass
                 if prune:
                     conn.execute("DELETE FROM signals WHERE id <= (SELECT id FROM signals ORDER BY id DESC LIMIT 1 OFFSET ?)",
                                  (keep,))
@@ -8121,6 +8138,302 @@ def _(STORE, TXT, json, math, re, secrets, threading, time):
 
     SIGNALS = SignalLog(STORE, TRACE.writer)
     return SIGNALS, SignalLog, TRACE
+
+
+@app.cell(hide_code=True)
+def _(Freq, Reader, SIGNALS, STORE, math, re, time):
+    class Profile:
+        """What the reader knows, from evidence (the learning signals): per item (a word "w:<lang>:<word>", a pattern
+        "p:<id>", a grammar type "g:<lang>:<type>", a phrase "c:<id>", a card "v:<id>") a memory strength with a half-life
+        model, {h: half-life in days, last, right, wrong, seen, hist (the last graded uses, "1" right / "0" wrong)};
+        p(know) = 2^(-days since last / h). A right use doubles h (cap H_MAX) and sets last to now; a wrong one halves h
+        (floor H_MIN) and halves today's p (so a fresh mistake is due at once); weak signals (a hover, a replay, a listen)
+        move h a little. Cold start: a word of the frequency list inside the reader's band (or of the phrase kit) is known by
+        default (COLD_P) until a signal moves it; everything else starts unknown.
+
+        Kept in its own table (profile), one row per item, plus the cursor row CURSOR: the last signal applied. The writer
+        thread applies new signals right after it stored them (SignalLog.after), so the profile is derived as they are
+        written; a missing cursor (a new or loaded database, a cleared table) rebuilds it from the signals table. The
+        signals table keeps the last 20 000 rows; the profile outlives that pruning. Nothing here is trusted for XP."""
+
+        H_MIN, H_MAX, H_COLD, H_NEW = 0.5, 180.0, 4.0, 1.0
+        KNOWN, MASTERED_P, MASTERED_RIGHT, COLD_P, WRONG_FLOOR = 0.8, 0.9, 3, 0.85, 0.05
+        COLD_TOP = {"A0": 500, "A1": 1000, "A2": 2000, "B1": 4000, "B2": 7000, "C1": 10000}  # the band's frequency list
+        WEAK = {"hover": 0.8, "relisten": 0.9, "listen": 1.1, "quest_giveup": 0.8}
+        HOVER_SPAN = 600.0   # a listen this soon after a hover of the word is no sign of knowing it
+        HIST = 10
+        CURSOR = "#cursor"
+        ITEM = re.compile(r"(w|g):([a-z]{2}):(.+)|(p|c):(([a-z]{2})_.+)|v:\d+")
+
+        def __init__(self, store, signals=None):
+            self.store = store
+            self.signals = signals
+            self._cold = {}
+            if signals is not None:
+                signals.after.append(self._catch_up)
+
+        # ---------- the model (pure) ----------
+
+        @classmethod
+        def lang_of(cls, item, lang=""):
+            """The language of an item: from the item itself, else the signal's."""
+            m = cls.ITEM.fullmatch(item or "")
+            if not m:
+                return None
+            return m.group(2) or m.group(6) or (lang if re.fullmatch(r"[a-z]{2}", lang or "") else "")
+
+        @classmethod
+        def effect(cls, kind, item, value):
+            """What a signal does to an item: "right", "wrong", a factor for h (a weak signal), "listen" (×1.1 unless the
+            word was hovered just before) or None (no evidence: skips, bad quests, timings, Too hard / Too easy)."""
+            try:
+                v = float(value)
+            except (TypeError, ValueError):
+                return None
+            if kind in ("card", "quest_done"):
+                return "right" if v >= 1 else "wrong"
+            if kind in ("correction", "rebuild"):
+                return "right" if v >= 1 else "wrong"
+            if kind in ("claim", "boss_reply"):
+                return "right" if v >= 1 else 0.8
+            if kind == "quiz":
+                return 1.2 if v >= 1 else 0.8
+            if kind == "shadow":
+                return 1.1 if v >= 0.6 else 0.9
+            if kind == "listen":
+                return "listen"
+            return cls.WEAK.get(kind)
+
+        @classmethod
+        def blank(cls, item, lang, cold):
+            return {"item": item, "lang": lang, "h": cls.H_COLD if cold else cls.H_NEW, "last": 0.0, "right": 0,
+                    "wrong": 0, "seen": 0, "hist": "", "hover": 0.0}
+
+        @classmethod
+        def p(cls, row, now=None, cold=False):
+            """p(know) of a row at `now`: graded evidence → 2^(-days since last / h); weak signals only → known by default
+            for a cold word (COLD_P, moved by the weak signals' factors on h), else 0."""
+            if row is None:
+                return cls.COLD_P if cold else 0.0
+            h = max(cls.H_MIN, float(row["h"]))
+            if not (row["right"] or row["wrong"]):
+                if not cold:
+                    return 0.0
+                return 2.0 ** (-cls._cold_age() / h)
+            days = max(0.0, ((time.time() if now is None else now) - float(row["last"])) / 86400)
+            return 2.0 ** (-days / h)
+
+        @classmethod
+        def _cold_age(cls):
+            """The age (days) that makes a cold word's p COLD_P at h = H_COLD."""
+            return cls.H_COLD * math.log2(1 / cls.COLD_P)
+
+        @classmethod
+        def step(cls, row, kind, value, at, cold=False):
+            """The row after one signal (a new dict; row None: a blank one). Pure."""
+            eff = cls.effect(kind, row["item"] if row else "", value)
+            r = dict(row)
+            r["seen"] = int(r["seen"]) + 1
+            if eff is None:
+                return r
+            if kind == "hover":
+                r["hover"] = max(float(r["hover"]), at)
+            if eff == "listen":
+                eff = None if at - float(r["hover"]) <= cls.HOVER_SPAN else 1.1
+                if eff is None:
+                    return r
+            if isinstance(eff, float):
+                r["h"] = max(cls.H_MIN, min(cls.H_MAX, float(r["h"]) * eff))
+                return r
+            before = cls.p(row, at, cold)
+            if eff == "right":
+                r["h"] = min(cls.H_MAX, float(r["h"]) * 2)
+                r["last"] = max(float(r["last"]), at)
+                r["right"] = int(r["right"]) + 1
+            else:
+                r["h"] = max(cls.H_MIN, float(r["h"]) / 2)
+                target = max(cls.WRONG_FLOOR, before / 2)
+                r["last"] = at - r["h"] * math.log2(1 / target) * 86400
+                r["wrong"] = int(r["wrong"]) + 1
+            r["hist"] = (r["hist"] + ("1" if eff == "right" else "0"))[-cls.HIST:]
+            return r
+
+        @classmethod
+        def status(cls, row, now=None, cold=False):
+            """"new" (never tried: no right or wrong use), "mastered" (p ≥ 0.9, right ≥ 3, the last two right), else
+            "practising"."""
+            if row is None or not (row["right"] or row["wrong"]):
+                return "new"
+            if (cls.p(row, now, cold) >= cls.MASTERED_P and row["right"] >= cls.MASTERED_RIGHT
+                    and str(row["hist"]).endswith("11")):
+                return "mastered"
+            return "practising"
+
+        # ---------- cold start ----------
+
+        def band(self, lang):
+            try:
+                return Reader.get(self.store, lang)["band"]
+            except Exception:
+                return "A0"
+
+        def cold_words(self, lang, band):
+            """The words known by default at a band: the phrase kit and examples up to it (Reader.known)."""
+            key = (lang, band)
+            if key not in self._cold:
+                self._cold[key] = Reader.known(lang, band)
+            return self._cold[key]
+
+        def cold(self, item, band=None, lang=None):
+            """Whether a word item is known by default at the band (the reader's own band when none is given)."""
+            m = self.ITEM.fullmatch(item or "")
+            if not m or m.group(1) != "w":
+                return False
+            lang, word = m.group(2), m.group(3)
+            band = band or self.band(lang)
+            r = Freq.rank(word, lang)
+            return (r is not None and r <= self.COLD_TOP.get(band, 500)) or word in self.cold_words(lang, band)
+
+        # ---------- applying the signals ----------
+
+        def _catch_up(self, conn):
+            """Apply the signals after the cursor (in the writer thread, under the store's lock). The cursor row holds the
+            id and the time of the last signal applied; a missing cursor, or one whose signal is gone or another one now (a
+            cleared or loaded table), rebuilds the profile from the signals table."""
+            top = conn.execute("SELECT MAX(id) FROM signals").fetchone()[0] or 0
+            cur = conn.execute("SELECT seen, last FROM profile WHERE item = ?", (self.CURSOR,)).fetchone()
+            cursor = int(cur[0]) if cur else None
+            if cursor:
+                at = conn.execute("SELECT at FROM signals WHERE id = ?", (cursor,)).fetchone()
+                if at is None or abs(float(at[0]) - float(cur[1])) > 1e-3:
+                    cursor = None
+            if cursor is None:
+                conn.execute("DELETE FROM profile")
+                cursor = 0
+            if cursor >= top:
+                if cur is None or cursor == 0:
+                    conn.execute("INSERT OR REPLACE INTO profile (item, seen, last) VALUES (?, 0, 0)", (self.CURSOR,))
+                return 0
+            sigs = conn.execute("SELECT id, at, lang, kind, item, value FROM signals WHERE id > ? ORDER BY id",
+                                (cursor,)).fetchall()
+            rows, bands = {}, {}
+            for s in sigs:
+                item = s[4]
+                lang = self.lang_of(item, s[2])
+                if lang is None:
+                    continue
+                if item not in rows:
+                    old = conn.execute("SELECT item, lang, h, last, right, wrong, seen, hist, hover FROM profile "
+                                       "WHERE item = ?", (item,)).fetchone()
+                    rows[item] = dict(zip(("item", "lang", "h", "last", "right", "wrong", "seen", "hist", "hover"), old)) \
+                        if old else None
+                if lang not in bands:
+                    bands[lang] = self.band(lang) if lang else "A0"
+                cold = self.cold(item, bands[lang]) if lang else False
+                row = rows[item] or self.blank(item, lang, cold)
+                rows[item] = self.step(row, s[3], s[5], float(s[1]), cold)
+            conn.executemany("INSERT OR REPLACE INTO profile (item, lang, h, last, right, wrong, seen, hist, hover) "
+                             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                             [(r["item"], r["lang"], r["h"], r["last"], r["right"], r["wrong"], r["seen"], r["hist"],
+                               r["hover"]) for r in rows.values() if r])
+            conn.execute("INSERT OR REPLACE INTO profile (item, seen, last) VALUES (?, ?, ?)",
+                         (self.CURSOR, int(sigs[-1][0]), float(sigs[-1][1])))
+            return len(sigs)
+
+        def sync(self, wait=0.0):
+            """Bring the profile up to date: wait up to `wait` seconds for queued signals, then apply what is new."""
+            try:
+                if wait and self.signals is not None:
+                    self.signals.flush(wait)
+                with self.store.lock:
+                    if self._catch_up(self.store.conn) is not None:
+                        self.store.conn.commit()
+            except Exception:
+                pass
+
+        def rebuild(self):
+            """Throw the profile away and derive it again from the signals table."""
+            with self.store.lock:
+                self.store.conn.execute("DELETE FROM profile")
+                self.store.conn.commit()
+            self.sync()
+
+        # ---------- reading ----------
+
+        def _rows(self, where="1", args=()):
+            return self.store.q(f"SELECT * FROM profile WHERE item != ? AND {where}", (self.CURSOR, *args))
+
+        def view(self, row, now=None, band=None):
+            """A row with its p (rounded) and status."""
+            cold = self.cold(row["item"], band)
+            p = self.p(row, now, cold)
+            return {**row, "p": round(p, 3), "status": self.status(row, now, cold), "cold": cold}
+
+        def get(self, item, now=None, sync=True):
+            """The row of an item with "p" and "status" (a blank one when there is no evidence)."""
+            if sync:
+                self.sync()
+            r = self.store.one("SELECT * FROM profile WHERE item = ?", (item,))
+            if r is None:
+                r = self.blank(item, self.lang_of(item) or "", self.cold(item))
+            return self.view(r, now)
+
+        def items(self, prefix="", lang=None, now=None, sync=True):
+            """Rows (with "p" and "status") whose item starts with prefix, of a language when given."""
+            if sync:
+                self.sync()
+            where, args = "substr(item, 1, ?) = ?", [len(prefix), prefix]
+            if lang:
+                where += " AND lang = ?"
+                args.append(lang)
+            bands = {}
+            out = []
+            for r in self._rows(where, args):
+                b = bands.setdefault(r["lang"], self.band(r["lang"]) if r["lang"] else "A0")
+                out.append(self.view(r, now, b))
+            return out
+
+        def known(self, lang, band=None, now=None):
+            """The evidence about words for the game: (known: words with p ≥ KNOWN, unknown: words with evidence and a lower
+            p). Words with no evidence go by the band's frequency list (cold start), which the caller applies."""
+            known, unknown = set(), set()
+            try:
+                band = band or self.band(lang)
+                for r in self.items(f"w:{lang}:", lang, now):
+                    cold = self.cold(r["item"], band)
+                    word = r["item"][5:]
+                    (known if self.p(r, now, cold) >= self.KNOWN else unknown).add(word)
+            except Exception:
+                pass
+            return known, unknown
+
+        @staticmethod
+        def wrong_rate(row):
+            n = int(row["right"]) + int(row["wrong"])
+            return int(row["wrong"]) / n if n else 0.0
+
+        def weaknesses(self, lang, n=3, now=None, prefixes=("w:", "p:", "g:", "c:", "v:")):
+            """Items tried at least twice with the lowest p (then the highest wrong rate)."""
+            rows = [r for r in self.items("", lang, now) if r["item"][:2] in prefixes
+                    and int(r["right"]) + int(r["wrong"]) >= 2]
+            rows.sort(key=lambda r: (round(r["p"], 2), -self.wrong_rate(r), -int(r["wrong"]), r["item"]))
+            return rows[:n]
+
+        def strengths(self, lang, n=3, now=None, prefixes=("w:", "p:", "g:", "c:", "v:")):
+            """Items used right at least twice with the highest p (then the most right uses)."""
+            rows = [r for r in self.items("", lang, now) if r["item"][:2] in prefixes and int(r["right"]) >= 2
+                    and r["p"] >= self.KNOWN]
+            rows.sort(key=lambda r: (-round(r["p"], 2), -int(r["right"]), r["item"]))
+            return rows[:n]
+
+        def mastered(self, lang, prefix, now=None):
+            """How many items of this kind ("w:", "p:", "c:") are mastered."""
+            return sum(1 for r in self.items(prefix if prefix != "w:" else f"w:{lang}:", lang, now)
+                       if r["status"] == "mastered")
+
+
+    PROFILE = Profile(STORE, SIGNALS)
+    return (PROFILE,)
 
 
 @app.cell(hide_code=True)
@@ -8452,7 +8765,17 @@ def _(CFG, SERVERS, Sys, TRACE, json, re, threading, time, urllib):
 
 
 @app.cell(hide_code=True)
-def _(LLM_CLIENT, Reader, SLOP, STORE, TRACE, TXT, secrets, threading):
+def _(
+    LLM_CLIENT,
+    PROFILE,
+    Reader,
+    SLOP,
+    STORE,
+    TRACE,
+    TXT,
+    secrets,
+    threading,
+):
     class GateStop(Exception):
         """A make or a check was cancelled (Stop, a new turn): Gates.run returns (None, its record)."""
 
@@ -8503,6 +8826,10 @@ def _(LLM_CLIENT, Reader, SLOP, STORE, TRACE, TXT, secrets, threading):
         "story_slop": "The reply read like machine-made prose.",
         "story_garbled": "The reply broke, so it was written again.",
         "story_empty": "The reply came back empty, so it was written again.",
+        "quiz_shape": "A quick question came back in a broken form, so none was shown.",
+        "quiz_quote": "A quick question had no line from the reply behind it, so none was shown.",
+        "quiz_options": "A quick question had the same option twice, so none was shown.",
+        "quiz_match": "A quick question's answer did not match the line's meaning, so none was shown.",
     }
 
     # Short names of the checks (the "Why?" view's "Checked: ..." line).
@@ -8512,6 +8839,7 @@ def _(LLM_CLIENT, Reader, SLOP, STORE, TRACE, TXT, secrets, threading):
         "boss_options": "options", "boss_level": "level", "boss_match": "word matching", "boss_wrong_key": "answer key",
         "boss_guessable": "guessing", "quest_pick": "quest checks", "judge_no_quote": "quote",
         "builder_claim_no": "quote", "rarity_list": "word list", "correction_json": "form",
+        "quiz_shape": "form", "quiz_quote": "quote", "quiz_options": "options", "quiz_match": "meaning",
     }
 
 
@@ -8521,7 +8849,8 @@ def _(LLM_CLIENT, Reader, SLOP, STORE, TRACE, TXT, secrets, threading):
         "continuity": "Continuity check", "speaker": "Next speaker", "quest": "Quest", "judge": "Quest judge",
         "claim": "Quest check", "boss": "Boss", "rarity": "Word rarity", "correction": "Correction",
         "translate": "Translation", "word_order": "Word order", "study": "Study", "help_write": "Writing help",
-        "switch": "Sentence work", "meanings": "Meanings", "challenge": "Challenge", "other": "Other",
+        "switch": "Sentence work", "meanings": "Meanings", "challenge": "Challenge", "quiz": "Quick question",
+        "other": "Other",
     }
 
 
@@ -8775,8 +9104,9 @@ def _(LLM_CLIENT, Reader, SLOP, STORE, TRACE, TXT, secrets, threading):
     def _story_amount(full, ctx):
         lv, much = ctx.get("lv"), None
         if lv and lv.get("reader_band") in Reader.LIMITS:  # game mode, a beginner reader (no model call)
+            known, unknown = PROFILE.known(lv["code"], lv["reader_band"])  # the reader's own evidence first
             much = Reader.amount(TXT.lines_in(full, lv["code"]), lv["code"], lv["reader_band"],
-                                 skip=Reader.names(ctx["cards"]))
+                                 skip=Reader.names(ctx["cards"]), known=known, unknown=unknown)
         ctx["much"] = much
         return list(much["why"]) if much else None
 
@@ -10941,6 +11271,24 @@ def _(Lang, RELATIONS, Relations, TXT, hashlib, io, json, re, time, zipfile):
 
         DISPLAY_LIMIT = 150
 
+        @staticmethod
+        def quiz_digest(text):
+            """The hash that ties a reply's quiz to its text (like the Indonesian version's): an edit or a reroll makes a
+            new text, and the old quiz no longer shows."""
+            return hashlib.sha1((text or "").encode("utf-8")).hexdigest()[:16]
+
+        @classmethod
+        def public_quiz(cls, quiz, content):
+            """A reply's comprehension quiz as the page sees it (None when there is none for this text, or it was put
+            away): {"q", "options", "picked", "right"}, and the answer with its quote only once it was answered."""
+            if not isinstance(quiz, dict) or quiz.get("dismissed") or quiz.get("h") != cls.quiz_digest(content):
+                return None
+            out = {"q": quiz.get("q"), "options": list(quiz.get("options") or []), "picked": quiz.get("picked"),
+                   "right": quiz.get("right")}
+            if quiz.get("picked") is not None:
+                out.update(answer=quiz.get("answer"), quote=quiz.get("quote"), quote_en=quiz.get("quote_en"))
+            return out
+
         def display(self, chat_id, limit=None):
             """History for the UI: user messages and bot turns (assistant + tool messages folded together)."""
             if not chat_id:
@@ -11036,6 +11384,10 @@ def _(Lang, RELATIONS, Relations, TXT, hashlib, io, json, re, time, zipfile):
                     for key in ("nouns", "hard"):
                         if key in root_meta:
                             it[key] = root_meta[key]
+                    if root_meta.get("quiz"):  # game mode: the comprehension quiz for exactly this text
+                        quiz = self.public_quiz(root_meta["quiz"], it["content"])
+                        if quiz:
+                            it["quiz"] = quiz
             limit = limit or self.DISPLAY_LIMIT
             return {"items": items[-limit:], "total": len(items), "chapters": sorted(
                 ({"id": mid, "title": t, "n": pos[mid] + 1} for mid, t in chapters.items() if mid in pos), key=lambda x: x["n"])}
@@ -13621,6 +13973,739 @@ def _(
 
 @app.cell(hide_code=True)
 def _(
+    EngineView,
+    GAME_CHUNKS,
+    GATES,
+    Gate,
+    GateStop,
+    Lang,
+    PROFILE,
+    Reader,
+    SIGNALS,
+    SignalLog,
+    TXT,
+    random,
+    re,
+    secrets,
+    threading,
+    time,
+    traced,
+):
+    GAME_QUIZ = """A reader who is learning German (level {band}) just read this reply of a roleplay story:
+    {text}
+
+    Write ONE comprehension question in simple English about the German lines in it, with 3 short English options and
+    exactly one right. Return ONLY JSON:
+    {{"q": "...", "options": ["...", "...", "..."], "answer": 0, "quote": "...", "quote_en": "..."}}
+    Rules:
+    - Ask what a German line of the reply means or says, not about the narration around it.
+    - "quote": the German words of the reply that answer it, copied exactly.
+    - "quote_en": what the quote means, in English.
+    - "options": 3 different answers of at most 8 words each; "answer": the index (0-2) of the right one.{why}"""
+
+
+    class ReaderMixin:
+        """The reader (Phase 2), mixed into Learner beside GameMixin: the planner (the next quest from the reader's needs,
+        PROFILE), German comprehension quests at A0/A1 ("Pick the meaning", "Listen and pick": made locally from the story's
+        own lines and judged locally), the comprehension quiz after a German reply (one small background request), the
+        language roles, goals, tiredness and the Me view. It stays a game: no penalty, nothing lost, no probability shown,
+        and every planner choice explained in one plain line ("reason")."""
+
+        PLAN_WEAK = 0.7          # how often a quest comes from weaknesses and due items (else: something new)
+        TARGET = (0.6, 0.85)     # p(know) of the items a quest prefers: about 80% success
+        OUTCOMES, OUTCOMES_KEEP = 5, 10   # the quest outcomes the planner adapts to, and how many are kept per language
+        STRETCH_MORE = 0.6       # the chance of an English pattern one band up after a run of successes
+        PICK_XP, PICK_REPLIES, PICK_MAX = 1.0, 3, 80   # a comprehension quest, the replies its lines come from, option size
+        GOALS = ("understand_de", "write_en", "speak_en")
+        GOAL_LABEL = {"understand_de": "Understand everyday German", "write_en": "Write better English",
+                      "speak_en": "Speak better English"}
+        GOALS_KEY = "learn_goals"
+        TIRED_SESSION, TIRED_GAP, TIRED_LAST, TIRED_WRONG = 45 * 60, 20 * 60, 10, 6
+        TIRED_LINE = "Fresh tomorrow? You've played a lot."
+        QUIZ_EVERY, QUIZ_XP, QUIZ_WORDS = 4, 0.3, 8
+        FORM_TITLE = {"pick": "Pick the meaning", "listen": "Listen and pick", "phrase": "Answer with a phrase"}
+        GRAMMAR_LABEL = {"article": "articles (der, die, das / a, the)", "case": "cases (den, dem, des)",
+                         "word_order": "word order", "verb_form": "verb forms", "tense": "tenses",
+                         "preposition": "prepositions", "spelling": "spelling", "word_choice": "choosing words",
+                         "agreement": "he goes / they go", "other": "other small things"}
+
+        # ---------- small helpers ----------
+
+        def _roll(self):
+            """A number in [0, 1) from the learner's random source (tests seed or stub it)."""
+            f = getattr(self._rng, "random", None)
+            return f() if callable(f) else random.random()
+
+        def _plan_tl(self):
+            tl = self.__dict__.get("_plan_local")
+            if tl is None:
+                tl = self.__dict__.setdefault("_plan_local", threading.local())
+            return tl
+
+        @staticmethod
+        def _q(text):
+            return f"'{text}'"
+
+        # ---------- goals ----------
+
+        def goals(self):
+            """The reader's goals (up to two of GOALS; meta learn_goals). Default: the first two."""
+            g = self.store.meta_get(self.GOALS_KEY)
+            if not isinstance(g, list):
+                return list(self.GOALS[:2])
+            return [x for x in dict.fromkeys(str(x) for x in g) if x in self.GOALS][:2]
+
+        def goals_set(self, goals):
+            """Set the goals (a list, at most two; empty: none). Returns them."""
+            if not isinstance(goals, list):
+                raise self.Error("Goals come as a list.")
+            got = [x for x in dict.fromkeys(str(x) for x in goals) if x in self.GOALS]
+            if len(got) > 2:
+                raise self.Error("Pick up to two goals.")
+            self.store.meta_set(self.GOALS_KEY, got)
+            return got
+
+        # ---------- outcomes and adapting ----------
+
+        def _outcomes(self, chat_id):
+            raw = ((self.store.chat(chat_id) or {}).get("settings") or {}).get("quest_outcomes") if chat_id else None
+            if not isinstance(raw, dict):
+                return {}
+            return {str(k): [str(x) for x in v][-self.OUTCOMES_KEEP:] for k, v in raw.items() if isinstance(v, list)}
+
+        def _plan_outcome(self, chat_id, lang, outcome):
+            """Remember a quest's outcome (done, miss, skip, giveup, bad) per chat and language. Never raises."""
+            try:
+                with self.store.lock:
+                    if not self.store.chat(chat_id):
+                        return
+                    o = self._outcomes(chat_id)
+                    o[lang] = (o.get(lang, []) + [outcome])[-self.OUTCOMES_KEEP:]
+                    self.store.chat_settings(chat_id, quest_outcomes=o)
+            except Exception:
+                pass
+
+        def adapt(self, chat_id, lang):
+            """"stretch" (the last OUTCOMES quests above 90% done), "easier" (below 60%) or ""."""
+            last = self._outcomes(chat_id).get(lang, [])[-self.OUTCOMES:] if chat_id else []
+            if len(last) < self.OUTCOMES:
+                return ""
+            rate = sum(1 for x in last if x == "done") / len(last)
+            return "stretch" if rate > 0.9 else "easier" if rate < 0.6 else ""
+
+        # ---------- tiredness ----------
+
+        GRADED = ("correction", "card", "rebuild", "boss_answer", "boss_reply", "claim", "quiz", "quest_done")
+
+        def tired(self, chat_id, now=None):
+            """(tired, why): a session of this chat longer than TIRED_SESSION (activity with gaps of TIRED_GAP at most), or
+            TIRED_WRONG wrong among its last TIRED_LAST graded learning signals. It only lightens the offer; it never blocks
+            anything."""
+            now = time.time() if now is None else now
+            if not chat_id:
+                return False, ""
+            try:
+                since = now - 6 * 3600
+                times = [r["created"] for r in self.store.q(
+                    "SELECT created FROM messages WHERE chat_id = ? AND role = 'user' AND created > ? ORDER BY created DESC "
+                    "LIMIT 500", (chat_id, since))]
+                times += [r["at"] for r in self.store.q("SELECT at FROM signals WHERE chat_id = ? AND at > ? ORDER BY id DESC "
+                                                        "LIMIT 500", (chat_id, since))]
+                start, prev = None, now
+                for t in sorted(set(times), reverse=True):
+                    if t > now:
+                        continue
+                    if prev - t > self.TIRED_GAP:
+                        break
+                    start, prev = t, t
+                if start is not None and now - start > self.TIRED_SESSION:
+                    return True, f"You've played for {int((now - start) // 60)} minutes."
+                graded, seen = [], set()
+                rows = self.store.q(f"SELECT kind, item, value, at FROM signals WHERE chat_id = ? AND kind IN "
+                                    f"({', '.join('?' * len(self.GRADED))}) ORDER BY id DESC LIMIT 300",
+                                    (chat_id, *self.GRADED))
+                for r in rows:
+                    if r["kind"] in ("correction", "quiz") and r["item"]:
+                        continue  # the message or the question as a whole, not its words
+                    key = (r["kind"], round(float(r["at"]), 2))
+                    if r["kind"] in ("rebuild", "boss_reply", "claim", "quest_done", "card"):
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                    graded.append(float(r["value"]) >= 1)
+                    if len(graded) >= self.TIRED_LAST:
+                        break
+                if sum(1 for g in graded if not g) >= self.TIRED_WRONG:
+                    return True, "A lot of misses in a row."
+            except Exception:
+                pass
+            return False, ""
+
+        # ---------- language roles ----------
+
+        def role(self, lang, band=None):
+            """(role, one plain line): German (and any story language) is input at A0/A1, input and output from A2 on;
+            English is output; Indonesian is support."""
+            if lang == "id":
+                return "support", "Support: meanings and hints. Never corrected."
+            if lang == "en":
+                return "output", "Output: you write and speak it. The game corrects your English."
+            band = band or self.reader(lang)["band"]
+            if Reader.order(band) < Reader.order("A2"):
+                return "input", "Input: you read and listen. Writing opens at A2."
+            return "input and output", "Input and output: you read, listen and write."
+
+        def free_writing(self, lang, band=None):
+            """Whether quests in this language may ask for free writing (output): English always, a story language from
+            A2 on."""
+            return self.role(lang, band)[0] != "input"
+
+        # ---------- the profile, for the planner ----------
+
+        def _need(self, rows):
+            """Items ordered by need: due or missed ones whose p is in TARGET first (about 80% success), then the rest of
+            the due or missed ones by wrong uses and p."""
+            lo, hi = self.TARGET
+            weak = [r for r in rows if int(r["right"]) + int(r["wrong"]) >= 1
+                    and (r["p"] < PROFILE.KNOWN or int(r["wrong"]) > 0) and r["status"] != "mastered"]
+            weak.sort(key=lambda r: (not (lo <= r["p"] <= hi), -int(r["wrong"]), r["p"], r["item"]))
+            return weak
+
+        def _item_reason(self, row, text, stretch=False):
+            """The plain line for a quest built around one item (its profile row)."""
+            q = text if text.startswith("'") else self._q(text)
+            if stretch:
+                return f"A stretch: {q} is one band up. You're on a roll."
+            wrong, tried = int(row["wrong"]), int(row["right"]) + int(row["wrong"])
+            if not tried:
+                return f"New for you: {q}."
+            if wrong >= 2:
+                return f"You missed {q} {'twice' if wrong == 2 else f'{wrong} times'}."
+            if wrong == 1 and row["hist"].endswith("0"):
+                return f"You missed {q} last time."
+            if row["p"] < PROFILE.KNOWN:
+                return f"Due again: {text.strip(chr(39))}."
+            return f"More practice with {q}: you're getting it."
+
+        # ---------- the planner: English builder patterns ----------
+
+        def _plan_pattern(self, pats, base, up, recent):
+            """The planner inside _pattern_pick: the first draw decides a stretch (one band up), the second the 70/30 mix
+            (weak or due patterns of the band first, else ones not tried yet). Adapts to the chat's last outcomes (the
+            builder_new context): a run of successes stretches more, a run of misses stays at an easier band."""
+            chat = getattr(self._plan_tl(), "chat", None)
+            mode = self.adapt(chat, "en") if chat else ""
+            tired = bool(chat) and self.tired(chat)[0]
+            stretch = 0.0 if mode == "easier" or tired else self.STRETCH_MORE if mode == "stretch" else self.STRETCH
+            bands = sorted({p["band"] for p in pats}, key=Reader.order)
+            use = up[0] if up and self._roll() < stretch else base
+            if mode == "easier" and use == base:
+                lower = [b for b in bands if Reader.order(b) < Reader.order(base)]
+                use = lower[-1] if lower else base
+            weak_first = self._roll() < self.PLAN_WEAK
+            recent = set(recent or ())
+            at = [p for p in pats if p["band"] == use and p["id"] not in recent]
+            rows = {r["item"]: r for r in PROFILE.items("p:", "en")} if at else {}
+            self._plan_tl().last = {"stretch": use != base and Reader.order(use) > Reader.order(base), "rows": rows}
+            if weak_first and use == base:
+                weak = self._need([rows[f"p:{p['id']}"] for p in at if f"p:{p['id']}" in rows])
+                if weak:
+                    ids = [r["item"][2:] for r in weak[:3]]
+                    return self._rng.choice([p for p in at if p["id"] in ids])
+            new = [p for p in at if f"p:{p['id']}" not in rows or rows[f"p:{p['id']}"]["status"] == "new"]
+            for pool in (new, at, [p for p in pats if p["band"] == base and p["id"] not in recent],
+                         [p for p in pats if p["id"] not in recent], pats):
+                if pool:
+                    return self._rng.choice(pool)
+            return None
+
+        def _pattern_reason(self, pat):
+            last = getattr(self._plan_tl(), "last", None) or {}
+            row = (last.get("rows") or {}).get(f"p:{pat['id']}") or PROFILE.get(f"p:{pat['id']}", sync=False)
+            return self._item_reason(row, self._pattern_cue(pat), stretch=bool(last.get("stretch")))
+
+        # ---------- the planner: German ----------
+
+        def _pick_lines(self, chat_id):
+            """German lines of the newest replies with an English meaning, newest first: [(line, meaning, root)]."""
+            out, seen = [], set()
+            try:
+                for it in self._replies(chat_id, self.PICK_REPLIES):
+                    for q, tr in self.german_lines(it["content"], True):
+                        tr = re.sub(r"\s+", " ", str(tr or "")).strip()
+                        if q in seen or not tr or len(tr) > self.PICK_MAX or TXT.lang_of(tr) != "en" \
+                                or not 1 <= len(TXT.words(q)) <= 12:
+                            continue
+                        seen.add(q)
+                        out.append((q, tr, it["root"]))
+            except Exception:
+                return []
+            return out
+
+        def _plan_forms(self, chat_id, lang, band, lines):
+            """Weights of the German quest forms: pick / listen (comprehension, only with a line to ask about) and phrase
+            (A0/A1: answer with a phrase chip) or write (A2 on). Goals, tiredness and the last outcomes move them."""
+            beginner = not self.free_writing(lang, band)
+            w = {"pick": 1.0, "listen": 1.0, "phrase" if beginner else "write": 1.0 if beginner else 2.0}
+            if not beginner:
+                w["pick"] = w["listen"] = 0.5
+            if "understand_de" in self.goals():
+                w["pick"] *= 2
+                w["listen"] *= 2
+            mode = self.adapt(chat_id, lang)
+            if mode == "easier":
+                w["pick"] *= 1.5
+                w["listen"] *= 1.5
+            elif mode == "stretch":
+                for k in ("phrase", "write"):
+                    if k in w:
+                        w[k] *= 1.5
+            tired = self.tired(chat_id)[0]
+            if not lines:
+                w["pick"] = w["listen"] = 0.0
+            elif tired:
+                for k in ("phrase", "write"):
+                    if k in w:
+                        w[k] = 0.0
+            return w, tired, mode
+
+        def _plan_german(self, chat_id, lang, band):
+            """The next German quest's form and, for a comprehension form, its line: {"form", "line": (text, meaning,
+            root) or None, "tired", "mode"}."""
+            lines = self._pick_lines(chat_id) if lang == "de" else []
+            w, tired, mode = self._plan_forms(chat_id, lang, band, lines)
+            total = sum(w.values())
+            r, form = self._roll() * total, None
+            for k, v in w.items():
+                if v <= 0:
+                    continue
+                form = k
+                if r < v:
+                    break
+                r -= v
+            form = form or ("phrase" if not self.free_writing(lang, band) else "write")
+            line = None
+            if form in ("pick", "listen"):
+                line = self._plan_line(lines)
+            return {"form": form, "line": line, "tired": tired, "mode": mode}
+
+        def _plan_line(self, lines):
+            """The line to ask about: one with due or missed words first (70%), else the newest one not asked lately."""
+            if not lines:
+                return None
+            if self._roll() < self.PLAN_WEAK:
+                best, score = None, 0
+                for ln in lines:
+                    rows = [PROFILE.get(it, sync=False) for it in SignalLog.words("de", ln[0], 8)]
+                    n = sum(1 for r in rows if int(r["right"]) + int(r["wrong"]) and r["p"] < PROFILE.KNOWN)
+                    if n > score:
+                        best, score = ln, n
+                if best:
+                    return best
+            return lines[0]
+
+        def _plan_focus(self, chat_id, lang, band):
+            """What a German model quest is built around: (prompt line or "", reason or ""). 70% from weaknesses and due
+            items (the reader's words and phrases, the mistakes deck), 30% a new phrase of the kit for the scene."""
+            try:
+                PROFILE.sync()
+                kit = {ch["id"]: ch for ch in GAME_CHUNKS.get(lang, [])}
+                rb = Reader.order(band)
+                if self._roll() < self.PLAN_WEAK:
+                    rows = [r for r in PROFILE.items(f"c:{lang}_", lang, sync=False)
+                            if r["item"][2:] in kit and Reader.order(kit[r["item"][2:]]["band"]) <= rb + 1]
+                    rows += PROFILE.items(f"w:{lang}:", lang, sync=False)
+                    weak = self._need(rows)
+                    if weak:
+                        r = weak[0]
+                        text = kit[r["item"][2:]]["text"] if r["item"].startswith("c:") else r["item"][5:].capitalize() \
+                            if lang == "de" else r["item"][5:]
+                        return (f'Build the quests around "{text}" (the player is practising it).',
+                                self._item_reason(r, text))
+                    due = self.store.one("SELECT term, translation FROM vocab WHERE kind = 'mistake' AND lang = ? AND "
+                                         "due <= ? ORDER BY due LIMIT 1", (lang, time.time()))
+                    if due:
+                        fix = str(due["translation"] or due["term"])[:120]
+                        return (f'Build the quests around this (the player got it wrong before): "{fix}".',
+                                "From your mistakes deck: worth another go.")
+                for ch in self.chunks(chat_id, 12):
+                    if Reader.order(ch["band"]) <= rb and PROFILE.get(f"c:{ch['id']}", sync=False)["status"] == "new":
+                        return (f'Build the quests around the phrase "{ch["text"]}" ({ch["en"]}).',
+                                f"New for you: {self._q(ch['text'])}.")
+            except Exception:
+                pass
+            return "", ""
+
+        def _quest_reason(self, quest, focus_reason=""):
+            """The plain line for a German model quest: the focus it was built around, else its first phrase's state."""
+            if focus_reason:
+                return focus_reason
+            kit = {ch["id"]: ch for ch in GAME_CHUNKS.get(quest.get("lang") or "", [])}
+            for cid in quest.get("hint_chunks") or []:
+                if cid in kit:
+                    return self._item_reason(PROFILE.get(f"c:{cid}", sync=False), kit[cid]["text"])
+            return "It fits this scene."
+
+        # ---------- comprehension quests (Pick the meaning, Listen and pick) ----------
+
+        def _pick_options(self, right, lines, lang):
+            """Three English options for a line: its meaning, then other lines' meanings and the kit's meanings that are
+            not alike. None when there are not enough."""
+            out = [right]
+            pool = [tr for _, tr, _ in lines] + [ch["en"] for ch in GAME_CHUNKS.get(lang, []) if "___" not in ch["en"]]
+            self._rng.shuffle(pool)
+            for o in pool:
+                o = str(o).strip()
+                if o and all(not self._similar(o, x) and o.lower() != x.lower() for x in out):
+                    out.append(o)
+                if len(out) == 3:
+                    break
+            if len(out) < 3:
+                return None
+            self._rng.shuffle(out)
+            return out
+
+        def _pick_quest(self, chat_id, lang, plan, head):
+            """A comprehension quest made here (no model request), or None."""
+            line = plan.get("line")
+            if not line:
+                return None
+            text, meaning, root = line
+            lines = self._pick_lines(chat_id) + self._story_lines_en(chat_id)
+            options = self._pick_options(meaning, [x for x in lines if x[1] != meaning], lang)
+            if not options:
+                return None
+            form = plan["form"]
+            words = [it[5:] for it in SignalLog.words(lang, text, 8)]
+            rows = [PROFILE.get(f"w:{lang}:{w}", sync=False) for w in words]
+            due = [w for w, r in zip(words, rows) if int(r["right"]) + int(r["wrong"]) and r["p"] < PROFILE.KNOWN]
+            if plan.get("tired"):
+                reason = "A light one: you've played a lot, so just read and pick."
+            elif due:
+                reason = f"Due again: {due[0].capitalize()}."
+            elif form == "listen":
+                reason = "Listening practice: a line from your story, by ear."
+            else:
+                reason = "Understanding first: a line from your story."
+            return {"id": "q" + secrets.token_hex(4), "lang": lang, "kind": "pick", "form": form,
+                    "title": self.FORM_TITLE[form],
+                    "goal": "Listen to the line, then pick what it means." if form == "listen" else "What does this line mean?",
+                    "phrase": text, "options": options, "answer": options.index(meaning), "root": root,
+                    "hint_chunks": [], "check": "", "reward": "", "xp": self.PICK_XP, "reason": reason,
+                    "created": round(time.time(), 1), "turn": head, "done_at": None}
+
+        def _story_lines_en(self, chat_id):
+            """More English meanings for wrong options: lines of older replies (not asked about)."""
+            try:
+                out = []
+                for it in self._replies(chat_id, 8)[self.PICK_REPLIES:]:
+                    for q, tr in self.german_lines(it["content"], True):
+                        if tr and TXT.lang_of(tr) == "en" and len(tr) <= self.PICK_MAX:
+                            out.append((q, tr, it["root"]))
+                return out
+            except Exception:
+                return []
+
+        @staticmethod
+        def public_quest(quest):
+            """A quest as the page sees it: an open comprehension quest without its answer."""
+            if quest and quest.get("kind") == "pick" and not quest.get("done_at"):
+                return {k: v for k, v in quest.items() if k != "answer"}
+            return quest
+
+        def quest_answer(self, chat_id, qid, choice):
+            """The reader picks an option of a comprehension quest (judged here). Right: done with its XP. Wrong: done
+            without XP, the meaning shown (nothing is lost). {"right", "picked", "answer", "meaning", "quest",
+            "quests"}."""
+            try:
+                choice = int(choice)
+            except (TypeError, ValueError):
+                raise self.Error("Pick one of the options.")
+            q = self._quests(chat_id)
+            quest = next((x for x in q["active"] if x.get("id") == qid), None)
+            if not quest:
+                raise self.Error("That quest is no longer there.")
+            if quest.get("kind") != "pick":
+                raise self.Error("That quest is answered in the story.")
+            opts = quest.get("options") or []
+            if not 0 <= choice < len(opts):
+                raise self.Error("Pick one of the options.")
+            answer = int(quest.get("answer") or 0)
+            right = choice == answer
+            lang = quest.get("lang") or "de"
+            SIGNALS.add_many("quiz", SignalLog.words(lang, quest.get("phrase") or "", self.QUIZ_WORDS), int(right), chat_id,
+                             lang)
+            SIGNALS.add("quiz", "", int(right), chat_id, lang)
+            extra = {"picked": choice, "outcome": "done" if right else "miss"}
+            if right:
+                done = self._quest_done(chat_id, qid, f"Right: {self._q(quest['phrase'])} means {opts[answer]}", None,
+                                        extra=extra)
+            else:
+                with self.store.lock:
+                    q = self._quests(chat_id)
+                    done = next((x for x in q["active"] if x.get("id") == qid), None)
+                    if done:
+                        q["active"] = [x for x in q["active"] if x.get("id") != qid]
+                        done = {**done, "done_at": round(time.time(), 1), "xp": 0,
+                                "why": f"It means: {opts[answer]}", **extra}
+                        q["done"].append(done)
+                        q["turns"] = 0
+                        self._save_quests(chat_id, q)
+                if done:
+                    self._plan_outcome(chat_id, lang, "miss")
+                    self._event(chat_id, {"type": "quest_missed", "quest": done})
+            if not done:
+                raise self.Error("That quest is no longer there.")
+            return {"right": right, "picked": choice, "answer": answer, "meaning": opts[answer], "quest": done,
+                    "quests": self.quests(chat_id)}
+
+        # ---------- the comprehension quiz ----------
+
+        def quiz_on(self, chat_id, c=None):
+            """The quiz after German replies (chat setting learn_quiz, on by default in game mode in a German story)."""
+            chat = self.store.chat(chat_id) if chat_id else None
+            if not chat or chat["kind"] not in ("rp", "group"):
+                return False
+            c = c or self.prompt.ctx(chat_id)
+            return Reader.game_on(c) and Lang.code(c["cards"]) == "de" \
+                and (chat.get("settings") or {}).get("learn_quiz", True) is not False
+
+        def quiz_set(self, chat_id, on):
+            if not self.store.chat(chat_id):
+                raise self.Error("That chat is no longer there.")
+            self.store.chat_settings(chat_id, learn_quiz=bool(on))
+            return self.quiz_on(chat_id)
+
+        def _quiz_state(self, chat_id):
+            s = ((self.store.chat(chat_id) or {}).get("settings") or {}).get("quiz_state") or {}
+            return {"last": s.get("last"), "tried": [x for x in s.get("tried") or [] if isinstance(x, int)][-50:]} \
+                if isinstance(s, dict) else {"last": None, "tried": []}
+
+        def quiz_due(self, chat_id):
+            """The newest German reply to ask about, as (chat_id, root), or None: the quiz is on, the reply has German lines,
+            it was not tried before, and no quiz came in the last QUIZ_EVERY replies."""
+            if not self.quiz_on(chat_id):
+                return None
+            items = self._replies(chat_id, 12)
+            if not items:
+                return None
+            st, newest = self._quiz_state(chat_id), items[0]
+            if newest["root"] in st["tried"] or not self.german_lines(newest["content"], True):
+                return None
+            roots = [it["root"] for it in items]
+            if st["last"] in roots and roots.index(st["last"]) < self.QUIZ_EVERY:
+                return None
+            return chat_id, newest["root"]
+
+        def _next_quiz(self):
+            chat_id = self.engine.active_chat
+            return self.quiz_due(chat_id) if chat_id else None
+
+        def _quiz_gates(self, lines):
+            """The quiz's gates (no model call): its shape, a German quote that is in the reply, different options, and the
+            word matcher on the English meaning not pointing at a wrong option."""
+            def shape(got, ctx):
+                if not isinstance(got, dict):
+                    return "the JSON object"
+                opts = got.get("options")
+                try:
+                    ans = int(got.get("answer"))
+                except (TypeError, ValueError):
+                    ans = -1
+                if not str(got.get("q") or "").strip() or not isinstance(opts, list) or len(opts) != 3 \
+                        or not all(str(o or "").strip() for o in opts) or not 0 <= ans <= 2 \
+                        or not str(got.get("quote") or "").strip():
+                    return '"q", 3 "options", "answer" 0-2 and a "quote"'
+                ctx["quiz"] = {"q": self._clean(got["q"], 200), "options": [self._clean(o, 80) for o in opts], "answer": ans,
+                               "quote": self._clean(got["quote"], 200), "quote_en": self._clean(got.get("quote_en"), 200)}
+                return None
+
+            def quote(got, ctx):
+                qz = ctx["quiz"]
+                if TXT.lang_of(qz["quote"]) not in ("de", None, "") or \
+                        not any(self._quote_ok(qz["quote"], ln, "de") for ln, _ in lines):
+                    return "a quote copied from a German line of the reply"
+                line = next((ln, tr) for ln, tr in lines if self._quote_ok(qz["quote"], ln, "de"))
+                qz["line"], qz["line_en"] = line[0], qz["quote_en"] or line[1]
+                return None
+
+            def options(got, ctx):
+                o = [x.lower() for x in ctx["quiz"]["options"]]
+                return None if len(set(o)) == 3 else "3 different options"
+
+            def match(got, ctx):
+                qz = ctx["quiz"]
+                en = qz.get("line_en") or ""
+                if not en or TXT.lang_of(en) != "en":
+                    return None
+                pick = self._boss_match(qz, self._match_words(en))
+                return None if pick is None or pick == qz["answer"] else "the right option must match the quote's meaning"
+            return [Gate("quiz_shape", "quiz", shape), Gate("quiz_quote", "quiz", quote),
+                    Gate("quiz_options", "quiz", options), Gate("quiz_match", "quiz", match)]
+
+        @traced("quiz", ids=True)
+        def quiz_make(self, chat_id, root, stop=None):
+            """The comprehension quiz for one German reply: ONE small request (the caller's lane: the background), its
+            gates, then kept in the reply's meta "quiz" (with the text's hash). Tried once per reply. The quiz, or None."""
+            stop = stop or self.halt
+            with self.store.lock:
+                st = self._quiz_state(chat_id)
+                if root in st["tried"]:
+                    return None
+                st["tried"] = (st["tried"] + [root])[-50:]
+                self.store.chat_settings(chat_id, quiz_state=st)
+            item = next((it for it in self._replies(chat_id, 12) if it["root"] == root), None)
+            if not item:
+                return None
+            text = item["content"]
+            lines = self.german_lines(text, True)
+            if not lines:
+                return None
+            c = self.prompt.ctx(chat_id)
+            band = self.reader("de")["band"]
+
+            def make(why, _attempt):
+                extra = ("\nThe last try was rejected: " + "; ".join(why) + ".") if why else ""
+                got = self._ask_json(c, GAME_QUIZ.format(band=band, text=text[-2500:], why=extra), 600, stop,
+                                     temperature=0.5)
+                if self.dead or stop.is_set():
+                    raise GateStop()
+                return got
+            ctx = {}
+            out, rec = GATES.run("quiz", make, self._quiz_gates(lines), tries=1, ctx=ctx, store=self.store,
+                                 tpl="GAME_QUIZ", trace={"chat_id": chat_id, "mid": root})
+            if not out or rec["cancelled"] or "quiz" not in ctx:
+                return None
+            qz = ctx["quiz"]
+            order = [0, 1, 2]
+            self._rng.shuffle(order)
+            quiz = {"q": qz["q"], "options": [qz["options"][i] for i in order], "answer": order.index(qz["answer"]),
+                    "quote": qz["quote"], "quote_en": qz.get("line_en") or "", "h": EngineView.quiz_digest(text),
+                    "at": round(time.time(), 1), "picked": None, "right": None, "dismissed": False}
+            with self.store.lock:
+                m = self.store.msg(root)
+                if not m:
+                    return None
+                self.store.update_message(root, meta={**(m.get("meta") or {}), "quiz": quiz})
+                st = self._quiz_state(chat_id)
+                st["last"] = root
+                self.store.chat_settings(chat_id, quiz_state=st)
+            self.engine.emit("history", chat_id)
+            return quiz
+
+        @staticmethod
+        def public_quiz(quiz, content):
+            return EngineView.public_quiz(quiz, content)
+
+        def _quiz_msg(self, chat_id, root):
+            m = self.store.msg(root)
+            if not m or m["chat_id"] != chat_id or not isinstance((m.get("meta") or {}).get("quiz"), dict):
+                raise self.Error("That question is no longer there.")
+            return m
+
+        def quiz_answer(self, chat_id, root, choice):
+            """The reader answers a reply's quiz. Right the first time: +QUIZ_XP German XP (the daily cap like talk XP).
+            Only the first answer counts. {"quiz": public quiz, "gain"}."""
+            try:
+                choice = int(choice)
+            except (TypeError, ValueError):
+                raise self.Error("Pick one of the options.")
+            with self.store.lock:
+                m = self._quiz_msg(chat_id, root)
+                meta = m.get("meta") or {}
+                quiz = dict(meta["quiz"])
+                if not 0 <= choice < len(quiz.get("options") or []):
+                    raise self.Error("Pick one of the options.")
+                first = quiz.get("picked") is None
+                if first:
+                    quiz.update(picked=choice, right=choice == quiz.get("answer"))
+                    self.store.update_message(root, meta={**meta, "quiz": quiz})
+            gain = 0.0
+            if first:
+                right = bool(quiz["right"])
+                SIGNALS.add_many("quiz", SignalLog.words("de", quiz.get("quote") or "", self.QUIZ_WORDS), int(right),
+                                 chat_id, "de")
+                SIGNALS.add("quiz", "", int(right), chat_id, "de")
+                if right:
+                    gain = self._day_gain(chat_id, "de", "quiz", self.QUIZ_XP, cap=self.DAY_CAP)
+                self.engine.emit("history", chat_id)
+            return {"quiz": self.public_quiz(quiz, self._root_content(chat_id, root)), "gain": gain, "first": first}
+
+        def _root_content(self, chat_id, root):
+            item = next((it for it in self.engine.display(chat_id, 200)["items"]
+                         if it["kind"] == "bot" and it["root"] == root), None)
+            return (item or {}).get("content") or ""
+
+        def quiz_dismiss(self, chat_id, root):
+            """Put a reply's quiz away (nothing lost)."""
+            with self.store.lock:
+                m = self._quiz_msg(chat_id, root)
+                meta = m.get("meta") or {}
+                self.store.update_message(root, meta={**meta, "quiz": {**meta["quiz"], "dismissed": True}})
+            self.engine.emit("history", chat_id)
+            return True
+
+        # ---------- the Me view ----------
+
+        def _label(self, item, vocab=None):
+            """An item in plain words: a word, a phrase, a pattern's title, a kind of mistake, a card's term."""
+            if item.startswith("w:"):
+                return item[5:].capitalize() if item[2:4] == "de" else item[5:]
+            if item.startswith("c:"):
+                ch = next((x for xs in GAME_CHUNKS.values() for x in xs if x["id"] == item[2:]), None)
+                return ch["text"] if ch else item[2:]
+            if item.startswith("p:"):
+                pat = self._pattern_of(item[2:])
+                return pat["title"] if pat else item[2:]
+            if item.startswith("g:"):
+                return self.GRAMMAR_LABEL.get(item.split(":", 2)[2], item.split(":", 2)[2].replace("_", " "))
+            if item.startswith("v:"):
+                try:
+                    v = (vocab or {}).get(int(item[2:])) or self.store.one("SELECT term FROM vocab WHERE id = ?",
+                                                                          (int(item[2:]),))
+                    return str((v or {}).get("term") or "a card")[:60]
+                except (TypeError, ValueError):
+                    return "a card"
+            return item
+
+        def me(self, chat_id=None):
+            """The Me view (the Play tab): per language {"lang", "label", "band", "stars", "role", "role_line",
+            "words_mastered", "patterns_mastered", "patterns_label", "good_at": [text] (top 3 strengths), "practise":
+            [text] (top 3 weaknesses: the lowest among items tried at least twice)}, plus "goals" and "tired". Plain
+            words, no probabilities."""
+            PROFILE.sync(0.5)
+            c = self.prompt.ctx(chat_id) if chat_id and self.store.chat(chat_id) else None
+            story = (Lang.code(c["cards"]) if c else "") or "de"
+            langs = list(dict.fromkeys([story, "de", "en"]))
+            out = []
+            for lang in langs:
+                rd = self.reader(lang)
+                role, line = self.role(lang, rd["band"])
+                prefix = "p:" if lang == "en" else "c:"
+                out.append({"lang": lang, "label": Lang.LABEL.get(lang, lang), "band": rd["band"], "stars": rd["stars"],
+                            "role": role, "role_line": line, "words_mastered": PROFILE.mastered(lang, "w:"),
+                            "patterns_mastered": PROFILE.mastered(lang, prefix),
+                            "patterns_label": "sentence patterns" if lang == "en" else "phrases",
+                            "good_at": [self._label(r["item"]) for r in PROFILE.strengths(lang)],
+                            "practise": [self._label(r["item"]) for r in PROFILE.weaknesses(lang)]})
+            out.append({"lang": "id", "label": Lang.LABEL.get("id", "Indonesian"), "band": "", "stars": 0,
+                        "role": "support", "role_line": self.role("id")[1], "words_mastered": 0, "patterns_mastered": 0,
+                        "patterns_label": "", "good_at": [], "practise": []})
+            tired, why = self.tired(chat_id) if chat_id else (False, "")
+            return {"chat_id": chat_id, "langs": out, "goals": self.goals(), "tired": tired, "tired_why": why}
+
+        def plan_state(self, chat_id):
+            """The game panel's "plan": {"goals", "goal_options": [{"id", "label"}], "tired", "tired_line", "quiz_on"}."""
+            tired, why = self.tired(chat_id) if chat_id else (False, "")
+            return {"goals": self.goals(), "goal_options": [{"id": g, "label": self.GOAL_LABEL[g]} for g in self.GOALS],
+                    "tired": tired, "tired_why": why, "tired_line": self.TIRED_LINE if tired else "",
+                    "quiz_on": bool(chat_id) and self.quiz_on(chat_id)}
+
+    return (ReaderMixin,)
+
+
+@app.cell(hide_code=True)
+def _(
     LLM,
     LLM_CLIENT,
     hashlib,
@@ -13980,6 +15065,7 @@ def _(
     LLM_CLIENT,
     Lang,
     Reader,
+    ReaderMixin,
     SIGNALS,
     SignalLog,
     TXT,
@@ -14003,7 +15089,7 @@ def _(
     {text}
 
     Correct the {langs} in it. Return ONLY JSON:
-    {{"corrected": "...", "natural": "...", "natural_tr": "...", "natural_id": "...", "why": ["..."]}}
+    {{"corrected": "...", "natural": "...", "natural_tr": "...", "natural_id": "...", "why": ["..."], "types": ["..."]}}
     Rules:
     - "corrected": the learner's text with only the real mistakes fixed (grammar, word order, endings, gender, case,
       spelling, a wrong word). Keep their meaning, their words and their tone wherever they work. Do not rewrite what is
@@ -14014,6 +15100,8 @@ def _(
     - "natural_id": the meaning of "natural" in Indonesian. {id_style}
     - "why": one entry per fix that says why, in short plain English (at most 15 words, no grammar terms a learner would
       not know), naming the words. Example: "The verb comes second: 'Dann gehe ich', not 'Dann ich gehe'." Empty when
+      nothing is wrong.
+    - "types": one entry per fix, in the order of "why": the kind of mistake, one of {types}, or "other". Empty when
       nothing is wrong."""
 
     LEARN_HELP_WRITE = """A learner wants their character in a roleplay to say something in {lang}. Their draft may be
@@ -14098,7 +15186,7 @@ def _(
         """A learning task failed in a way the reader is told as it is (not as "nothing to practice with")."""
 
 
-    class Learner(GameMixin):
+    class Learner(GameMixin, ReaderMixin):
         """The trilingual learning pack: the reader is Indonesian and learns German and English from the story.
         On request: corrections of the player's foreign lines, help writing a line, one sentence for every subject, a
         translation challenge from the story, a short daily session, and skill points. In the background (newest replies of
@@ -14492,8 +15580,11 @@ def _(
                     raise GateStop()
                 return got
 
+            kinds = []
+
             def usable(got, _ctx):  # the gate: a correction in the answer (_correction: its shape, quote marks unquoted)
                 data = self._correction(lang, original, got)
+                kinds[:] = self.grammar_types(lang, got) if data and not data["ok"] else []
                 return GateHit(fail=False, n=0, out=data) if data else "no usable correction"
             data, rec = GATES.run("correction", make, [Gate("correction_json", "correction", usable, counted=False)],
                                   store=self.store, tpl="LEARN_CORRECT", trace={"chat_id": chat_id, "mid": uid})
@@ -14508,7 +15599,7 @@ def _(
                     return None  # deleted, or the id is another message now (a database was loaded)
                 meta = {k: v for k, v in (m.get("meta") or {}).items() if k != "correction_error"}
                 self.store.update_message(uid, meta={**meta, "correction": data})
-            self._correction_signals(chat_id, lang, langs, data, (m.get("meta") or {}).get("inserted") or [])
+            self._correction_signals(chat_id, lang, langs, data, (m.get("meta") or {}).get("inserted") or [], kinds)
             self.skill_add(lang, "write", 2 if data["ok"] else 1, chat_id)
             if not data["ok"]:
                 self.engine.vocab_add(original[:500], data["corrected"], "; ".join(data["why"]), data["natural"], lang, "mistake")
@@ -14529,11 +15620,12 @@ def _(
             self.engine.emit("history", chat_id)
             return data
 
-        def _correction_signals(self, chat_id, lang, langs, data, inserted=()):
+        def _correction_signals(self, chat_id, lang, langs, data, inserted=(), types=()):
             """A correction as signals. The words of the reader's own sentences in each language of the message
             (lang_sentences: inserted text and translations out): 1 for a word the fix kept, 0 for one it changed (at most
             SignalLog.WORDS_MAX a language). And per language (item ""): 1 when the message was right, or when only another
-            language's words changed; else 0. Never raises."""
+            language's words changed; else 0. types: the kinds of mistake (grammar_types), each "g:<lang>:<type>" with 0.
+            Never raises."""
             try:
                 ok = bool(data.get("ok"))
                 kept, per = {}, {}
@@ -14554,6 +15646,8 @@ def _(
                 for code, words in per.items():
                     SIGNALS.add("correction", "", int(ok or bool(changed and code not in changed)), chat_id, code)
                     SIGNALS.add_many("correction", list(words.items())[:SignalLog.WORDS_MAX], 1, chat_id, code)
+                if types:  # the kinds of mistake (grammar types), one wrong use per fix
+                    SIGNALS.add_many("correction", [(f"g:{lang}:{t}", 0) for t in types], 0, chat_id, lang)
             except Exception:
                 pass
 
@@ -14561,7 +15655,33 @@ def _(
             names = " and ".join(Lang.LABEL.get(x, x) for x in langs)
             return LEARN_CORRECT.format(level=self.level(chat_id, lang, c), lang=Lang.LABEL[lang], langs=names, text=text,
                                         tr_rule='always "" (empty).' if lang == "en" else 'the English of "natural".',
-                                        id_style=LEARN_ID_STYLE)
+                                        id_style=LEARN_ID_STYLE,
+                                        types=", ".join(self.GRAMMAR_TYPES.get(lang, self.GRAMMAR_TYPES["en"])))
+
+        # the kinds of mistake a correction names (LEARN_CORRECT "types"), per language; anything else is "other"
+        GRAMMAR_TYPES = {"de": ("article", "case", "word_order", "verb_form", "tense", "preposition", "spelling",
+                                "word_choice"),
+                         "en": ("tense", "article", "preposition", "word_order", "verb_form", "agreement", "spelling",
+                                "word_choice")}
+
+        @classmethod
+        def grammar_types(cls, lang, got, n=8):
+            """The kind of each fix from a correction answer ("types": one per fix), checked against the language's fixed
+            list: "word order" and "Word-Order" are word_order, anything else is "other". [] when there are none."""
+            raw = got.get("types") if isinstance(got, dict) else None
+            if isinstance(raw, str):
+                raw = [raw]
+            if not isinstance(raw, list):
+                return []
+            known = cls.GRAMMAR_TYPES.get(lang, cls.GRAMMAR_TYPES["en"])
+            out = []
+            for x in raw[:n]:
+                if isinstance(x, list):
+                    x = x[0] if x else ""
+                t = re.sub(r"[\s-]+", "_", str(x or "").strip().lower())
+                if t:
+                    out.append(t if t in known else "other")
+            return out
 
         @traced("correction")
         def _check_text(self, chat_id, lang, text, stop=None):
@@ -14823,6 +15943,11 @@ def _(
                 elif self._rarity_due():  # game mode: old word cards get a rarity, a batch at a time
                     with LLM_CLIENT.lane(LLM.BACKGROUND):
                         self.fill_rarity(stop=e.bg_cancel)
+                else:
+                    quiz = self._next_quiz()  # game mode: the comprehension quiz after a German reply (every 4 at most)
+                    if quiz and not e.busy:
+                        with LLM_CLIENT.lane(LLM.BACKGROUND):
+                            self.quiz_make(*quiz, stop=e.bg_cancel)
             finally:
                 e.end_bg()
 
@@ -15010,6 +16135,7 @@ def _(
     LLM,
     LLM_CLIENT,
     Lang,
+    PROFILE,
     Reader,
     SIGNALS,
     TXT,
@@ -15030,7 +16156,7 @@ def _(
     {scene}
     Phrases the player knows from the game (id: phrase = meaning):
     {kit}
-    {avoid}
+    {avoid}{focus}
     Return ONLY JSON: {{"quests": [{{"title": "...", "goal": "...", "hint_chunks": ["id"], "check": "...", "reward": "..."}}]}}
     with three quests, the best one first. Rules for each:
     - "title": at most 5 English words, playful, like "Order a coffee" or "Ask her name".
@@ -15679,6 +16805,7 @@ def _(
                 self._builder_judge(chat_id, uid, typed, inserted)
             self._count_chunks(lang, typed)
             self._played_today(chat_id)
+            self._chip_judge(chat_id, uid, typed, inserted, lang)
             with self.store.lock:
                 q = self._quests(chat_id)
                 q["turns"] += 1
@@ -15690,16 +16817,50 @@ def _(
 
         @staticmethod
         def _model_active(q):
-            """The active quests the model made and judges (not the English builder quests)."""
+            """The active quests the model made and judges (not the English builder quests, not the comprehension quests
+            judged here)."""
+            return [x for x in q["active"] if x.get("kind") not in ("builder", "pick")]
+
+        @staticmethod
+        def _story_active(q):
+            """The active quests of the story's language (a model quest or a comprehension quest)."""
             return [x for x in q["active"] if x.get("kind") != "builder"]
 
         def _offer_due(self, q):
-            return not self._model_active(q) and len(q["active"]) < self.MAX_QUESTS and q["turns"] >= self.QUEST_TURNS \
+            return not self._story_active(q) and len(q["active"]) < self.MAX_QUESTS and q["turns"] >= self.QUEST_TURNS \
                 and time.time() >= float(q.get("next_at") or 0)
 
         def _offer_en_due(self, q):
             return not any(x.get("lang") == "en" for x in q["active"]) and len(q["active"]) < self.MAX_QUESTS \
                 and q["turns_en"] >= self.QUEST_TURNS
+
+        def _chip_fixed(self, ch):
+            """The fixed parts of a phrase of the kit, normalised ("Ich hätte gern ___." -> ["ich hätte gern"])."""
+            return [self.norm(x).strip(" .,!?;:") for x in ch["text"].split("___") if self.norm(x).strip(" .,!?;:")]
+
+        def _chip_used(self, typed, inserted, ch):
+            """The message uses this phrase as a chip: an inserted part is one of its fixed parts and is in the message."""
+            low = self.norm(typed)
+            fixed = self._chip_fixed(ch)
+            for ins in inserted or ():
+                n = self.norm(str(ins or "")).strip(" .,!?;:")
+                if n and n in low and (n in fixed or n == " ".join(fixed)):
+                    return True
+            return False
+
+        def _chip_judge(self, chat_id, uid, typed, inserted, lang):
+            """An "Answer with a phrase" quest (A0/A1) is done when the message uses one of its phrases as a chip: judged
+            here, no model call. The quests done."""
+            if not inserted:
+                return []
+            kit = {ch["id"]: ch for ch in GAME_CHUNKS.get(lang, [])}
+            done = []
+            for quest in [x for x in self._quests(chat_id)["active"] if x.get("form") == "phrase"]:
+                ch = next((kit[h] for h in quest.get("hint_chunks") or [] if h in kit
+                           and self._chip_used(typed, inserted, kit[h])), None)
+                if ch and self._quest_done(chat_id, quest["id"], f"You used {ch['text']} in the scene!", uid):
+                    done.append(quest["id"])
+            return done
 
         def _game_quietly(self, chat_id, uid, delay=0.3):
             """Quests after the reply, in the background slot like corrections: a new turn cancels it (it runs again
@@ -15779,7 +16940,7 @@ def _(
             "kind", "at"}], "next_at", "turns", "turns_en", "recent_en": [pattern ids]}. A quest has "lang" and "kind"
             ("story": the model's, judged by the model; "builder": an English sentence pattern, judged without it)."""
             q = self._quests(chat_id)
-            return {**q, "done": list(reversed(q["done"]))[:10]}
+            return {**q, "active": [self.public_quest(x) for x in q["active"]], "done": list(reversed(q["done"]))[:10]}
 
         @staticmethod
         def _clean(text, n):
@@ -15834,7 +16995,7 @@ def _(
             rb = Reader.order(band)
             q = self._quests(chat_id)
             seen = [f"{x.get('title', '')} {x.get('goal', '')}" for x in q["active"] + q["done"][-self.RECENT:]
-                    + q["recent"][-self.RECENT:] if x.get("kind") != "builder"]
+                    + q["recent"][-self.RECENT:] if x.get("kind") not in ("builder", "pick")]
             gctx = {"seen": seen, "scene": scene, "names": names, "similar": self._similar, "fit": self._scene_fit}
             best, best_score = None, None
             for cand in cands:
@@ -15896,41 +17057,53 @@ def _(
             if not lang:
                 raise self.Error("This story has no language to learn (Style: target language).")
             q = self._quests(chat_id)
-            if len(q["active"]) >= self.MAX_QUESTS or (auto and self._model_active(q)):
+            if len(q["active"]) >= self.MAX_QUESTS or (auto and self._story_active(q)):
                 if auto:
                     return None
                 raise self.Error("Two quests are running already. Finish or skip one first.")
-            fields = self._quest_make(chat_id, c, lang, stop, LLM.BACKGROUND if auto else LLM.ASKED)
-            if not fields:
-                return None
-            quest = {"id": "q" + secrets.token_hex(4), "lang": lang, "kind": "story", **fields,
-                     "xp": self.QUEST_XP, "created": round(time.time(), 1), "turn": chat.get("head_id"), "done_at": None}
+            # the planner: the form (comprehension at A0/A1 when the story has a line to ask about), the items it builds on
+            band = self.reader(lang)["band"]
+            plan = self._plan_german(chat_id, lang, band)
+            quest = self._pick_quest(chat_id, lang, plan, chat.get("head_id")) if plan["form"] in ("pick", "listen") \
+                else None
+            if not quest:
+                focus, reason = self._plan_focus(chat_id, lang, band)
+                fields = self._quest_make(chat_id, c, lang, stop, LLM.BACKGROUND if auto else LLM.ASKED, focus=focus)
+                if not fields:
+                    return None
+                quest = {"id": "q" + secrets.token_hex(4), "lang": lang, "kind": "story",
+                         "form": "write" if self.free_writing(lang, band) else "phrase", **fields,
+                         "xp": self.QUEST_XP, "created": round(time.time(), 1), "turn": chat.get("head_id"), "done_at": None}
+                quest["reason"] = self._quest_reason(quest, reason)
             with self.store.lock:  # read again: a quest may have started meanwhile
                 q = self._quests(chat_id)
-                if len(q["active"]) >= self.MAX_QUESTS or (auto and self._model_active(q)):
+                if len(q["active"]) >= self.MAX_QUESTS or (auto and self._story_active(q)):
                     return None
                 q["active"].append(quest)
                 q["turns"], q["next_at"] = 0, None
                 self._save_quests(chat_id, q)
+            quest = self.public_quest(quest)
             self._event(chat_id, {"type": "quest_new", "quest": quest})
             return quest
 
-        def _quest_make(self, chat_id, c, lang, stop, lane, info=None):
+        def _quest_make(self, chat_id, c, lang, stop, lane, info=None, focus=""):
             """A quest's fields for the current scene at the reader's band, not stored: the model offers three (one
             request in `lane`), the best that passes the checks is taken, else a quest made from a phrase of the kit
             (gate quest_template). None when cancelled or when no phrase fits either. info (a dict) gets "candidates" (how
-            many the model gave), "picked" (one of them passed) and "template"."""
+            many the model gave), "picked" (one of them passed) and "template". focus: the planner's line (what to build
+            the quests around), or ""."""
             q = self._quests(chat_id)
             label = Lang.LABEL.get(lang, lang)
             rd = self.reader(lang)
             kit = self.chunks(chat_id, 12)
             scene = self._last_reply(chat_id)[-1500:]
             recent = [x.get("title") for x in q["active"] + q["done"][-self.RECENT:] + q["recent"][-self.RECENT:]
-                      if x.get("title") and x.get("kind") != "builder"]
+                      if x.get("title") and x.get("kind") not in ("builder", "pick")]
             avoid = ("Not one of these (the player had them lately): " + "; ".join(dict.fromkeys(recent)) + "\n") \
                 if recent else ""
             prompt = GAME_QUEST.format(lang=label, band=rd["band"], size=self.QUEST_SIZE.get(rd["band"], "a few sentences"),
                                        scene=scene or "(the story is just starting)", avoid=avoid,
+                                       focus=(focus.strip() + "\n") if focus and focus.strip() else "",
                                        kit="\n".join(f"{ch['id']}: {ch['text']} = {ch['en']}" for ch in kit) or "-")
             info = info if isinstance(info, dict) else {}
 
@@ -15959,20 +17132,16 @@ def _(
 
         def _pattern_pick(self, recent=()):
             """A sentence pattern for a builder quest at the reader's English band (the lowest band's below it), one band
-            above as a stretch 30% of the time, not one of the last five."""
+            above as a stretch 30% of the time, not one of the last five. The planner (_plan_pattern) picks inside the
+            band: weak or due patterns 70% of the time, else ones not tried yet."""
             pats = GAME_PATTERNS.get("en") or []
+            if not pats:
+                return None
             bands = sorted({p["band"] for p in pats}, key=Reader.order)
             rb = Reader.order(self.reader("en")["band"])
             base = max([b for b in bands if Reader.order(b) <= rb], key=Reader.order, default=bands[0])
             up = [b for b in bands if Reader.order(b) > Reader.order(base)]
-            use = up[0] if up and self._rng.random() < self.STRETCH else base
-            recent = set(recent or ())
-            for pool in ([p for p in pats if p["band"] == use and p["id"] not in recent],
-                         [p for p in pats if p["band"] == base and p["id"] not in recent],
-                         [p for p in pats if p["id"] not in recent], pats):
-                if pool:
-                    return self._rng.choice(pool)
-            return None
+            return self._plan_pattern(pats, base, up, recent)
 
         def builder_new(self, chat_id, auto=False):
             """An English builder quest (the English track; no model call): write one English sentence with a pattern of
@@ -15995,13 +17164,19 @@ def _(
                     if auto:
                         return None
                     raise self.Error("Two quests are running already. Finish or skip one first.")
-                pat = self._pattern_pick(q["recent_en"])
+                tl = self._plan_tl()
+                tl.chat, tl.last = chat_id, None
+                try:
+                    pat = self._pattern_pick(q["recent_en"])
+                finally:
+                    tl.chat = None
                 if not pat:
                     return None
                 quest = {"id": "q" + secrets.token_hex(4), "lang": "en", "kind": "builder", "pattern": pat["id"],
                          "band": pat["band"], "title": pat["title"], "goal": pat["goal"], "example": pat["example"],
                          "hint_chunks": [], "check": pat["goal"], "reward": "", "xp": self.QUEST_XP,
-                         "created": round(time.time(), 1), "turn": chat.get("head_id"), "done_at": None}
+                         "created": round(time.time(), 1), "turn": chat.get("head_id"), "done_at": None,
+                         "form": "speak" if "speak_en" in self.goals() else "write", "reason": self._pattern_reason(pat)}
                 q["active"].append(quest)
                 q["turns_en"] = 0
                 q["recent_en"] = (q["recent_en"] + [pat["id"]])[-self.PATTERN_RECENT:]
@@ -16344,13 +17519,18 @@ def _(
                 n = 0
             SIGNALS.add_many("quest_giveup" if n >= self.GIVEUP_TURNS else "quest_skip", self._quest_items(quest), 1,
                              chat_id, quest.get("lang") or "")
+            self._plan_outcome(chat_id, quest.get("lang") or self._game_lang(chat_id),
+                               "giveup" if n >= self.GIVEUP_TURNS else "skip")
             return self.quests(chat_id)
 
         GIVEUP_TURNS = 2  # a Skip after this many of the reader's turns with the quest is giving it up
 
         @staticmethod
         def _quest_items(quest):
-            """A quest's signal items: its pattern (an English builder quest) or its phrases (chunks), else ""."""
+            """A quest's signal items: its pattern (an English builder quest) or its phrases (chunks), else "" (a
+            comprehension quest: its words are graded by quest_answer)."""
+            if quest.get("kind") == "pick":
+                return [""]
             if quest.get("pattern"):
                 return [f"p:{quest['pattern']}"]
             return [f"c:{x}" for x in quest.get("hint_chunks") or [] if isinstance(x, str) and x][:10] or [""]
@@ -16362,6 +17542,7 @@ def _(
             quest = self._drop_quest(chat_id, qid, "bad")
             self._gate("quest_bad")
             SIGNALS.add_many("quest_bad", self._quest_items(quest), 1, chat_id, quest.get("lang") or "")
+            self._plan_outcome(chat_id, quest.get("lang") or self._game_lang(chat_id), "bad")
             self._remember_bad("quest", f"{quest.get('title', '')}: {quest.get('goal', '')}")
             if quest.get("kind") == "builder":
                 return {"quests": self.quests(chat_id), "quest": self.builder_new(chat_id)}
@@ -16449,6 +17630,7 @@ def _(
                                         f"now, naturally: {quest['reward']}", after=uid)
             self._gain(chat_id, quest.get("lang") or self._game_lang(chat_id),
                        float(quest.get("xp") or self.QUEST_XP) if xp is None else float(xp), "quest")
+            self._plan_outcome(chat_id, quest.get("lang") or self._game_lang(chat_id), "done")
             self._event(chat_id, {"type": "quest_done", "quest": quest, "why": why})
             SIGNALS.add_many("quest_done", self._quest_items(quest), 1, chat_id, quest.get("lang") or "")
             self._badge(chat_id, "first_quest")
@@ -16875,7 +18057,9 @@ def _(
             if most and sum(1 for s in TXT.sentences(text) if len(Freq.tokens(s)) > most) > (1 if high else 0):
                 why.append(f"sentences of at most {most - self.BOSS_SLACK} words")
             top = self.BOSS_TOP.get(step)
-            if top and Freq.coverage(text, lang, top, skip=names, known=Reader.known(lang, step)) < self.BOSS_COVER:
+            mine, unknown = PROFILE.known(lang, step)  # the reader's own evidence first, then the band's list
+            if top and Freq.coverage(text, lang, top, skip=names, known=Reader.known(lang, step) | mine,
+                                     unknown=unknown) < self.BOSS_COVER:
                 why.append("only the most common everyday words")
             if high and len(self._patterns_used(text)) < self.BOSS_STRUCTS_NEED:
                 why.append("at least two of these structures: " + ", ".join(p["title"] for p in structs or
@@ -17131,7 +18315,7 @@ def _(
                 keep = sorted(done, key=lambda k: done[k].get("at") or 0)[-3:]
                 self.store.meta_set("learn_boss_done", {k: done[k] for k in keep})
 
-        def boss_check(self, boss_id, answers, reply="", chat_id=None, stop=None):
+        def boss_check(self, boss_id, answers, reply="", chat_id=None, stop=None, inserted=()):
             """Score a boss: the questions here (70 points), the reply through the correction (30: right 30, an attempt
             in the language 25, anything else 5), so three right answers pass, and two with an attempt at a reply. An
             English boss's reply asks for a structure (reply_pattern, _pattern_hit): used and right 30, used 25, English
@@ -17163,6 +18347,8 @@ def _(
                 if self.dead or stop.is_set():
                     return None
                 in_lang = self.own_words(reply, lang) > 0
+                if not in_lang and not pid and not self.free_writing(lang, b.get("band") or self.reader(lang)["band"]):
+                    in_lang = self._short_attempt(reply, lang, inserted)  # A0/A1: a phrase chip or a short phrase
                 ok = bool(fix and fix["ok"])
                 if pid:  # the English boss asked for a structure: used and right 30, used 25, English 20, else 5
                     # the builder judge's gates: typos fixed, a real sentence, not the example or a line of the voicemail
@@ -17207,6 +18393,17 @@ def _(
                                           "next_before": before["next_band"], "chat_id": cid, "disputed": [],
                                           "at": round(time.time(), 3)})
             return res
+
+        def _short_attempt(self, reply, lang, inserted=()):
+            """A beginner's reply to a boss that is a full attempt: it uses a phrase of the kit (typed or as a chip), or it
+            is a short phrase (4 words at most) with a word of the language."""
+            if any(self._chip_used(reply, inserted, ch) for ch in GAME_CHUNKS.get(lang, [])):
+                return True
+            low = self.norm(reply)
+            if any(rx.search(low) for _, rx in self._chunk_patterns(lang)):
+                return True
+            words = TXT.words(reply)
+            return 1 <= len(words) <= 4 and (TXT.lang_of(reply) == lang or any(Freq.word_lang(w) == lang for w in words))
 
         def boss_dispute(self, boss_id, qi, chat_id=None):
             """The reader says an answer marked wrong is right ("This answer is right"): it counts as right (once per
@@ -17458,8 +18655,8 @@ def _(
             ...}, "badges", "daily": {"done_today", "due"}, "collection": {"total", "mastered"}, "quality": {gate: count}
             (what the quality gates caught), "bad": [{"kind", "text", "at"}] (what the reader marked bad, the last 20),
             "readers": {lang: reader}, "bosses": {lang: boss status}, "en_on": the English track, "quality_test": the last
-            quality test or None, "misses": pattern_misses() (sentences the builder patterns missed)}. "reader" and "boss"
-            are the story language's."""
+            quality test or None, "misses": pattern_misses() (sentences the builder patterns missed), "plan": the reader's
+            goals, tiredness and quiz switch (plan_state)}. "reader" and "boss" are the story language's."""
             chat = self.store.chat(chat_id) if chat_id else None
             c = self.prompt.ctx(chat_id) if chat else None
             on = bool(c) and Reader.game_on(c)
@@ -17476,7 +18673,8 @@ def _(
                     "daily": {"done_today": self._daily_done_today(), "due": due},
                     "collection": {"total": col["total"], "mastered": col["mastered"]}, "quality": self.quality(),
                     "bad": [x for x in self.store.meta_get("learn_bad") or [] if isinstance(x, dict)][-self.BAD_KEEP:],
-                    "quality_test": self.quality_test_state(), "misses": self.pattern_misses()}
+                    "quality_test": self.quality_test_state(), "misses": self.pattern_misses(),
+                    "plan": self.plan_state(chat_id if chat else None)}
 
     return (GameMixin,)
 
@@ -17901,6 +19099,9 @@ def _():
         // game mode: its panel for the open chat, the word collection and its filter, the daily five, the boss, and per
         // chat the text inserted into the draft (phrase chips, writing help): it goes with the message as not typed
         game: null, coll: null, collF: "all", collN: 120, daily: null, boss: null, bossOpen: false, ins: new Map(),
+        // the reader: the comprehension quest being judged (its id), replies whose quick question is being answered
+        // (root -> when), the Me view and its request
+        pickWait: null, quizWait: new Map(), me: null, meWait: 0,
         // the trace (Debug tab) and the "Why?" view of replies (id -> {open, wait, error, lines, requests, n})
         trace: null, traceKind: "", traceWait: false, why: new Map(), sigWait: 0, sigText: "" };
       const rootActive = () => el.getRootNode().activeElement || document.activeElement;
@@ -18502,7 +19703,38 @@ def _():
           ${it.partial ? `<div class="qr-partial">${icon("warn")}Reply cut off. <button class="qr-btn qr-sm" data-act="continue" data-id="${it.id}">Continue</button></div>` : ""}
           ${it.error ? `<div class="qr-error">${esc(it.error)}</div>` : ""}
           ${flags ? `<div class="qr-flags">${flags}<button class="qr-btn qr-sm" data-act="reroll" data-id="${it.id}">${icon("refresh")}Regenerate</button></div>` : ""}
-          ${facts}${choices}${statsLine(it.stats)}${actionsBar(it)}${whyHTML(it)}</div>`;
+          ${facts}${choices}${quizHTML(it)}${statsLine(it.stats)}${actionsBar(it)}${whyHTML(it)}</div>`;
+      }
+      // ---- the quick question under a German reply (game mode): optional, put away with one click, never a modal ----
+      function quizHTML(it) {
+        const z = it.quiz;
+        if (!z || typeof z !== "object" || !storyChat() || it.ooc) return "";
+        const opts = Array.isArray(z.options) ? z.options.map(String) : [];
+        if (!opts.length) return "";
+        const picked = z.picked == null ? null : Number(z.picked), done = picked != null, ans = Number(z.answer);
+        const wait = !done && state.quizWait.has(it.root);
+        const opt = (o, i) => {
+          const cls = done ? (i === ans ? " ok" : i === picked ? " miss" : "") : "";
+          return `<button type="button" class="qr-btn qr-sm qr-quiz-o${cls}" data-act="quiz-pick" data-root="${it.root}" data-i="${i}" lang="en"
+            ${done ? `aria-disabled="true" aria-pressed="${i === picked}"` : wait ? 'aria-disabled="true"' : ""}>${esc(o)}${done && i === ans ? '<span class="qr-sr"> (the answer)</span>' : ""}</button>`;
+        };
+        const res = !done ? (wait ? '<div class="qr-quiz-res qr-muted" role="status">Checking…</div>' : "")
+          : `<div class="qr-quiz-res" role="status">${z.right ? `${icon("check")}<b>Right!</b>` : `<b>Not this time.</b> <span>The answer: ${esc(opts[ans] ?? "")}</span>`}
+            ${z.quote ? `<div class="qr-quiz-quote"><span lang="de">${esc(z.quote)}</span>${z.quote_en ? ` <span class="qr-muted">(${esc(z.quote_en)})</span>` : ""}</div>` : ""}</div>`;
+        return `<div class="qr-quiz" role="group" aria-label="Quick question about this reply" data-quiz="${it.root}">
+          <div class="qr-quiz-h">${icon("help")}<b>Quick question</b><span class="qr-muted">optional</span>
+            <button type="button" class="qr-icon qr-xs" data-act="quiz-dismiss" data-root="${it.root}" title="Put the question away" aria-label="Put the quick question away">${icon("x")}</button></div>
+          <p class="qr-quiz-q" lang="en">${esc(z.q || "")}</p>
+          <div class="qr-quiz-opts">${opts.map(opt).join("")}</div>${res}</div>`;
+      }
+      // a reply's quick question changed here (answered, put away): its item is a new object, so it is drawn again
+      function quizPatch(root, quiz) {
+        const items = hist.items || [], i = items.findIndex((x) => x.kind === "bot" && x.root === root);
+        if (i < 0) return;
+        const it = { ...items[i] };
+        if (quiz) it.quiz = quiz; else delete it.quiz;
+        items[i] = it;
+        renderHistory();
       }
       // ---- "Why?": what the model did for a reply (its trace), in plain words; the raw records in a details block ----
       function whyHTML(it) {
@@ -18555,6 +19787,9 @@ def _():
         // a cloze gap being typed in keeps its focus when its reply is redrawn
         const fa = rootActive(), czKey = fa && fa.classList && fa.classList.contains("cz") && list.contains(fa) ? fa.dataset.k : null;
         const czPos = czKey ? fa.selectionStart : 0;
+        // a quick question's control keeps the focus through a redraw (its twin; the reply's Why? once it is gone)
+        const qf = fa && fa.dataset && list.contains(fa) && /^quiz-/.test(fa.dataset.act || "") ? fa : null;
+        const qsel = qf ? `[data-act="${qf.dataset.act}"][data-root="${CSS.escape(qf.dataset.root || "")}"]${qf.dataset.i != null ? `[data-i="${CSS.escape(qf.dataset.i)}"]` : ""}` : "";
         for (const it of items) {
           const key = keyOf(it);
           keep.add(key);
@@ -18562,7 +19797,7 @@ def _():
           let js = sigOf.get(it);
           if (js === undefined) { js = JSON.stringify(it); sigOf.set(it, js); }
           const sig = js + (state.learn ? "L" : "") + (state.avSig || "") + (it.root === state.lastBot ? "Z" : "")
-            + (state.trOpen.has(it.root) ? "T" : "") + state.lsig + whySig(it);
+            + (state.trOpen.has(it.root) ? "T" : "") + state.lsig + whySig(it) + (state.quizWait.has(it.root) ? "Q" : "");
           let node = els.get(key);
           if (!node || node._sig !== sig) {
             const tmp = document.createElement("div");
@@ -18585,6 +19820,10 @@ def _():
         if (czKey) {
           const n = [...list.querySelectorAll("input.cz")].find((x) => x.dataset.k === czKey);
           if (n && n !== fa) { n.focus(); try { n.setSelectionRange(czPos, czPos); } catch (e) { /* not a text field */ } }
+        }
+        if (qf && !qf.isConnected) {
+          const n = list.querySelector(qsel) || list.querySelector(`.qr-msg[data-root="${CSS.escape(qf.dataset.root || "")}"] [data-act="why"]`);
+          if (n) n.focus({ preventScroll: true });
         }
         syncBusyBtns();
         reanchorCard();
@@ -19775,6 +21014,25 @@ def _():
         return `<span class="qr-badge qr-qlang" aria-hidden="true">${l.toUpperCase()}</span><span class="qr-sr">${esc(LANG_NAMES[l] || l)} quest: </span>`; };
       const exampleHTML = (q, where) => (q && q.kind === "builder" && q.example ? `<details class="qr-qex" data-key="qex-${where}-${esc(q.id)}" ${state.open.has(`qex-${where}-${q.id}`) ? "open" : ""}>
         <summary>Show example</summary><div class="qr-qex-t" lang="en">${esc(q.example)}</div></details>` : "");
+      // the planner's reason for a quest (one plain line), and what its form asks for
+      const questWhy = (q) => (q && q.reason ? `<div class="qr-quest-why"><span class="qr-quest-why-k">Why this quest?</span> ${esc(q.reason)}</div>` : "");
+      const FORM_NOTE = { phrase: "Answer with a phrase: a phrase chip counts.", speak: "Say it out loud first, then write it." };
+      const formNote = (q) => (q && FORM_NOTE[q.form] ? `<div class="qr-quest-form">${esc(FORM_NOTE[q.form])}</div>` : "");
+      const activeQuest = (qid) => ((state.game && state.game.quests && state.game.quests.active) || []).find((x) => x.id === qid);
+      // a comprehension quest (Pick the meaning, Listen and pick): the line (or a Listen button, the line folded away) and
+      // three meanings to pick from, judged without the model
+      function pickHTML(q, where) {
+        if (!q || q.kind !== "pick") return "";
+        const opts = Array.isArray(q.options) ? q.options.map(String) : [], lang = qLangOf(q), wait = state.pickWait === q.id;
+        const key = `qline-${where}-${q.id}`;
+        const line = q.form === "listen"
+          ? `<div class="qr-row qr-wrap qr-pick-l"><button type="button" class="qr-btn qr-sm" data-act="quest-listen" data-qid="${esc(q.id)}" aria-label="Listen to the line">${icon("volume")}Listen</button>
+            <details class="qr-pick-show" data-key="${esc(key)}" ${state.open.has(key) ? "open" : ""}><summary>Show the line</summary><div class="qr-pick-line" lang="${lang}">${esc(q.phrase || "")}</div></details></div>`
+          : `<div class="qr-pick-line" lang="${lang}">${esc(q.phrase || "")}</div>`;
+        return `<div class="qr-pick">${line}<div class="qr-pick-opts" role="group" aria-label="What does it mean?">${opts.map((o, i) =>
+          `<button type="button" class="qr-btn qr-sm qr-pick-o" data-act="quest-pick" data-qid="${esc(q.id)}" data-i="${i}" lang="en" ${wait ? 'aria-disabled="true"' : ""}>${esc(o)}</button>`).join("")}</div>
+          ${wait ? '<div class="qr-muted" role="status">Checking…</div>' : ""}</div>`;
+      }
       function renderQuest() {
         const box = $(".qr-quest");
         const qs = gameOn() ? ((state.game.quests || {}).active || []) : [];
@@ -19786,7 +21044,7 @@ def _():
           <button type="button" class="qr-icon qr-xs qr-quest-tog" data-act="quest-min" aria-expanded="${!min}" title="${min ? "Show the quest" : "Hide the quest details"}" aria-label="${min ? "Show the quest" : "Hide the quest details"}">${icon("down")}</button></div>`;
         box.innerHTML = head + (min ? "" : qs.map((q, i) => {
           const hints = (q.hint_chunks || []).map(chunkBy).filter(Boolean);
-          return `<div class="qr-quest-row">${i ? `<b class="qr-quest-t2">${qLangBadge(q)}${esc(q.title)}</b>` : ""}<div class="qr-quest-goal">${esc(q.goal)}</div>${exampleHTML(q, "s")}
+          return `<div class="qr-quest-row">${i ? `<b class="qr-quest-t2">${qLangBadge(q)}${esc(q.title)}</b>` : ""}<div class="qr-quest-goal">${esc(q.goal)}</div>${questWhy(q)}${formNote(q)}${pickHTML(q, "s")}${exampleHTML(q, "s")}
             ${hints.length ? `<div class="qr-quest-hints" role="group" aria-label="Phrases for this quest">${hints.map(chunkChip).join("")}</div>` : ""}
             <div class="qr-quest-acts">${questClaimBtn(q)}${questBadBtn(q)}</div></div>`;
         }).join(""));
@@ -19826,6 +21084,7 @@ def _():
           case "level_up": cheer("qr-cheer-level", `Level up! ${L ? `${L} ` : ""}${ev.band || ""}`.trim(), BAND_NAMES[ev.band] ? `${BAND_NAMES[ev.band]} now. The story's ${L || "language"} grows with you.` : "", "trophy", true); break;
           case "quest_done": cheer("qr-cheer-quest", `Quest done: ${q.title || ""}`, ev.why || "Nice one.", "flag"); break;
           case "quest_new": cheer("qr-cheer-new", `New quest: ${q.title || ""}`, q.goal || "", "target"); break;
+          case "quest_missed": cheer("qr-cheer-fix", "Not this time", q.why || "", "flag"); break;  // a comprehension quest: the meaning, nothing lost
           case "quest_fix":  // the correction looked at a builder quest's sentence (unchecked: the XP float says enough)
             if (ev.right && ev.checked) cheer("qr-cheer-quest", "And it's right!", `${q.title || ""} ✓`, "check");
             else if (!ev.right && ev.fix) cheer("qr-cheer-fix", `Almost! ${q.title || ""}`.trim(), String(ev.fix).replace(/^Almost! /, ""), "flag");
@@ -19889,8 +21148,13 @@ def _():
         else if (b.full && b.next_band) body = `<span class="qr-muted">Bar full. The boss is back ${esc(when || "soon")}.</span>`;
         else if (!b.next_band && !r.next_band) body = `<span class="qr-muted">Top level. The next practice voicemail comes ${esc(when || "soon")}.</span>`;
         else body = `<span class="qr-muted">Fill the bar to meet the boss for ${esc(b.next_band || r.next_band || "")}.</span>`;
-        return `<div class="qr-gboss" data-lang="${lang}"><div class="qr-gboss-l">${icon("phone")}${body}${b.ready ? '<span class="qr-badge qr-ready">Ready</span>' : ""}</div>${b.ready ? start : ""}</div>`;
+        // a long session or many misses lately: a friendly line (it never blocks anything), on the first card only
+        const tired = lang === gameLangs(state.game || {})[0] ? String(planOf(state.game).tired_line || "") : "";
+        return `<div class="qr-gboss" data-lang="${lang}"><div class="qr-gboss-l">${icon("phone")}${body}${b.ready ? '<span class="qr-badge qr-ready">Ready</span>' : ""}</div>${b.ready ? start : ""}
+          ${tired ? `<div class="qr-tired">${icon("clock")}<span>${esc(tired)}</span></div>` : ""}</div>`;
       }
+      // the planner's state in the game panel: goals, tiredness, the quick question switch
+      const planOf = (g) => (g && g.plan && typeof g.plan === "object" ? g.plan : {});
       function readerCardHTML(g, lang) {
         const r = readerOf(g, lang), b = bossOf(g, lang), L = LANG_NAMES[lang] || "German", p = pct(r.progress), band = r.band || "A0";
         const val = Number(r.value) || 0;
@@ -19936,6 +21200,10 @@ def _():
         builder_typo_fixed: ["small typo in a quest word forgiven", "small typos in quest words forgiven"],
         builder_claim_ok: ["quest the check missed, found when you asked", "quests the check missed, found when you asked"],
         builder_claim_no: ["quest check you asked for, not found yet", "quest checks you asked for, not found yet"],
+        quiz_shape: ["quick question in a broken form dropped", "quick questions in a broken form dropped"],
+        quiz_quote: ["quick question without a line from the reply dropped", "quick questions without a line from the reply dropped"],
+        quiz_options: ["quick question with repeated options dropped", "quick questions with repeated options dropped"],
+        quiz_match: ["quick question whose answer did not fit the line dropped", "quick questions whose answer did not fit the line dropped"],
       };
       function gateText(k, n, L) {
         const lab = GATE_TEXT[k] || [String(k).replace(/_/g, " "), String(k).replace(/_/g, " ")];
@@ -20010,7 +21278,7 @@ def _():
           const hints = (q.hint_chunks || []).map(chunkBy).filter(Boolean);
           return `<div class="qr-gquest" data-lang="${qLangOf(q)}"><div class="qr-gquest-top">${icon("flag")}${qLangBadge(q)}<b>${esc(q.title)}</b>
               ${questClaimBtn(q)}<button type="button" class="qr-btn qr-sm" data-act="quest-skip" data-qid="${esc(q.id)}" aria-label="Skip the quest ${esc(q.title)}">Skip</button>${questBadBtn(q)}</div>
-            <div class="qr-gquest-goal">${esc(q.goal)}</div>${exampleHTML(q, "p")}${hints.length ? `<div class="qr-quest-hints" role="group" aria-label="Phrases for this quest">${hints.map(chunkChip).join("")}</div>` : ""}</div>`;
+            <div class="qr-gquest-goal">${esc(q.goal)}</div>${questWhy(q)}${formNote(q)}${pickHTML(q, "p")}${exampleHTML(q, "p")}${hints.length ? `<div class="qr-quest-hints" role="group" aria-label="Phrases for this quest">${hints.map(chunkChip).join("")}</div>` : ""}</div>`;
         }).join("");
         const full = act.length >= 2, langs = gameLangs(g), enBusy = act.some((q) => q.lang === "en");
         const newBtn = (lang) => {
@@ -20092,12 +21360,49 @@ def _():
         }
         return `<div class="qr-gcard qr-rebuild" data-lang="${lang}"><div class="qr-gsec-h">${icon("swap")}<b>Rebuild</b><span class="qr-muted">${esc(CARD_NAMES[lang] || L)}</span></div>${pick}${body}</div>`;
       }
+      // ---- the reader: the quick question switch, goals and the Me view ----
+      const quizOn = (g) => !!planOf(g).quiz_on;
+      const quizRowHTML = (g) => (g.lang === "en" ? "" : `<div class="qr-en-row qr-quiz-row"><span class="qr-en-l"><b>Quick questions</b><span class="qr-muted">Now and then a small question about a German reply. Optional; right the first time gives a little XP.</span></span>
+        <button type="button" class="qr-switch" role="switch" aria-checked="${quizOn(g)}" data-act="quiz-toggle" aria-label="Quick questions after German replies">${quizOn(g) ? "On" : "Off"}</button></div>`);
+      function goalsHTML(g) {
+        const p = planOf(g), opts = Array.isArray(p.goal_options) ? p.goal_options.filter((o) => o && o.id) : [];
+        const mine = Array.isArray(p.goals) ? p.goals.map(String) : [];
+        if (!opts.length) return "";
+        return `<fieldset class="qr-goals"><legend>My goals <span class="qr-muted">(optional, up to two)</span></legend>
+          <div class="qr-row qr-wrap">${opts.map((o) => { const on = mine.includes(o.id), full = !on && mine.length >= 2;
+            return `<button type="button" class="qr-chip${on ? " on" : ""}" data-act="goal" data-goal="${esc(o.id)}" aria-pressed="${on}" ${full ? 'aria-disabled="true" title="Two goals at most. Unpick one first."' : ""}>${on ? icon("check") : ""}${esc(o.label || o.id)}</button>`; }).join("")}</div>
+          <div class="qr-help">Quests lean towards your goals.</div></fieldset>`;
+      }
+      // what the reader knows, from what they did: per language its band, role, what is mastered, strengths, weaknesses
+      function meLangHTML(x) {
+        const list = (k, a) => (Array.isArray(a) && a.length ? `<div class="qr-me-l"><span class="qr-me-k">${k}</span><ul>${a.map((s) => `<li>${esc(s)}</li>`).join("")}</ul></div>` : "");
+        const sup = x.role === "support", good = list("You're good at", x.good_at), prac = list("Worth practising", x.practise);
+        return `<section class="qr-me-lang" data-lang="${esc(x.lang)}" aria-label="${esc(x.label || x.lang)}">
+          <div class="qr-me-h"><b>${esc(x.label || x.lang)}</b>${x.band ? `<span class="qr-badge">${esc(x.band)}</span>${starsHTML(x.stars)}` : ""}</div>
+          <div class="qr-me-role">${esc(x.role_line || "")}</div>
+          ${sup ? "" : `<div class="qr-me-n">${fmtN(Number(x.words_mastered) || 0)} ${Number(x.words_mastered) === 1 ? "word" : "words"} mastered · ${fmtN(Number(x.patterns_mastered) || 0)} ${esc(x.patterns_label || "patterns")} mastered</div>
+            ${good || prac ? `${good}${prac}` : '<div class="qr-muted">Play a little and this fills in.</div>'}`}</section>`;
+      }
+      function meHTML() {
+        const m = state.me;
+        const body = !m ? '<div class="qr-muted">Loading…</div>' : m.error ? `<div class="qr-muted">${esc(m.error)}</div>`
+          : (Array.isArray(m.langs) ? m.langs.filter((x) => x && typeof x === "object") : []).map(meLangHTML).join("");
+        return `<details class="qr-gme" data-key="g-me" ${state.open.has("g-me") ? "open" : ""}><summary>${icon("right", "qr-sum-i")}<b>Me</b><span class="qr-muted">What you know, from what you did</span></summary>
+          <div class="qr-me">${body}</div></details>`;
+      }
+      // the Me view is asked for when it opens (and again each time), or when it shows open without data
+      function wantMe(again = false) {
+        if (!gameOn() || drawer.hidden || state.tab !== "learn" || state.meWait || (state.me && !again)) return;
+        state.meWait = ask("me", "me");
+        clearTimeout(state.meTimer);
+        state.meTimer = setTimeout(() => { if (state.meWait) { state.meWait = 0; if (!state.me) { state.me = { error: "Nothing came back. Close and open it again." }; renderPlay(); } } }, 30000);
+      }
       function playInner() {
         const c = get("chat"), g = state.game && state.game.chat_id === c.id ? state.game : null;
         const h = (on) => `<h4>${icon("gamepad")}Play <span class="qr-play-sw">${gameSwitch(on)}</span></h4>`;
         if (!g) return `${h(false)}<div class="qr-muted">Loading…</div>`;
         if (!g.on) return `${h(false)}<div class="qr-muted">Game mode turns the story into play: German sized to your level, quests, phrases to try, a word collection and a boss that opens each new level. No penalties.</div>`;
-        return `${h(true)}${enTrackHTML(g)}${readersHTML(g)}${questsHTML(g)}${rebuildHTML(g)}${dailyHTML(g)}${collHTML(g)}${badgesHTML(g)}${qualityHTML(g)}`;
+        return `${h(true)}${enTrackHTML(g)}${quizRowHTML(g)}${readersHTML(g)}${meHTML()}${goalsHTML(g)}${questsHTML(g)}${rebuildHTML(g)}${dailyHTML(g)}${collHTML(g)}${badgesHTML(g)}${qualityHTML(g)}`;
       }
       function playHTML() {
         const c = get("chat");
@@ -20106,7 +21411,7 @@ def _():
       // The control that has focus in the drawer, as a selector that finds its twin after a redraw ("" for none).
       function focusKey(n) {
         if (!n || !dbody.contains(n)) return "";
-        if (n.dataset && n.dataset.act) return ["act", "id", "r", "dir", "grade", "kind", "qid", "lang", "i"].filter((k) => n.dataset[k] != null)
+        if (n.dataset && n.dataset.act) return ["act", "id", "r", "dir", "grade", "kind", "qid", "lang", "i", "goal", "root"].filter((k) => n.dataset[k] != null)
           .map((k) => `[data-${k}="${CSS.escape(n.dataset[k])}"]`).join("");
         if (n.tagName === "SUMMARY") {
           const d = n.closest("details[data-key]");
@@ -20134,7 +21439,7 @@ def _():
         refocus(k, box);
       }
       const QT_SWAP = { '[data-act="qt-run"]': '[data-act="qt-stop"]', '[data-act="qt-stop"]': '[data-act="qt-run"]' };
-      function renderGame() { renderQuest(); renderPhrases(); renderPlay(); wantColl(); }
+      function renderGame() { renderQuest(); renderPhrases(); renderPlay(); wantColl(); if (state.open.has("g-me")) wantMe(); }
       // ---- the daily five (the deck's review cards, five a day) ----
       function dailyStart(d) {
         const cards = Array.isArray(d.cards) ? d.cards : [];
@@ -20146,6 +21451,17 @@ def _():
       // its translation: "tr" in "tr_lang" (Indonesian for an English boss); an older boss has only "en"
       const bossTr = (d) => String(d.tr ?? d.en ?? "");
       const bossTrLang = (d) => (d.tr_lang === "id" ? "id" : "en");
+      // German at A0/A1: phrase chips under the boss reply; a phrase is a full answer there
+      function bossChipsHTML(lang) {
+        const g = state.game;
+        if (lang !== "de" || !g || !["A0", "A1"].includes(readerOf(g, "de").band)) return "";
+        const chs = (Array.isArray(g.chunks) ? g.chunks : []).filter((c) => c && c.text).slice(0, 8);
+        if (!chs.length) return "";
+        return `<div class="qr-boss-chips"><div class="qr-help">A phrase counts as a full answer at your level.</div>
+          <div class="qr-row qr-wrap" role="group" aria-label="Phrases for your reply">${chs.map((ch) => {
+            const tip = [ch.en ? `EN: ${ch.en}` : "", ch.id_ ? `ID: ${ch.id_}` : ""].filter(Boolean).join(" · ");
+            return `<button type="button" class="qr-phrase" data-act="boss-chip" data-text="${esc(ch.text)}" title="${esc(tip)}" aria-label="Insert ${esc(ch.text)} into your reply${tip ? ` (${esc(tip)})` : ""}"><span lang="de">${esc(ch.text)}</span></button>`; }).join("")}</div></div>`;
+      }
       function bossHTML() {
         const B = state.boss, d = B.d, lang = d.lang === "en" ? "en" : "de";
         const qs = Array.isArray(d.questions) ? d.questions : [];
@@ -20179,6 +21495,7 @@ def _():
           ${qs.map((q, i) => `<fieldset class="qr-bq"><legend>${i + 1}. ${esc(q.q)}</legend>${(q.options || []).map((o, j) =>
             `<label class="qr-check"><input type="radio" name="qr-bq-${i}" value="${j}"> <span>${esc(o)}</span></label>`).join("")}</fieldset>`).join("")}
           <label class="qr-boss-rl">${esc(d.reply_prompt || "Answer in a few words.")}<textarea class="qr-boss-reply" rows="2" lang="${lang}" aria-label="Your reply"></textarea></label>
+          ${bossChipsHTML(lang)}
           ${d.reply_example ? `<details class="qr-qex qr-boss-ex" data-key="boss-ex"><summary>Show example</summary><div class="qr-qex-t" lang="en">${esc(d.reply_example)}</div></details>` : ""}
           <div class="qr-boss-err qr-muted" role="status"></div>
           <div class="qr-row"><button type="button" class="qr-btn qr-primary" data-act="boss-submit">${icon("send")}Submit</button></div></div>`;
@@ -20597,8 +21914,10 @@ def _():
       listen("toggle", (e) => {
         const d = e.target;
         if (!(d instanceof HTMLDetailsElement) || !d.dataset.key) return;
+        const was = state.open.has(d.dataset.key);  // a redraw makes an open one again: not opened by the reader
         d.open ? state.open.add(d.dataset.key) : state.open.delete(d.dataset.key);
         if (d.dataset.key === "g-coll" && d.open) wantColl();
+        if (d.dataset.key === "g-me" && d.open && !was) wantMe(true);
       }, true);
       $(".qr-file-db").addEventListener("change", (e) => {
         const f = e.target.files?.[0]; e.target.value = "";
@@ -21043,6 +22362,51 @@ def _():
             copyText(ms.map((x) => JSON.stringify(x)).join("\n")).then((ok) => (ok ? toast(`Copied ${fmtN(ms.length)} ${ms.length === 1 ? "line" : "lines"}.`) : toast("Could not copy here. Select the text and press Ctrl+C.", "warn"))); break; }
           case "quest-skip": { const qid = btn.dataset.qid; if (!qid || !guard(`skip-${qid}`, 3000)) break;
             ask("quest_skip", "game", { qid }); break; }
+          // the reader: comprehension quests, the quick question, goals
+          case "quest-listen": { const q = activeQuest(btn.dataset.qid); if (!q || !q.phrase) break;
+            markHeard(String(q.phrase)); speak([{ text: String(q.phrase), lang: qLangOf(q) }]); break; }
+          case "quest-pick": { const qid = btn.dataset.qid, i = Number(btn.dataset.i);
+            if (!qid || !(i >= 0) || state.pickWait || !activeQuest(qid)) break;
+            state.pickWait = qid; state.pickFrom = btn.closest(".qr-quest") ? "s" : "p";
+            ask("quest_answer", "quest_answer", { qid, choice: i });
+            const sel = `${state.pickFrom === "s" ? ".qr-quest" : ".qr-play"} [data-act="quest-pick"][data-qid="${CSS.escape(qid)}"][data-i="${i}"]`;
+            renderGame();
+            { const nb = $(sel); if (nb && rootActive() !== nb) nb.focus({ preventScroll: true }); }
+            clearTimeout(state.pickTimer); state.pickTimer = setTimeout(() => { if (state.pickWait) { state.pickWait = null; renderGame(); failToast("No answer came back. Try again."); } }, 30000); break; }
+          case "quiz-pick": { const root = Number(btn.dataset.root), i = Number(btn.dataset.i);
+            if (!(root > 0) || !(i >= 0) || btn.getAttribute("aria-disabled") === "true" || state.quizWait.has(root)) break;
+            state.quizWait.set(root, Date.now());
+            send("quiz_answer", { root, choice: i });  // no request id: answers to two replies' questions both count
+            renderHistory();
+            clearTimeout(state.quizTimer); state.quizTimer = setTimeout(() => { if (state.quizWait.size) { state.quizWait.clear(); renderHistory(); failToast("No answer came back. Try again."); } }, 30000); break; }
+          case "quiz-dismiss": { const root = Number(btn.dataset.root); if (!(root > 0)) break;
+            state.quizWait.delete(root);
+            quizPatch(root, null);  // it goes at once; the history follows
+            send("quiz_dismiss", { root }); break; }
+          case "quiz-toggle": { const g = state.game; if (!g || !guard("quiz-toggle", 1200)) break;
+            const on = !quizOn(g); ask("quiz_set", "game", { on }); g.plan = { ...planOf(g), quiz_on: on };
+            renderPlay('[data-act="quiz-toggle"]'); break; }
+          case "goal": { const g = state.game, gid = btn.dataset.goal; if (!g || !gid) break;
+            const p = planOf(g), mine = Array.isArray(p.goals) ? p.goals.map(String) : [], at = mine.indexOf(gid);
+            if (at < 0 && mine.length >= 2) { toast("Two goals at most. Unpick one first."); break; }
+            if (!guard(`goal-${gid}`, 500)) break;
+            state.goalsPrev = Array.isArray(p.goals) ? p.goals.slice() : [];
+            if (at >= 0) mine.splice(at, 1); else mine.push(gid);
+            g.plan = { ...p, goals: mine }; ask("goals_set", "game", { goals: mine });
+            renderPlay(`[data-act="goal"][data-goal="${CSS.escape(gid)}"]`); break; }
+          case "boss-chip": { const B = state.boss, ta = modalBody.querySelector(".qr-boss-reply"); if (!B || !ta || B.result || B.checking) break;
+            const t = String(btn.dataset.text || "").trim(); if (!t) break;
+            const v = ta.value, s = Number.isInteger(ta.selectionStart) ? ta.selectionStart : v.length;
+            const e2 = Number.isInteger(ta.selectionEnd) ? Math.max(s, ta.selectionEnd) : s;
+            let before = v.slice(0, s), after = v.slice(e2);
+            if (before && !/\s$/.test(before)) before += " ";
+            if (after && !/^[\s.,!?;:)]/.test(after)) after = ` ${after}`;
+            ta.value = before + t + after;
+            const slot = t.indexOf("___"), at = before.length + (slot >= 0 ? slot : t.length);
+            ta.focus({ preventScroll: true }); ta.setSelectionRange(at, slot >= 0 ? at + 3 : at);
+            // its fixed parts go with the reply as inserted: a phrase is a full attempt at A0/A1
+            const parts = t.split("___").map((x) => x.replace(/\s+/g, " ").trim()).filter((x) => /\p{L}/u.test(x));
+            B.ins = [...new Set([...(B.ins || []), ...parts])].slice(-20); break; }
           case "quest-bad": { const qid = btn.dataset.qid; if (!qid || state.questWait || !guard(`bad-${qid}`, 3000)) break;
             state.questWait = ask("quest_bad", "quest", { qid });
             const Q = state.game && state.game.quests;  // it goes at once; the fresh panel follows
@@ -21074,7 +22438,8 @@ def _():
             if (answers.some((x) => x < 0)) { B.err = "Pick an answer for each question (a guess is fine)."; bossSync(); break; }
             const ta = modalBody.querySelector(".qr-boss-reply");
             B.reply = ta ? ta.value.trim() : ""; B.err = ""; B.checking = true; B.answers = answers;
-            ask("boss_check", "boss_result", { id: B.d.id, answers, reply: B.reply });
+            const ins = B.reply ? (B.ins || []).filter((x) => B.reply.includes(x)) : [];  // phrase chips still in the reply
+            ask("boss_check", "boss_result", { id: B.d.id, answers, reply: B.reply, ...(ins.length ? { inserted: ins } : {}) });
             clearTimeout(B.timer); B.timer = setTimeout(() => { if (state.boss === B && B.checking) { B.checking = false; B.err = "No answer came back. Try again."; bossSync(); } }, 120000);
             bossSync(); break; }
           case "daily-start": if (state.dailyWait) break; state.dailyWait = ask("daily", "daily"); renderPlay(); break;
@@ -21208,6 +22573,11 @@ def _():
           if (failed) {
             failToast(String(d.error));
             if (state.game && "en" in d) { if (state.game.en_on === d.en) { state.game.en_on = !d.en; renderGame(); } }  // the English track switch back
+            else if (state.game && "quiz_on" in d) {  // the quick question switch back
+              const p = planOf(state.game);
+              if (p.quiz_on === !!d.quiz_on) { state.game.plan = { ...p, quiz_on: !d.quiz_on }; renderGame(); }
+            }
+            else if (state.game && "goals" in d) { state.game.plan = { ...planOf(state.game), goals: state.goalsPrev || [] }; renderGame(); }
             else if (state.game && "on" in d && state.game.on === d.on) { state.game.on = !d.on; renderGame(); }
             return;
           }
@@ -21229,6 +22599,34 @@ def _():
           if (failed) failToast(String(d.error));
           else if (d && !d.used && d.line) toast(String(d.line), "info", true);  // done: the quest_done celebration says it
           renderGame();
+        }
+        // the reader: a comprehension quest judged (the celebration says right or the meaning), a reply's quick question,
+        // the Me view
+        else if (a.kind === "quest_answer") {
+          if (!state.pickWait) return;
+          const from = state.pickFrom;
+          state.pickWait = null; clearTimeout(state.pickTimer);
+          if (failed) { failToast(String(d.error)); renderGame(); return; }
+          if (state.game && d && d.quests && typeof d.quests === "object" && !Array.isArray(d.quests)) state.game.quests = d.quests;
+          renderGame();
+          const f = rootActive();
+          if (f && f !== document.body && f.isConnected && el.contains(f)) return;
+          if (from === "s") { const tog = $(".qr-quest:not([hidden]) .qr-quest-tog"); (tog || input).focus({ preventScroll: true }); }
+          else refocus("[data-qhead]");
+        }
+        else if (a.kind === "quiz") {
+          const root = Number(d && d.root);
+          if (root) state.quizWait.delete(root);
+          if (!state.quizWait.size) clearTimeout(state.quizTimer);
+          if (failed) { failToast(String(d.error)); renderHistory(); return; }
+          if (!root || !d || typeof d !== "object") return;
+          if (d.dismissed) quizPatch(root, null);
+          else if ("quiz" in d) quizPatch(root, d.quiz && typeof d.quiz === "object" ? d.quiz : null);
+        }
+        else if (a.kind === "me") {
+          state.meWait = 0; clearTimeout(state.meTimer);
+          state.me = failed ? { error: String(d.error) } : d && typeof d === "object" && !Array.isArray(d) ? d : { error: "Nothing came back. Close and open it again." };
+          renderPlay();
         }
         else if (a.kind === "quest") {
           if (!state.questWait) return;
@@ -21497,6 +22895,8 @@ def _():
           // game mode: the panel comes with the chat (the server sends it when the game is on there)
           state.game = null; state.coll = null; state.collWait = false; state.daily = null; state.dailyWait = 0; state.questWait = 0; state.bossWait = 0;
           state.claimWait = 0; clearTimeout(state.claimTimer);
+          state.pickWait = null; clearTimeout(state.pickTimer); state.quizWait.clear(); clearTimeout(state.quizTimer);
+          state.me = null; state.meWait = 0; clearTimeout(state.meTimer);
           if (prev === undefined) askGame();  // a page (re)loaded: ask, the chat was opened before it was there
           for (const [k, w] of [...state.sttWait]) { clearTimeout(w.timer); state.sttWait.delete(k); w.onState("idle"); }
           renderHw();
@@ -22283,6 +23683,48 @@ def _(UI_APP_JS, UI_BASE_JS, UI_PURIFY_JS):
     .qr-boss-tr summary { cursor:pointer; }
     .qr-boss-ex { margin:6px 0 0; }
     .qr-boss-hit { margin:4px 0; }
+    /* the reader: quest reasons and forms, comprehension quests, the quick question, goals, the Me view, tiredness */
+    .qr-quest-why { font-size:13px; color:var(--muted); margin-top:3px; overflow-wrap:anywhere; }
+    .qr-quest-why-k { color:var(--text); font-weight:600; }
+    .qr-quest-form { font-size:13px; margin-top:3px; color:var(--text); overflow-wrap:anywhere; }
+    .qr-pick { margin-top:6px; }
+    .qr-pick-line { font-weight:600; padding:2px 0 4px; overflow-wrap:anywhere; }
+    .qr-pick-l { align-items:center; gap:8px; }
+    .qr-pick-show summary { cursor:pointer; color:var(--muted); font-size:13px; }
+    .qr-pick-opts { display:flex; flex-wrap:wrap; gap:6px; margin-top:4px; }
+    .qr-pick-o, .qr-quiz-o { white-space:normal; text-align:left; max-width:100%; overflow-wrap:anywhere; }
+    .qr-pick-o[aria-disabled="true"], .qr-quiz-o[aria-disabled="true"] { cursor:default; }
+    .qr-quiz { border:1px solid var(--line); border-radius:10px; padding:8px 10px; margin:8px 0 4px; font-size:14px; max-width:100%; box-sizing:border-box; }
+    .qr-quiz-h { display:flex; align-items:center; gap:6px; }
+    .qr-quiz-h > .qi { width:15px; height:15px; color:var(--accent); flex:none; }
+    .qr-quiz-h .qr-icon { margin-left:auto; }
+    .qr-quiz-q { margin:6px 0; overflow-wrap:anywhere; }
+    .qr-quiz-opts { display:flex; flex-wrap:wrap; gap:6px; }
+    .qr-quiz-o.ok { border-color:var(--ok); background:color-mix(in srgb, var(--ok) 16%, var(--raise)); }
+    .qr-quiz-o.miss { border-color:var(--warn); }
+    .qr-quiz-res { margin-top:6px; overflow-wrap:anywhere; }
+    .qr-quiz-res .qi { width:15px; height:15px; color:var(--ok); vertical-align:-2px; margin-right:4px; }
+    .qr-quiz-quote { margin-top:4px; font-style:italic; }
+    .qr-goals { border:1px solid var(--line); border-radius:12px; padding:8px 12px; margin:8px 0; font-size:14px; min-width:0; }
+    .qr-goals legend { padding:0 4px; font-weight:600; }
+    .qr-goals .qr-chip.on { border-color:var(--accent); background:color-mix(in srgb, var(--accent) 16%, var(--raise)); }
+    .qr-goals .qr-chip[aria-disabled="true"] { opacity:.6; }
+    .qr-gme { margin:10px 0; font-size:14px; }
+    .qr-gme > summary { cursor:pointer; display:flex; align-items:baseline; gap:8px; padding:4px 0; list-style:none; }
+    .qr-gme > summary .qr-muted { margin-left:auto; }
+    .qr-gme > summary::-webkit-details-marker { display:none; }
+    .qr-me-lang { border:1px solid var(--line); border-radius:10px; padding:8px 10px; margin:6px 0; }
+    .qr-me-h { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+    .qr-me-role { font-size:13px; color:var(--muted); margin-top:2px; }
+    .qr-me-n { margin-top:4px; }
+    .qr-me-l { margin-top:4px; }
+    .qr-me-k { font-weight:600; font-size:13px; }
+    .qr-me-l ul { margin:2px 0 0; padding-left:18px; }
+    .qr-me-l li { overflow-wrap:anywhere; }
+    .qr-tired { display:flex; align-items:center; gap:6px; margin-top:6px; font-size:13px; color:var(--muted); }
+    .qr-tired .qi { width:14px; height:14px; flex:none; }
+    .qr-boss-chips { margin:6px 0; }
+    .qr-boss-chips .qr-row { gap:5px; margin-top:4px; }
     @media (max-width: 760px) {
       .qr-cheers { top:56px; }
       .qr-xp { right:16px; bottom:52px; }
@@ -22968,6 +24410,10 @@ def _(
                    "boss_dispute": ("boss_result", {"id": "id", "qi": "qi"}),
                    "rebuild_next": ("rebuild", {"lang": "lang"}), "rebuild_check": ("rebuild_result", {"id": "id"}),
                    "quality_test": ("quality_test", {"rounds": "rounds"}), "quality_test_stop": ("quality_test", {}),
+                   # the reader (Phase 2): comprehension quests, the quiz, goals, the Me view
+                   "quest_answer": ("quest_answer", {"qid": "qid"}), "quiz_answer": ("quiz", {"root": "root"}),
+                   "quiz_dismiss": ("quiz", {"root": "root"}), "quiz_set": ("game", {"quiz_on": "on"}),
+                   "goals_set": ("game", {"goals": "goals"}), "me": ("me", {}),
                    # the trace (Debug tab, "Why?")
                    "trace": ("trace", {"kind": "kind"}), "trace_why": ("trace_why", {"mid": "mid"}),
                    "signals": ("signals", {}), "signals_dump": ("signals_dump", {})}
@@ -23850,13 +25296,54 @@ def _(
             self._learn_job("boss", lambda: self.learner.boss(cid, lang=lang), "Couldn't record the voicemail. Try again.",
                             {"lang": lang or ""})
 
-        def c_boss_check(self, id, answers, reply=""):
+        def c_boss_check(self, id, answers, reply="", inserted=None):
             cid, bid = self._cur(), str(id)
+            # inserted: phrase chips the reader put into the reply (German A0/A1), so a short answer can count
+            ok = isinstance(inserted, list)
+            inserted = [str(x)[:200] for x in inserted if isinstance(x, str) and x.strip()][:20] if ok else []
 
             def run():
-                res = self.learner.boss_check(bid, answers, reply, chat_id=cid)
+                res = self.learner.boss_check(bid, answers, reply, chat_id=cid, inserted=inserted)
                 return {**res, "id": bid} if res else None
             self._learn_job("boss_result", run, "Couldn't check your answers. Try again.", {"id": bid})
+
+        # ---------- the reader: comprehension quests, the quiz, goals, the Me view ----------
+
+        def c_quest_answer(self, qid, choice):
+            """The reader picks an option of a comprehension quest (judged here, no model): aux quest_answer {"right",
+            "picked", "answer", "meaning", "quest", "quests", "qid"}; the game panel follows fresh."""
+            qid = str(qid)
+            self._game_answer("quest_answer", lambda cid: {**self.learner.quest_answer(cid, qid, choice), "qid": qid},
+                              {"qid": qid})
+
+        def c_quiz_answer(self, root, choice):
+            """An answer to a reply's comprehension quiz: aux quiz {"root", "quiz", "gain", "first"}."""
+            root = int(root)
+            self._game_answer("quiz", lambda cid: {**self.learner.quiz_answer(cid, root, choice), "root": root},
+                              {"root": root})
+
+        def c_quiz_dismiss(self, root):
+            root = int(root)
+            self._game_answer("quiz", lambda cid: {"root": root, "dismissed": self.learner.quiz_dismiss(cid, root)},
+                              {"root": root})
+
+        def c_quiz_set(self, on):
+            """The comprehension quiz after German replies on or off (this chat)."""
+            def run(cid):
+                self.learner.quiz_set(cid, bool(on))
+                return self.learner.game_state(cid)
+            self._game_answer("game", run, {"quiz_on": bool(on)})
+
+        def c_goals_set(self, goals):
+            """The reader's goals (up to two): the planner weighs quests by them."""
+            def run(cid):
+                self.learner.goals_set(goals)
+                return self.learner.game_state(cid)
+            self._game_answer("game", run, {"goals": [str(x)[:40] for x in goals][:5] if isinstance(goals, list) else []})
+
+        def c_me(self):
+            """The Me view (Play tab): aux me."""
+            self._game_answer("me", self.learner.me)
 
         def c_boss_dispute(self, id, qi):
             """The reader says an answer marked wrong is right: it counts (once per question), the boss is scored again
