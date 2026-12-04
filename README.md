@@ -59,9 +59,14 @@ Kalau MTP/drafter membuat server gagal start, server otomatis dijalankan ulang t
 Kode notebook dibangun dari sel-sel di `dev/cells/` (satu file = satu sel):
 
 ```
-python dev/build.py          # tulis ulang qwen_chat_molab.py
+python dev/build.py          # tulis ulang qwen_chat_molab.py dan core/qcm_core.json
 python -m pytest tests       # tes dengan server OpenAI palsu (tanpa GPU)
 ```
+
+Notebook dibagi dua karena molab tidak mau mengunduh notebook sebesar semua sel: `qwen_chat_molab.py` cuma berisi
+sel UI (~110 KB), sisanya ada di `core/qcm_core.json` (~1,6 MB). Sel "Load the core" di notebook mengunduh file itu
+dari GitHub pada commit yang dipatok dan mengecek sha256-nya. Kalau inti berubah: commit sel + `core/qcm_core.json`,
+jalankan `dev/build.py` lagi (notebook sekarang menunjuk commit itu), lalu commit notebook-nya.
 
 Rencana lengkap ada di `dev/PLAN.md`.
 
