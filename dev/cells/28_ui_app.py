@@ -1911,7 +1911,7 @@ function render({ model, el }) {
       const hints = (q.hint_chunks || []).map(chunkBy).filter(Boolean);
       return `<div class="qr-quest-row">${i ? `<b class="qr-quest-t2">${qLangBadge(q)}${esc(q.title)}</b>` : ""}<div class="qr-quest-goal">${esc(q.goal)}</div>${exampleHTML(q, "s")}
         ${hints.length ? `<div class="qr-quest-hints" role="group" aria-label="Phrases for this quest">${hints.map(chunkChip).join("")}</div>` : ""}
-        <div class="qr-quest-acts">${questBadBtn(q)}</div></div>`;
+        <div class="qr-quest-acts">${questClaimBtn(q)}${questBadBtn(q)}</div></div>`;
     }).join(""));
   }
   function renderPhrases() {
@@ -1949,6 +1949,10 @@ function render({ model, el }) {
       case "level_up": cheer("qr-cheer-level", `Level up! ${L ? `${L} ` : ""}${ev.band || ""}`.trim(), BAND_NAMES[ev.band] ? `${BAND_NAMES[ev.band]} now. The story's ${L || "language"} grows with you.` : "", "trophy", true); break;
       case "quest_done": cheer("qr-cheer-quest", `Quest done: ${q.title || ""}`, ev.why || "Nice one.", "flag"); break;
       case "quest_new": cheer("qr-cheer-new", `New quest: ${q.title || ""}`, q.goal || "", "target"); break;
+      case "quest_fix":  // the correction looked at a builder quest's sentence (unchecked: the XP float says enough)
+        if (ev.right && ev.checked) cheer("qr-cheer-quest", "And it's right!", `${q.title || ""} ✓`, "check");
+        else if (!ev.right && ev.fix) cheer("qr-cheer-fix", `Almost! ${q.title || ""}`.trim(), String(ev.fix).replace(/^Almost! /, ""), "flag");
+        break;
       case "new_word": {
         const r = rarityOf(ev);
         if (r !== "rare" && r !== "epic") break;
@@ -2024,6 +2028,9 @@ function render({ model, el }) {
   // "Bad quest": the quest makes no sense or does not fit; it goes and a new one comes at once
   const questBadBtn = (q) => `<button type="button" class="qr-btn qr-sm qr-quest-bad" data-act="quest-bad" data-qid="${esc(q.id)}" ${state.questWait ? "disabled" : ""}
     title="This quest makes no sense or does not fit: get another one" aria-label="Bad quest: ${esc(q.title)}. Get another one">Bad quest</button>`;
+  // "I did use it": the reader says a builder quest's sentence is there and the check missed it (the model looks)
+  const questClaimBtn = (q) => (q && q.kind === "builder" ? `<button type="button" class="qr-linkbtn qr-quest-claim" data-act="quest-claim" data-qid="${esc(q.id)}" ${state.claimWait ? 'aria-disabled="true"' : ""}
+    title="You used it and the game missed it? Check your last messages" aria-label="I did use it: check my last messages for ${esc(q.title)}">${state.claimWait && state.claimQid === q.id ? "Checking…" : "I did use it"}</button>` : "");
   // what the quality checks caught (game_state quality), in words
   const GATE_TEXT = {
     boss_wrong_key: ["wrong answer key caught", "wrong answer keys caught"],
@@ -2040,6 +2047,11 @@ function render({ model, el }) {
     rarity_list: ["word rarity taken from the word list", "word rarities taken from the word list"],
     hard_word_dropped: ["everyday word not shown as hard", "everyday words not shown as hard"],
     story_too_much_german: ["reply with too much {L} for your level", "replies with too much {L} for your level"],
+    builder_short: ["sentence too short to count for a quest", "sentences too short to count for a quest"],
+    builder_copy: ["copied sentence that did not count", "copied sentences that did not count"],
+    builder_typo_fixed: ["small typo in a quest word forgiven", "small typos in quest words forgiven"],
+    builder_claim_ok: ["quest the check missed, found when you asked", "quests the check missed, found when you asked"],
+    builder_claim_no: ["quest check you asked for, not found yet", "quest checks you asked for, not found yet"],
   };
   function gateText(k, n, L) {
     const lab = GATE_TEXT[k] || [String(k).replace(/_/g, " "), String(k).replace(/_/g, " ")];
@@ -2049,20 +2061,24 @@ function render({ model, el }) {
     const q = g.quality && typeof g.quality === "object" ? g.quality : {}, L = LANG_NAMES[g.lang] || "German";
     const rows = Object.entries(q).map(([k, n]) => [k, Math.max(0, Math.round(Number(n) || 0))]).filter(([, n]) => n > 0)
       .sort((a, b) => b[1] - a[1]);
-    if (!rows.length) return "";
+    const nm = missesOf(g).length;
+    if (!rows.length && !nm) return "";
     const line = rows.slice(0, 2).map(([k, n]) => gateText(k, n, L)).join(", ") + (rows.length > 2 ? "…" : "");
     const bad = Array.isArray(g.bad) ? g.bad.filter((x) => x && typeof x === "object").slice(-5).reverse() : [];
     return `<details class="qr-gquality" data-key="g-quality" ${state.open.has("g-quality") ? "open" : ""}><summary>${icon("right", "qr-sum-i")}<b>Quality checks</b><span class="qr-muted">${esc(line)}</span></summary>
       <div class="qr-help">What the game caught before it reached you: a mistake of the model means another try or something simpler, never a penalty.</div>
       <ul class="qr-gq-list">${rows.map(([k, n]) => `<li>${esc(gateText(k, n, L))}</li>`).join("")}</ul>
-      ${bad.length ? `<div class="qr-help">You marked lately:</div><ul class="qr-gq-list">${bad.map((x) => `<li>${x.kind === "quest" ? "Quest" : "Boss answer"}: ${esc(x.text || "")}</li>`).join("")}</ul>` : ""}</details>`;
+      ${bad.length ? `<div class="qr-help">You marked lately:</div><ul class="qr-gq-list">${bad.map((x) => `<li>${x.kind === "quest" ? "Quest" : "Boss answer"}: ${esc(x.text || "")}</li>`).join("")}</ul>` : ""}
+      ${nm ? `<div class="qr-row qr-wrap qr-gq-miss"><span>${fmtN(nm)} ${nm === 1 ? "sentence" : "sentences"} the quest check missed</span>
+        <button type="button" class="qr-btn qr-sm" data-act="copy-misses" aria-label="Copy the ${fmtN(nm)} missed ${nm === 1 ? "sentence" : "sentences"} as JSON lines">Copy misses</button></div>` : ""}</details>`;
   }
+  const missesOf = (g) => (g && Array.isArray(g.misses) ? g.misses.filter((x) => x && typeof x === "object") : []);
   function questsHTML(g) {
     const Q = g.quests || {}, act = Q.active || [], done = Q.done || [];
     const rows = act.map((q) => {
       const hints = (q.hint_chunks || []).map(chunkBy).filter(Boolean);
       return `<div class="qr-gquest" data-lang="${qLangOf(q)}"><div class="qr-gquest-top">${icon("flag")}${qLangBadge(q)}<b>${esc(q.title)}</b>
-          <button type="button" class="qr-btn qr-sm" data-act="quest-skip" data-qid="${esc(q.id)}" aria-label="Skip the quest ${esc(q.title)}">Skip</button>${questBadBtn(q)}</div>
+          ${questClaimBtn(q)}<button type="button" class="qr-btn qr-sm" data-act="quest-skip" data-qid="${esc(q.id)}" aria-label="Skip the quest ${esc(q.title)}">Skip</button>${questBadBtn(q)}</div>
         <div class="qr-gquest-goal">${esc(q.goal)}</div>${exampleHTML(q, "p")}${hints.length ? `<div class="qr-quest-hints" role="group" aria-label="Phrases for this quest">${hints.map(chunkChip).join("")}</div>` : ""}</div>`;
     }).join("");
     const full = act.length >= 2, langs = gameLangs(g), enBusy = act.some((q) => q.lang === "en");
@@ -2076,7 +2092,7 @@ function render({ model, el }) {
       ${rows || '<div class="qr-muted">No quest right now. The story offers one every few turns, or ask for one.</div>'}
       <div class="qr-row qr-wrap">${langs.map(newBtn).join("")}</div>
       ${done.length ? `<details class="qr-gdone" data-key="g-done" ${state.open.has("g-done") ? "open" : ""}><summary>Done lately</summary>${done.map((q) =>
-        `<div class="qr-gdone-row">${icon("check")}<span><b>${esc(q.title)}</b>${q.why ? `<small>${esc(q.why)}</small>` : ""}</span></div>`).join("")}</details>` : ""}</div>`;
+        `<div class="qr-gdone-row" data-qid="${esc(q.id)}">${icon("check")}<span><b>${esc(q.title)}</b>${q.why ? `<small>${esc(q.why)}</small>` : ""}${q.fix ? `<small class="qr-gdone-fix" lang="en">${esc(q.fix)}</small>` : ""}</span></div>`).join("")}</details>` : ""}</div>`;
   }
   function dailyHTML(g) {
     const info = g.daily || {}, D = state.daily;
@@ -2960,6 +2976,14 @@ function render({ model, el }) {
         const order = act === "rb-check" ? R.line.slice() : [...R.line, ...[...Array(n).keys()].filter((i) => !R.line.includes(i))];
         R.reveal = act === "rb-show"; R.err = ""; R.checking = ask("rebuild_check", "rebuild_result", { id: R.d.id, order }); renderPlay();
         clearTimeout(state.rbTimer); state.rbTimer = setTimeout(() => { if (state.rb === R && R.checking) { R.checking = 0; renderPlay(); failToast("No answer came back. Try again."); } }, 30000); break; }
+      case "quest-claim": { const qid = btn.dataset.qid; if (!qid || state.claimWait || !guard(`claim-${qid}`, 3000)) break;
+        state.claimQid = qid; state.claimWait = ask("quest_claim", "quest_claim", { qid });
+        const sel = `${btn.closest(".qr-quest") ? ".qr-quest" : ".qr-play"} [data-act="quest-claim"][data-qid="${qid}"]`;
+        renderGame();
+        { const nb = $(sel); if (nb && rootActive() !== nb) nb.focus({ preventScroll: true }); }
+        clearTimeout(state.claimTimer); state.claimTimer = setTimeout(() => { if (state.claimWait) { state.claimWait = 0; renderGame(); failToast("No answer came back. Try again."); } }, 90000); break; }
+      case "copy-misses": { const ms = missesOf(state.game);
+        copyText(ms.map((x) => JSON.stringify(x)).join("\n")).then((ok) => (ok ? toast(`Copied ${fmtN(ms.length)} ${ms.length === 1 ? "line" : "lines"}.`) : toast("Could not copy here. Select the text and press Ctrl+C.", "warn"))); break; }
       case "quest-skip": { const qid = btn.dataset.qid; if (!qid || !guard(`skip-${qid}`, 3000)) break;
         ask("quest_skip", "game", { qid }); break; }
       case "quest-bad": { const qid = btn.dataset.qid; if (!qid || state.questWait || !guard(`bad-${qid}`, 3000)) break;
@@ -3106,6 +3130,13 @@ function render({ model, el }) {
       renderGame();
     }
     else if (a.kind === "game_event") onGameEvent(d || {});
+    else if (a.kind === "quest_claim") {
+      if (!state.claimWait) return;
+      state.claimWait = 0; clearTimeout(state.claimTimer);
+      if (failed) failToast(String(d.error));
+      else if (d && !d.used && d.line) toast(String(d.line), "info", true);  // done: the quest_done celebration says it
+      renderGame();
+    }
     else if (a.kind === "quest") {
       if (!state.questWait) return;
       state.questWait = 0; clearTimeout(state.questTimer);
@@ -3372,6 +3403,7 @@ function render({ model, el }) {
       state.hw = null; state.ch = null; state.sessWait = null; state.swWait = null; state.woModal = null; state.modalQueue = [];
       // game mode: the panel comes with the chat (the server sends it when the game is on there)
       state.game = null; state.coll = null; state.collWait = false; state.daily = null; state.dailyWait = 0; state.questWait = 0; state.bossWait = 0;
+      state.claimWait = 0; clearTimeout(state.claimTimer);
       if (prev === undefined) askGame();  // a page (re)loaded: ask, the chat was opened before it was there
       for (const [k, w] of [...state.sttWait]) { clearTimeout(w.timer); state.sttWait.delete(k); w.onState("idle"); }
       renderHw();

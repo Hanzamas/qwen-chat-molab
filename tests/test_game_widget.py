@@ -335,3 +335,29 @@ def test_english_track_commands(app, engine, nb, fake, auxes):
     auxes.clear()
     _run(app, auxes, "skill_add", 42, "skills", lang="en", skill="speak", points=1, score=40)
     assert not [x for x in auxes if x["kind"] == "game_event"]
+
+
+def test_quest_claim_answers_the_page(app, engine, nb, fake, learner, auxes, monkeypatch):
+    S = nb["STORE"]
+    chat = _german_story(nb, engine, game=True)
+    app.w.chat = {"id": chat}
+    S.chat_settings(chat, learn_correct=False)
+    pat = next(p for p in nb["GAME_PATTERNS"]["en"] if p["id"] == "en_because")
+    monkeypatch.setattr(learner, "_pattern_pick", lambda recent=(): pat)
+    q = learner.quest_new(chat, lang="en")
+    text = "I stay at home since my leg hurts."
+    S.add_message(chat, S.chat(chat)["head_id"], "user", text, meta={"typed": text})
+    _answer(fake, {"used": False, "quote": ""})
+    a = _run(app, auxes, "quest_claim", 61, qid=q["id"])
+    assert a["chat_id"] == chat and a["data"] == {"qid": q["id"], "used": False, "quote": "",
+                                                  "line": f'Not yet. Try a sentence like this one: "{pat["example"]}"'}
+    auxes.clear()
+    a = _run(app, auxes, "quest_claim", 62, qid=q["id"])  # the fake server: the first sentence uses it
+    assert a["data"] == {"qid": q["id"], "used": True, "quote": text, "line": "You did! A reason with because: done."}
+    assert _wait(lambda: any(x["kind"] == "game" and not x["data"]["quests"]["active"] and x["data"]["misses"]
+                             for x in auxes))
+    assert any(x["kind"] == "game_event" and x["data"]["type"] == "quest_done" for x in auxes)
+    a = _run(app, auxes, "quest_claim", 63, qid="q-gone")
+    assert a["data"] == {"error": "That quest is no longer there.", "qid": "q-gone"}
+    a = _run(app, auxes, "quest_claim", 64)  # the field missing: still an answer
+    assert a["data"]["error"].startswith("TypeError") and a["data"]["qid"] == ""

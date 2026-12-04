@@ -492,7 +492,11 @@ UI_CSS = r"""
 .qr-quest-goal, .qr-gquest-goal { color:var(--muted); overflow-wrap:anywhere; }
 .qr-quest-t2 { display:block; }
 .qr-quest-hints { display:flex; flex-wrap:wrap; gap:5px; margin-top:5px; }
-.qr-quest-acts { display:flex; justify-content:flex-end; margin-top:4px; }
+.qr-quest-acts { display:flex; justify-content:flex-end; align-items:center; gap:10px; margin-top:4px; }
+.qr-quest-claim { margin-top:0; padding:4px 2px; min-height:28px; flex:none; }
+.qr-quest-claim[aria-disabled="true"] { opacity:.6; text-decoration:none; cursor:default; }
+.qr-gdone-row small.qr-gdone-fix { color:var(--text); }
+.qr-gq-miss { align-items:center; gap:8px; margin:4px 0 8px; }
 .qr-quest-acts .qr-btn.qr-sm { padding:2px 8px; font-size:12px; }
 .qr-gquest-top .qr-btn { flex:none; }
 .qr-gquality { margin:10px 0; font-size:13px; }

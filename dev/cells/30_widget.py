@@ -600,6 +600,7 @@ class ChatApp:
                "quest_skip": ("game", {"qid": "qid"}), "collection": ("collection", {"lang": "lang"}),
                "daily": ("daily", {}), "daily_done": ("daily_done", {}), "boss": ("boss", {"lang": "lang"}),
                "boss_check": ("boss_result", {"id": "id"}), "quest_bad": ("quest", {"qid": "qid"}),
+               "quest_claim": ("quest_claim", {"qid": "qid"}),
                "boss_dispute": ("boss_result", {"id": "id", "qi": "qi"}),
                "rebuild_next": ("rebuild", {"lang": "lang"}), "rebuild_check": ("rebuild_result", {"id": "id"})}
 
@@ -1394,6 +1395,29 @@ class ChatApp:
                 else:
                     self._toast(fail, "warn")
                     self._aux("quest", {"error": fail, "qid": qid}, req, cid)
+            self._game_push()
+        ChatApp._spawn(job)
+
+    def c_quest_claim(self, qid):
+        """"I did use it" on an English builder quest: the model reads the reader's last messages (the reader's lane).
+        The answer goes as aux quest_claim ({qid, used, line, quote}, or {error, qid}); the game panel follows fresh."""
+        cid, req, qid = self._cur(), self._req, str(qid)
+        fail = "Couldn't check that. Try again in a minute."
+
+        def job():
+            try:
+                res = self.learner.quest_claim(cid, qid)
+            except Exception as e:
+                text = str(e) if isinstance(e, LearnError) else f"{fail} ({type(e).__name__}: {str(e)[:200]})"
+                self._toast(text, "warn")
+                self._aux("quest_claim", {"error": text, "qid": qid}, req, cid)
+            else:
+                if res:
+                    self._aux("quest_claim", {"qid": qid, "used": bool(res.get("used")), "line": res.get("line", ""),
+                                              "quote": res.get("quote", "")}, req, cid)
+                else:
+                    self._toast(fail, "warn")
+                    self._aux("quest_claim", {"error": fail, "qid": qid}, req, cid)
             self._game_push()
         ChatApp._spawn(job)
 

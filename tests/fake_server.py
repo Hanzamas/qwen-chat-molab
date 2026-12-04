@@ -98,6 +98,9 @@ def _reply(body):
         return {"content": json.dumps({"qa": [{"q": "Siapa yang membuka jendela?", "a": "Lotte"}]})}
     if "Memory test" in text:
         return {"content": json.dumps({"answers": ["Lotte"]})}
+    if "use this structure as a real clause" in text:  # "I did use it" (GAME_CLAIM): the first sentence listed uses it
+        sents = [ln[2:] for ln in text.split("sentences the player wrote:")[-1].splitlines() if ln.startswith("- ")]
+        return {"content": json.dumps({"used": bool(sents), "quote": sents[0] if sents else ""})}
     if "Explain the sentence below" in text:
         return {"content": json.dumps({"translation": "Hari ini dingin.", "grammar": ["es ist = itu adalah"],
                                        "vocab": [{"term": "kalt", "translation": "dingin", "note": "adjektiva"}]})}

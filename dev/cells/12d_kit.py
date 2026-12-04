@@ -261,29 +261,65 @@ GAME_CHUNKS = {lang: [{"id": f"{lang}_{k}", "text": t, "en": en, "id_": idn, "ba
                for lang, rows in (("de", _DE), ("en", _EN))}
 
 # Builder quests (English, no model call): sentence patterns from A2 to C1. A quest is done when an English sentence
-# the reader wrote matches "re" (case-insensitive, generous: a near miss counts, a sentence without the pattern not).
+# the reader wrote matches "re" (case-insensitive, after en_fix_keywords; one sentence at a time, so "^" is its start).
+# A try with a grammar mistake counts ("If I would have went...", "He have been"): the correction judges the grammar. A
+# fragment, a question about the same words or the keyword in another meaning ("so tired", "be used to") does not.
+# tests/data/en_patterns_eval.json measures them (python dev/eval_patterns.py).
 _PART = (r"(?:\w{2,}ed|been|done|seen|gone|had|made|got|gotten|eaten|written|taken|given|known|met|found|left|lost|heard|"
          r"told|said|bought|brought|thought|forgotten|chosen|spoken|broken|driven|fallen|flown|grown|begun|drunk|come|"
          r"become|kept|slept|felt|sent|spent|built|read|won|understood|stood|paid|put|cut|hit|let|shut|set|caught|taught|"
-         r"fought|sold|held|worn|torn|woken|ridden|hidden|shown|thrown|drawn|stolen|hurt|born|beaten|frozen|run|led|fed)")
-_PASSIVE_PART = _PART.replace("gone|", "").replace("been|", "").replace("had|", "").replace("come|", "").replace(
-    "become|", "")
+         r"fought|sold|held|worn|torn|woken|ridden|hidden|shown|thrown|drawn|stolen|hurt|born|beaten|frozen|run|led|fed|"
+         r"sat)")
+_PASSIVE_PART = "(?:" + "|".join(w for w in _PART[3:-1].split("|")
+                                 if w not in ("gone", "been", "had", "come", "become", "sat")) + ")"
+# A past tense where the participle belongs ("I have went"): a try that counts.
+_ERR_PART = (r"(?:went|ate|saw|came|took|gave|wrote|did|ran|spoke|broke|drove|flew|swam|sang|drank|began|forgot|knew|"
+             r"chose|stole)")
+_PPART = "(?:" + _PART + "|" + _ERR_PART + ")"
+# A base form where the participle belongs ("should have tell", "seems to have forget").
+_BASE = (r"(?:tell|say|go|come|ask|call|do|see|know|take|bring|wait|listen|help|try|think|check|stay|leave|study|eat|"
+         r"buy|give|make|send|forget|lose|find|meet|win|write|speak|break|pay|finish|sleep|answer|wake|stop|close|open|"
+         r"clean|cook|learn|watch|look|use)")
+# Words ending in -ed that are no participle.
+_NOT_PART = (r"(?:talented|skilled|qualified|crooked|naked|wicked|sacred|beloved|indeed|need|speed|seed|bleed|feed|"
+             r"breed|red|bed|wed|shed)")
 _ADJ_ED = (r"(?:tired|excited|interested|bored|worried|scared|married|surprised|pleased|confused|annoyed|frightened|"
            r"embarrassed|relaxed|disappointed|amazed|satisfied|shocked|supposed|used|tied|indeed|naked|wicked|sacred|"
            r"crowded|beloved|ashamed|talented|skilled|qualified|determined|exhausted|stressed|delighted|thrilled|"
            r"terrified|convinced|involved|need|speed|seed|bleed|feed|breed)")
+# Base or past forms where the passive participle belongs ("was eat by", "were wrote by").
+_PASSIVE_ERR = (r"(?:eat|write|make|take|give|break|steal|build|see|do|speak|drive|sell|buy|cook|clean|open|close|paint|"
+                r"wash|fix|kill|bite|choose|find|send|teach|catch|throw|draw|wear|ride|forget|bring|pay|ate|wrote|took|"
+                r"gave|broke|stole|saw|did|spoke|drove|bit|chose|threw|drew|forgot)")
 _WOULD = r"(?:would|could|might|['’]d)"
+_IF_PAST = (r"(?:were|was|had|knew|could|did|went|lived|won|lost|got|came|saw|took|gave|found|felt|ate|ran|met|left|"
+            r"bought|spoke|wrote|would|\w{2,}ed)")
 _PAST = (r"(?:\w{2,}ed|was|were|went|saw|ate|came|took|got|made|said|told|found|met|left|bought|gave|had|did|knew|"
-         r"thought|heard|felt|ran|sat|stood|wrote|spoke|drank|slept|lost|brought|paid|sold)")
+         r"thought|heard|felt|ran|sat|stood|wrote|spoke|drank|slept|lost|brought|paid|sold|won|began|broke|drove|flew|"
+         r"fell|rode|sang|swam|threw|woke|wore|chose|forgot|hid|held|kept|led|meant|rang|sent|shook|spent|stole|taught|"
+         r"understood|bit|built|caught|fought|grew|could|couldn['’]t|didn['’]t|wasn['’]t|weren['’]t|hadn['’]t)")
+_AGO = (r"(?:yesterday|(?:\w+|a\s+few|a\s+couple\s+of)\s+(?:seconds?|minutes?|hours?|days?|weeks?|months?|years?|time|"
+        r"while)\s+ago|last\s+(?:night|week|year|month|time|summer|winter|spring|autumn|weekend|morning|evening|monday|"
+        r"tuesday|wednesday|thursday|friday|saturday|sunday))")
 _MORE = (r"(?:more|less|fewer|better|worse|\w+ier|faster|bigger|smaller|harder|longer|sooner|later|higher|lower|older|"
-         r"stronger|louder|closer|further|richer|smarter)")
+         r"stronger|louder|closer|further|richer|smarter|younger|farther|fatter|thinner|darker|colder|warmer|hotter|"
+         r"cheaper|deeper|greater|quicker|slower|nearer|wider)")
+# Verbs and words before "if", "when", "who"... that ask a question rather than join a clause ("I don't know if...").
+_ASK_IN = (r"know|knows|knew|wonder|wondered|wondering|ask|asks|asked|tell\s+me|told\s+me|sure|idea|remember|"
+           r"understand|explain|guess|check|see|doubt")
+# Words ending in -er before "than" that are no comparison.
+_NO_COMP = (r"(?:rather|other|either|whether|neither|ever|never|over|under|after|order|water|corner|number|teacher|"
+            r"mother|father|brother|sister|daughter|dinner|summer|winter|letter|matter|answer|paper|weather|together|"
+            r"remember|whatever|however|whenever|wherever|whoever)")
+_DET_PRON = r"(?:the|a|an|it|this|that|my|your|his|her|our|their|me|him|them|us)"
 
 _PATTERNS_EN = [
     # A2
     ("because", "A2", "A reason with because",
      "Write your next action as one English sentence that says why, with 'because'.",
      "I open the window because it is hot.",
-     r"\bbecause\b|\bcause\s+(?:i|you|he|she|we|they|it)\b"),
+     r"\bbecause\b|\bcause\s+(?:i|you|he|she|we|they|it|my|the|there|this)\b"
+     r"|\b(?:coz|cuz|cos|bcoz|bcuz|bcs|becoz)\s+\w+"),
     ("so", "A2", "A result with so",
      "Write one English sentence that joins a fact and its result with 'so'.",
      "It was late, so we took a taxi.",
@@ -291,33 +327,49 @@ _PATTERNS_EN = [
     ("but", "A2", "A contrast with but",
      "Write one English sentence that joins two different ideas with 'but'.",
      "I like coffee, but I don't like tea.",
-     r"\w+[,;]?\s+but\s+\w+"),
+     r"^(?!.*\bnot\s+only\b).*?\b(?!(?:everyone|everybody|everything|anyone|anybody|anything|nobody|nothing|none|all|"
+     r"last|help|nowhere|anywhere)\b)\w+[,;]?\s+but\s+(?!also\b)\w+"),
     ("when", "A2", "A time clause with when",
      "Write one English sentence that says what happens when something else happens, with 'when'.",
      "When I see her, I always smile.",
-     r"\bwhen\s+(?:i|you|he|she|we|they|it|the|my|your|his|her|our|their|this|that|there|everyone)\s+\w+"),
+     r"^(?!.*\b(?:" + _ASK_IN + r"|since|say|said)\s+when\b)(?!\W*when\b.*\?\W*$).*?\bwhen\s+"
+     r"(?!(?:is|are|was|were|do|does|did|will|would|can|could|should|shall|may|might|must|have|has|had|not|to)\b)"
+     r"\w+\s+\w+"),
     ("there_is", "A2", "There is, there are",
      "Describe something in this scene with 'there is' or 'there are'.",
      "There are two cups on the table.",
-     r"\bthere\s+(?:is|are|was|were|['’]s|isn['’]t|aren['’]t|wasn['’]t|weren['’]t|will\s+be|might\s+be)\b"),
+     r"(?:^\W*|\b(?!(?:sit|sits|sat|sitting|stand|stands|stood|standing|live|lives|lived|wait|waits|waiting|stay|stays|"
+     r"stayed|over|out|up|down|back|in|from|right|go|goes|went|get|got|is|are|was|were|be|been|here)\b)\w+\W+)there"
+     r"(?:\s+(?:is|are|was|were|isn['’]t|aren['’]t|wasn['’]t|weren['’]t|will\s+be|might\s+be|won['’]t\s+be|has\s+been|"
+     r"have\s+been)\b|['’](?:s|re)\b)"
+     r"|\b(?:is|are|was|were|isn['’]t|aren['’]t)\s+there\s+(?:a|an|any|some|no|many|much|enough|two|three|\w+s)\b"
+     r"|\btheir\s+(?:is|are|was|were)\b"),
     ("would_like", "A2", "Would like to",
      "Say what you would like to do or have, with 'I'd like' or 'I want to'.",
      "I'd like to order a coffee, please.",
-     r"\b(?:['’]d|would)\s+(?:really\s+)?(?:like|love)\s+(?:to\s+)?\w+|\bwant(?:s|ed)?\s+to\s+\w+"),
+     r"\b(?:['’]d|would)\s+(?:really\s+|so\s+)?(?:like|love)\s+(?:to\s+)?\w+"
+     r"|\bwould\s+(?:you|he|she|they|we)\s+(?:like|love)\s+\w+|\bwant(?:s|ed)?\s+to\s+\w+|\bwanna\s+\w+"),
     ("have_to", "A2", "Have to",
      "Say something you or someone has to do, with 'have to' or 'must'.",
      "I have to go to class now.",
-     r"\b(?:have|has|had|['’]ve)\s+(?:got\s+)?to\s+\w+|\bmust\s+(?!have\b|['’]ve\b)\w+|\bneeds?\s+to\s+\w+"),
+     r"\b(?:have|has|had|['’]ve)\s+(?:got\s+)?to\s+\w+|\bgotta\s+\w+|\bneed(?:s|ed)?\s+to\s+\w+"
+     r"|\bmust(?:n['’]t|\s+not)?\s+(?!have\s+(?:not\s+|never\s+|already\s+|just\s+)?" + _PPART + r"\b|['’]ve\b"
+     r"|be\s+(?:so\s+|very\s+|really\s+)?(?:tired|exhausted|hungry|starving|thirsty|sleepy|joking|kidding|crazy|mad|"
+     r"new|mistaken|lost|lonely|sad|upset|worried|nervous|scared|cold|freezing|sick|bored|confused|the|a|an|my|your|"
+     r"his|her|their|our)\b)\w+"),
     ("past_time", "A2", "The past with a time word",
      "Tell something that happened, with 'yesterday', 'ago' or 'last ...'.",
      "I met him two days ago.",
-     r"\b" + _PAST + r"\b[^.!?]*?\b(?:yesterday|ago|last\s+(?:night|week|year|month|time|summer|winter|weekend|monday|"
-     r"friday|sunday))\b|\b(?:yesterday|last\s+(?:night|week|year|month|weekend))\b[^.!?]*?\b" + _PAST + r"\b"),
+     r"\b" + _PAST + r"\b[^.!?]*?\b" + _AGO + r"\b|\b" + _AGO + r"\b[^.!?]*?\b" + _PAST + r"\b"
+     r"|^\W*" + _AGO + r"\W+(?:i|you|he|she|we|they|it|my\s+\w+|the\s+\w+|\w+)\s+\w+"),
     ("polite", "A2", "A polite request",
      "Ask someone in this scene for something politely, with 'Could you' or 'Can you'.",
      "Could you help me with my bag, please?",
-     r"\b(?:could|can|would|will)\s+you\s+(?:please\s+)?(?!be\b)\w+[^.!]*\?|\bwould\s+you\s+mind\b"
-     r"|\b(?:could|can|may)\s+i\s+(?:please\s+)?(?:have|get|ask|borrow|sit|use|try|see|come)\b"),
+     r"(?:^\W*|[,;:]\s*|\b(?:please|so|and|but|then|now|also|maybe|hey|sorry|excuse\s+me|hi|hello)\s+)"
+     r"(?:could|can|would|will)\s+you\s+(?:please\s+|maybe\s+|possibly\s+)?(?!(?:be|believe|imagine|like|love|not)\b)\w+"
+     r"|\b(?:would|do)\s+you\s+mind\b"
+     r"|(?:^\W*|[,;:]\s*|\b(?:please|so|and|but|then|now|hey|sorry|excuse\s+me|hi|hello)\s+)(?:could|can|may)\s+i\s+"
+     r"(?:please\s+)?(?:have|get|ask|borrow|sit|use|try|see|come|take|order|pay|leave|join|speak|talk)\b"),
     ("too_enough", "A2", "Too and enough",
      "Write one English sentence with 'too ... to' or '... enough to'.",
      "The bag is too heavy to carry.",
@@ -326,39 +378,57 @@ _PATTERNS_EN = [
     ("first_cond", "B1", "First conditional",
      "Write one English sentence with 'if' and 'will': what happens if something comes true.",
      "If it rains, we'll stay inside.",
-     r"\bif\s[^.!?]*?(?:\bwill|['’]ll|\bwon['’]t)\b|\b(?:will|won['’]t)\b[^.!?]*?\bif\s|['’]ll\b[^.!?]*?\bif\s"),
+     r"^(?!.*\b(?:" + _ASK_IN + r")\s+(?:if|whether)\b)(?:.*?\bif\s[^.!?]*?(?:\bwill|['’]ll|\bwon['’]t)\b"
+     r"|.*?\b(?:will|won['’]t)\b[^.!?]*?\bif\s|.*?['’]ll\b[^.!?]*?\bif\s)"),
     ("comparative", "B1", "A comparison",
      "Compare two things or people in one English sentence, with '...er than' or 'more ... than'.",
      "This café is cheaper than the one on the corner.",
-     r"\b(?!(?:rather|other|either|whether|neither)\b)(?:\w+er|more\s+\w+|less\s+\w+|better|worse)\s+than\b"
+     r"\b(?!" + _NO_COMP + r"\b)(?:\w+er|more\s+\w+|less\s+\w+|better|worse)\s+than\b"
+     r"|\b(?:more|less)\s+than\b(?!\s+(?:\d+|one|two|three|four|five|ten|a\s+(?:hundred|thousand|million))\b)"
      r"|\bas\s+(?!(?:well|soon|long|far|much|many|usual|always|if|though|for)\b)\w+\s+as\b"),
     ("going_to", "B1", "Going to",
      "Say what you are going to do next, with 'going to'.",
      "I'm going to ask her about the exam.",
-     r"\b(?:am|is|are|['’]m|['’]s|['’]re|was|were)\s+(?:not\s+|just\s+|really\s+|never\s+)?going\s+to\s+"
+     r"\b(?:(?:am|is|are|['’]m|['’]s|['’]re|was|were)\s+(?:not\s+|just\s+|really\s+|never\s+|also\s+|still\s+)?"
+     r"|(?:i|you|he|she|we|they)\s+)go(?:ing|in['’]?)\s+to\s+"
      r"(?!(?:the|a|an|my|your|his|her|its|our|their|this|that|these|those|school|work|bed|church|town|class)\b)"
      r"(?-i:[a-z])\w*|\bgonna\s+\w+"),
     ("present_perfect", "B1", "Present perfect",
      "Write one English sentence with 'have' + a past participle (I have seen, she has never been...).",
      "I have never seen this place before.",
+     r"(?<!\bwould\s)(?<!\bcould\s)(?<!\bshould\s)(?<!\bmight\s)(?<!\bmust\s)(?<!\bmay\s)(?<!\bto\s)(?<!\bnot\s)"
+     r"(?<!n['’]t\s)(?<!would)(?<!could)(?<!should)(?<!might)(?<!must)"
      r"\b(?:have|has|['’]ve|haven['’]t|hasn['’]t)\s+(?:never\s+|already\s+|just\s+|ever\s+|not\s+|always\s+|"
-     r"finally\s+|recently\s+)?" + _PART + r"\b|['’]s\s+(?:never\s+|already\s+|just\s+)?(?:been|gone|done|got|had)\b"),
+     r"finally\s+|recently\s+|really\s+|also\s+)?(?!(?:got|" + _NOT_PART[3:-1] + r")\b)" + _PPART + r"\b"
+     r"|['’]s\s+(?:never\s+|already\s+|just\s+)?(?:been|gone|done|had)\b"
+     r"|\b(?:have|has|haven['’]t|hasn['’]t)\s+(?:i|you|he|she|it|we|they)\s+(?:ever\s+|never\s+|already\s+|just\s+|"
+     r"really\s+)?(?!(?:got|" + _NOT_PART[3:-1] + r")\b)" + _PPART + r"\b"),
     ("used_to", "B1", "Used to",
      "Tell something that was true before but is not now, with 'used to'.",
      "I used to live in Jakarta.",
-     r"(?<!['’])\b(?!(?:am|is|are|was|were|be|been|being|get|gets|got|getting)\b)\w+\s+used\s+to\s+"
-     r"(?!(?:the|a|an|it|this|that|my|your|his|her|our|their|me|him|them|us)\b)\w+"
+     r"(?<!['’])\b(?!(?:am|is|are|was|were|be|been|being|get|gets|got|getting|not)\b)\w+\s+used\s+to\s+"
+     r"(?!" + _DET_PRON + r"\b)(?!\w{3,}ing\b)\w+"
+     r"|\b(?:i|you|he|she|we|they)\s+use\s+to\s+(?!" + _DET_PRON + r"\b)(?!\w{3,}ing\b)\w+"
+     r"|\bdid\s+(?:i|you|he|she|we|they)\s+used?\s+to\s+\w+"
      r"|\b(?:didn['’]t|did\s+not|never)\s+use\s+to\b"),
     ("relative", "B1", "A relative clause",
      "Describe a person or thing with 'who', 'which' or 'that'.",
      "That's the woman who sold me the ticket.",
-     r"\b\w+,?\s+(?:who|which|whom)\s+(?!(?:is|are|was|were|do|does|did)\s+(?:it|this|that|you|he|she|they)\b)\w+"
-     r"|\b(?:the|a|an|this|that|my|your|his|her|our|their|some|every|any)\s+\w+\s+that\s+"
-     r"(?:i|you|he|she|we|they|is|are|was|were|has|have|had|can|could|will|would|\w+s|\w+ed)\b"),
+     r"\b(?!(?:" + _ASK_IN + r"|tell|told|matter|forgot|forget|saw|show|care|mind|and|or|but|so)\b)\w+,?\s+"
+     r"(?:who|which|whom)\s+(?!(?:is|are|was|were|do|does|did)\s+(?:it|this|that|you|he|she|they)\b)\w+"
+     r"|(?<!\btold\s)(?<!\btell\s)(?<!\btells\s)(?<!\bshow\s)(?<!\bshowed\s)(?<!\bask\s)(?<!\basked\s)"
+     r"(?<!\bremind\s)(?<!\breminded\s)(?<!\bteach\s)(?<!\btaught\s)(?<!\bwarn\s)(?<!\bwarned\s)(?<!\bpromise\s)"
+     r"(?<!\bpromised\s)(?<!\bsuch\s)"
+     r"\b(?:the|a|an|this|that|my|your|his|her|our|their|some|every|any)\s+\w+\s+that\s+"
+     r"(?:i|you|he|she|we|they|is|are|was|were|has|have|had|can|could|will|would|\w+s|\w+ed)\b"
+     r"|\b(?:something|anything|everything|nothing|someone|anyone|everyone|somebody|anybody|everybody|nobody|people|"
+     r"one|thing|place|person)\s+that\s+(?:i|you|he|she|we|they|is|are|was|were|has|have|had|can|could|will|would|"
+     r"makes|made)\b"),
     ("although", "B1", "Although",
      "Write one English sentence with 'although' or 'even though'.",
      "Although I was tired, I went to the party.",
-     r"\balthough\b|\beven\s+though\b|\bthough\s+(?:i|you|he|she|we|they|it|the|my|there)\s+\w+"),
+     r"\balthough\b|\balt(?:ho|hou)\s+\w+|\beven\s+(?:though|tho|thou)\b"
+     r"|(?<!\bas\s)\b(?:though|tho)\s+(?:i|you|he|she|we|they|it|the|my|there|his|her|our|their|this|that)\s+\w+"),
     ("unless", "B1", "Unless",
      "Write one English sentence with 'unless'.",
      "I won't go unless you come with me.",
@@ -366,24 +436,25 @@ _PATTERNS_EN = [
     ("second_cond", "B1", "Second conditional",
      "Imagine something that is not true now, with 'if' and 'would' (If I were..., I would...).",
      "If I were rich, I would buy this whole café.",
-     r"\bif\s+[^.!?]*?\b(?:were|was|had|knew|could|did|went|lived|\w{2,}ed)\b[^.!?]*?" + _WOULD
-     + r"(?:n['’]t|\s+not)?\s+(?!have\b|['’]ve\b)\w+"
-     r"|" + _WOULD + r"(?:n['’]t|\s+not)?\s+(?!have\b|['’]ve\b)\w+[^.!?]*?\bif\s+[^.!?]*?\b(?:were|was|had|knew|could|"
-     r"did|went|lived|\w{2,}ed)\b"),
+     r"\bif\s+[^.!?]*?\b" + _IF_PAST + r"\b[^.!?]*?" + _WOULD + r"(?:n['’]t|\s+not)?\s+(?!(?:have|not)\b|['’]ve\b)\w+"
+     r"|" + _WOULD + r"(?:n['’]t|\s+not)?\s+(?!(?:have|not)\b|['’]ve\b)\w+[^.!?]*?\bif\s+[^.!?]*?\b" + _IF_PAST
+     + r"\b"),
     ("passive", "B1", "The passive",
      "Write one English sentence about what is or was done to something (The door was opened...).",
      "The window was broken by the storm.",
      r"\b(?:am|is|are|was|were|be|been|being|get|gets|got)\s+(?:not\s+|being\s+|already\s+|just\s+|never\s+|also\s+|"
      r"always\s+)?(?!" + _ADJ_ED + r"\b)" + _PASSIVE_PART + r"\b"
      r"|['’](?:s|re|m)\s+(?:not\s+|being\s+|already\s+|just\s+|never\s+|also\s+|always\s+)?(?!" + _ADJ_ED + r"\b)"
-     + _PASSIVE_PART + r"\b"),
+     + _PASSIVE_PART + r"\b"
+     r"|\b(?:is|are|was|were|be|been)\s+used\s+to\s+(?!" + _DET_PRON + r"\b)(?!\w{3,}ing\b)\w+"
+     r"|\b(?:is|are|was|were|be|been|get|got)\s+" + _PASSIVE_ERR + r"\s+by\b"),
     ("reported", "B1", "Reported speech",
      "Tell what someone said, without quote marks (She said that she was...).",
      "She said that she was too busy.",
-     r"\b(?:said|told\s+\w+|explained|mentioned|promised|admitted|replied|answered|thought|knew|asked\s+(?:\w+\s+)?"
-     r"(?:if|whether))\s+(?:that\s+)?(?:i|you|he|she|we|they|it|there|the|his|her|my|our|their)\s+(?:\w+\s+)?"
-     r"(?:was|were|had|would|could|should|might|did|didn['’]t|wasn['’]t|weren['’]t|wanted|needed|liked|knew|"
-     r"\w{2,}ed)\b"),
+     r"\b(?:said(?!\s+to\s+(?:have|be)\b)|told\s+\w+(?:\s+\w+)?|explained|mentioned|promised|admitted|replied|answered"
+     r"|asked(?:\s+\w+){0,2}\s+(?:if|whether|where|when|why|how|what|who|which))\s+(?:that\s+)?(?:\w+\s+){1,3}?"
+     r"(?:was|were|had|would|could|should|might|did|didn['’]t|wasn['’]t|weren['’]t|wanted|needed|liked|knew|will|"
+     r"won['’]t|is|are|can|has|\w{2,}ed)\b"),
     ("rather", "B1", "I'd rather",
      "Say what you would prefer, with 'I'd rather' or 'I would prefer'.",
      "I'd rather walk than take the bus.",
@@ -391,38 +462,51 @@ _PATTERNS_EN = [
     ("indirect_q", "B1", "An indirect question",
      "Ask something politely in a longer way (Do you know where...?).",
      "Do you know where the library is?",
-     r"\b(?:know|tell\s+me|wonder(?:ing)?|ask(?:ed)?|idea|sure|remember|explain)\s+(?:if|whether|where|when|why|how|"
-     r"what|who|which)\s+(?:i|you|he|she|we|they|it|the|this|that|there|my|your|his|her|our|their|\w+)\s+\w+"),
+     r"\b(?:know|tell\s+me|wonder(?:ing)?|ask(?:ed)?(?:\s+\w+){0,2}|idea|sure|remember|explain|understand)\s+"
+     r"(?:if|whether|where|when|why|how|what|who|which)\s+(?!to\b)"
+     r"(?:i|you|he|she|we|they|it|the|this|that|there|my|your|his|her|our|their|\w+)\s+\w+"),
     # B2
     ("third_cond", "B2", "Third conditional",
      "Imagine the past going another way, with 'if ... had' and 'would have'.",
      "If I had known, I would have come earlier.",
-     r"\bif\s+[^.!?]*?(?:\bhad|['’]d|\bhadn['’]t)\s+(?:not\s+|never\s+)?\w+[^.!?]*?\b(?:would|could|might|should)"
-     r"(?:n['’]t|\s+not)?(?:\s+have|['’]ve)\b"
-     r"|\b(?:would|could|might)(?:n['’]t|\s+not)?(?:\s+have|['’]ve)\s+\w+[^.!?]*?\bif\s+[^.!?]*?\b(?:had|hadn['’]t)\s+"),
+     r"\bif\s+[^.!?]*?(?:\bhad|['’]d|\bhadn['’]t|\bwould\s+have|\bwould['’]ve)\s+(?:not\s+|never\s+)?\w+[^.!?]*?"
+     r"\b(?:would|could|might|should)(?:n['’]t|\s+not)?(?:\s+have|['’]ve)\b"
+     r"|\b(?:would|could|might)(?:n['’]t|\s+not)?(?:\s+have|['’]ve)\s+\w+[^.!?]*?\bif\s+[^.!?]*?"
+     r"\b(?:had|hadn['’]t|would\s+have)\s+"),
     ("past_perfect", "B2", "Past perfect",
      "Tell what had already happened before something else, with 'had' + a past participle.",
      "When we arrived, the train had already left.",
-     r"\b(?:had|hadn['’]t)\s+(?:never\s+|already\s+|just\s+|not\s+|ever\s+|always\s+|only\s+|finally\s+)?"
-     + _PART + r"\b(?!\s+to\b)|['’]d\s+(?:never\s+|already\s+|just\s+)?(?:been|done|seen|gone|made|left|lost|forgotten|"
-     r"\w{2,}ed)\b(?!\s+to\b)"),
+     r"\b(?:had|hadn['’]t)\s+(?:never\s+|already\s+|just\s+|not\s+|ever\s+|always\s+|only\s+|finally\s+|really\s+|"
+     r"also\s+)?(?!(?:got|used)\s+to\b)(?!" + _NOT_PART + r"\b)" + _PPART + r"\b"
+     r"|['’]d\s+(?:never\s+|already\s+|just\s+)?(?:been|done|seen|gone|made|left|lost|forgotten|\w{2,}ed)\b"
+     r"(?!\s+to\b)"
+     r"|^\W*(?:had|hadn['’]t)\s+(?:i|you|he|she|we|they|it|the\s+\w+)\s+(?:never\s+|already\s+|just\s+|not\s+|"
+     r"ever\s+|only\s+)?" + _PPART + r"\b"
+     r"|\b(?:hardly|scarcely|barely|no\s+sooner|never|seldom|rarely)\s+had\s+(?:i|you|he|she|we|they|it|the\s+\w+)\s+"
+     r"(?:\w+\s+)?" + _PPART + r"\b"),
     ("whose_where", "B2", "Whose and where",
      "Describe a person or place with 'whose' or 'where' (the café where we met...).",
      "This is the café where we first met.",
-     r"\b\w+,?\s+whose\s+\w+"
-     r"|\b(?:the|a|an|this|that|my|your|his|her|our|their)\s+(?:\w+\s+)?\w+,?\s+where\s+(?:i|you|he|she|we|they|it|"
-     r"people|the|my|our|your|everyone|nobody|someone)\s+\w+"),
+     r"(?<!\bask\s)(?<!\basked\s)(?<!\basks\s)(?<!\btell\s)(?<!\btold\s)(?<!\bshow\s)(?<!\bshowed\s)"
+     r"\b(?!(?:" + _ASK_IN + r"|asks|tell|told|show|showed)\b)\w+,?\s+whose\s+\w+"
+     r"|(?<!\bask\s)(?<!\basked\s)(?<!\basks\s)(?<!\btell\s)(?<!\btold\s)(?<!\btells\s)"
+     r"\b(?:the|a|an|this|that|my|your|his|her|our|their)\s+(?:\w+\s+)?\w+,?\s+"
+     r"(?:where\s+(?:i|you|he|she|we|they|it|people|the|my|our|your|everyone|nobody|someone)"
+     r"|were\s+(?:i|you|he|she|we|they)(?!\s+(?:are|were|was|is)\b))\s+\w+"),
     ("wish", "B2", "I wish",
      "Say what you wish were different, with 'I wish' (I wish I had...).",
      "I wish I had more time.",
      r"\bwish(?:ed|es)?\s+(?:that\s+)?(?:i|you|he|she|we|they|it|there|the|my|our|people)\s+(?:\w+\s+)?"
-     r"(?:was|were|had|could|would|knew|did|didn['’]t|wasn['’]t|weren['’]t|hadn['’]t|couldn['’]t|wouldn['’]t|"
-     r"\w{2,}ed)\b|\bif\s+only\s+\w+"),
+     r"(?:was|were|had|could|would|knew|did|didn['’]t|wasn['’]t|weren['’]t|hadn['’]t|couldn['’]t|wouldn['’]t|went|"
+     r"saw|came|got|made|spoke|took|gave|found|felt|left|met|ran|sat|wrote|understood|lost|bought|brought|told|said|"
+     r"thought|heard|\w{2,}ed)\b"
+     r"|\bwish(?:ed|es)?\s+(?:that\s+)?(?:i|we)\s+(?:have|has|can|am|is|are|will)\b|\bif\s+only\s+\w+"),
     ("modal_perfect", "B2", "Should have, might have",
      "Talk about the past with 'should have', 'must have' or 'might have'.",
      "You should have told me earlier.",
-     r"\b(?:should|must|might|may|could|ought\s+to)(?:n['’]t|\s+not)?(?:\s+have|['’]ve)\s+(?:not\s+|never\s+)?"
-     + _PART + r"\b|\b(?:shoulda|coulda|musta)\s+\w+"),
+     r"\b(?:should|must|might|may|could|ought\s+to)(?:n['’]t|\s+not)?(?:\s+have|['’]ve|\s+of)\s+"
+     r"(?:not\s+|never\s+|already\s+)?(?:" + _PART + "|" + _ERR_PART + "|" + _BASE + r")\b"
+     r"|\b(?:shoulda|coulda|musta|mighta)\s+\w+"),
     ("not_only", "B2", "Not only ... but also",
      "Write one English sentence with 'not only ... but (also)'.",
      "She is not only smart but also very kind.",
@@ -435,11 +519,12 @@ _PATTERNS_EN = [
     ("the_more", "B2", "The more ..., the more",
      "Write one English sentence with 'the more ..., the more' (or 'the better').",
      "The more I practise, the better I get.",
-     r"\bthe\s+" + _MORE + r"\b[^.!?]*?,?\s*\bthe\s+" + _MORE + r"\b"),
+     r"\bthe\s+" + _MORE + r"\b[^.!?]*?,?\s*\bthe\s+" + _MORE + r"\b"
+     r"|^\W*(?:more|less)\s+(?:i|you|he|she|we|they)\s+\w+[^.!?]*?\b(?:more|less)\s+(?:i|you|he|she|we|they)\b"),
     ("no_matter", "B2", "No matter what",
      "Write one English sentence with 'no matter what/how' or 'whatever'.",
      "No matter what happens, I'll stay with you.",
-     r"\bno\s+matter\s+(?:how|what|who|where|when|why|if|which)\b"
+     r"\bno\s+matt?er\s+(?:how|what|who|where|when|why|if|which)\b"
      r"|\b(?:whatever|whoever|wherever|whenever|however\s+(?:much|hard|long|many))\s+(?:i|you|he|she|we|they|it|the|"
      r"my|happens)\b"),
     # C1
@@ -447,8 +532,11 @@ _PATTERNS_EN = [
      "Start one English sentence with an -ing or -ed clause (Walking to the door, I...).",
      "Walking to the door, I hear someone laugh.",
      r"^\W*(?:having\s+(?:not\s+)?\w+|(?:not\s+)?(?!(?:something|nothing|anything|everything|morning|evening|during|"
-     r"king|thing|ring|bring|sing|spring|string|wing|ceiling|building|darling|pudding|wedding|meeting|feeling|ending|"
-     r"beginning)\b)\w{3,}ing\b[^,.!?]{0,80},|" + _PART + r"\s+(?:by|in|with|from|at|for|after)\b[^,.!?]{0,80},)"),
+     r"king|thing|ring|bring|sing|spring|string|wing|ceiling|building|darling|pudding|wedding|meeting|ending|"
+     r"beginning|amazing|interesting|boring|exciting|surprising|annoying|embarrassing|disappointing|shocking|"
+     r"confusing|relaxing|charming|stunning|frightening|terrifying|tiring|according|including|regarding|concerning|"
+     r"excluding|following|pending)\b)\w{3,}ing\b[^,.!?]{0,80},|(?!" + _NOT_PART + r"\b)" + _PART
+     + r"\s+(?:by|in|with|from|at|for|after|of|on|into|about|over|under)\b[^,.!?]{0,80},)"),
     ("inversion", "C1", "Inversion",
      "Start one English sentence with 'Never have I...', 'Rarely do...' or 'Not only did...'.",
      "Never have I seen such a beautiful sunset.",
@@ -459,9 +547,11 @@ _PATTERNS_EN = [
     ("cleft", "C1", "A cleft sentence",
      "Put weight on one part, with 'What I need is...' or 'It was ... who...'.",
      "What I really need is a strong coffee.",
-     r"^\W*(?:all\s+)?what\s+(?:i|you|he|she|we|they)\s+(?:\w+\s+){0,3}?(?:is|was)\b"
+     r"^\W*(?:all\s+)?what\s+(?:i|you|he|she|we|they)\s+(?:\w+\s+){0,4}?(?:is|was)\b"
      r"|\bit\s+(?:is|was|['’]s)\s+(?:not\s+)?(?:only\s+)?(?:the|my|your|his|her|our|their|this|that|you|him|me|us|them)"
-     r"\s+(?:\w+\s+){0,3}?(?:who|that)\s+(?!(?:is|was)\s+(?:so|too|very)\b)\w+"),
+     r"\s+(?:\w+\s+){0,3}?(?:who|that)\s+(?!(?:is|was)\s+(?:so|too|very)\b)\w+"
+     r"|\bit\s+(?:is|was|['’]s)\s+(?:not\s+)?(?:only\s+)?(?:in|at|on|from|because\s+of|after|before|during|with|for)\s+"
+     r"(?:\w+\s+){0,3}?that\s+(?:i|you|he|she|we|they|it|the|my)\b"),
     ("had_i", "C1", "Had I known...",
      "Start one English sentence with 'Had I...', 'Were I...' or 'Should you...' instead of 'if'.",
      "Had I known, I would have come earlier.",
@@ -471,12 +561,66 @@ _PATTERNS_EN = [
      "Write one English sentence with 'seems to have' or 'is said to have' + a past participle.",
      "She seems to have forgotten our meeting.",
      r"\b(?:seems?|seemed|appears?|appeared|said|supposed|expected|believed|thought|known|likely|happy|glad|sorry|"
-     r"lucky|pretend(?:s|ed)?|claim(?:s|ed)?)\s+(?:not\s+)?to\s+have\s+(?:\w+\s+)?" + _PART + r"\b"),
+     r"lucky|pretend(?:s|ed)?|claim(?:s|ed)?)\s+(?:not\s+)?to\s+have\s+(?:not\s+|never\s+|already\s+|just\s+|"
+     r"really\s+|finally\s+|all\s+)?(?:" + _PART + "|" + _ERR_PART + "|" + _BASE + r")\b"),
     ("high_time", "C1", "It's high time",
      "Say that something should happen now, with 'It's (high) time we...'.",
      "It's high time we left this place.",
-     r"\bit(?:['’]s|\s+is|\s+was)\s+(?:high\s+|about\s+)?time\s+(?:i|we|you|he|she|they|somebody|someone|everyone)\s+"
+     r"\bit(?:['’]?s|\s+is|\s+was)\s+(?:high\s+|about\s+)?time\s+(?:i|we|you|he|she|they|somebody|someone|everyone)\s+"
      r"\w+"),
 ]
 GAME_PATTERNS = {"en": [{"id": f"en_{k}", "band": b, "title": t, "goal": g, "example": ex, "re": rx}
                         for k, b, t, g, ex, rx in _PATTERNS_EN]}
+
+# Keyword typos the pattern judge forgives (en_fix_keywords): the keywords of the patterns with 5+ letters ("though"
+# and "wish" are too short to guess safely).
+_EN_KEYWORDS = ("because", "although", "unless", "which", "whose", "where", "there", "would", "could", "should", "might",
+                "rather", "prefer", "enough", "going", "yesterday", "matter", "whatever", "whenever", "wherever",
+                "however", "whoever", "seems")
+# Real English words one edit from a keyword that the frequency list (Zipf 4.0 and up) leaves out: wordfreq gives them
+# Zipf 3.0 to 4.0, so they are never "fixed" ("hose" stays "hose", "goin" stays "goin").
+_EN_NEAR_REAL = frozenset("whore hose whos theres theyre ther mould gould shoulda wight mather prefers goin gong batter "
+                          "matte mater matteo fatter whomever stems seams deems".split())
+# Contractions written without the apostrophe (always the contraction in a chat).
+_EN_APOS = {"im": "i'm", "ive": "i've", "youre": "you're", "youve": "you've", "theyre": "they're", "theyve": "they've",
+            "weve": "we've", "dont": "don't", "doesnt": "doesn't", "didnt": "didn't", "cant": "can't", "wont": "won't",
+            "isnt": "isn't", "arent": "aren't", "wasnt": "wasn't", "werent": "weren't", "hasnt": "hasn't",
+            "havent": "haven't", "hadnt": "hadn't", "wouldnt": "wouldn't", "couldnt": "couldn't",
+            "shouldnt": "shouldn't", "theres": "there's", "thats": "that's", "whats": "what's"}
+
+
+def _en_one_edit(a, b):
+    """a and b differ by one edit: a letter added, dropped or changed, or two neighbours swapped."""
+    if a == b or abs(len(a) - len(b)) > 1:
+        return False
+    if len(a) == len(b):
+        diff = [i for i in range(len(a)) if a[i] != b[i]]
+        return len(diff) == 1 or (len(diff) == 2 and diff[1] == diff[0] + 1 and a[diff[0]] == b[diff[1]]
+                                  and a[diff[1]] == b[diff[0]])
+    s, t = (a, b) if len(a) < len(b) else (b, a)
+    i = next((k for k in range(len(s)) if s[k] != t[k]), len(s))
+    return s[i:] == t[i + 1:]
+
+
+def en_fix_keywords(text):
+    """A text with the keyword typos of the English pattern judge fixed (no model): a word one edit from a keyword of
+    the patterns ("becuase", "althought", "unles", "wich", "woud") becomes the keyword, and a contraction written
+    without its apostrophe gets it back ("Im", "dont", "theres"; "id" only before rather/like/love/prefer). A real word
+    is never changed ("thought", "were", "father": in the frequency list, Zipf 3.0 or more), nor a word one edit from
+    two keywords. The first letter keeps its case."""
+    def case(word, new):
+        return new[:1].upper() + new[1:] if word[:1].isupper() else new
+
+    def fix(m):
+        word = m.group(0)
+        w = word.lower()
+        if w in _EN_APOS:
+            return case(word, _EN_APOS[w])
+        if w == "id" and re.match(r"\s+(?:rather|like|love|prefer)\b", m.string[m.end():], re.I):
+            return case(word, "i'd")
+        if len(w) < 4 or w in _EN_KEYWORDS or w in _EN_NEAR_REAL or any(Freq.zipf(w, code) for code in Freq.LANGS):
+            return word
+        near = [k for k in _EN_KEYWORDS if _en_one_edit(w, k)]
+        return case(word, near[0]) if len(near) == 1 else word
+    return re.sub(r"[A-Za-z]+(?:['’][A-Za-z]+)?", fix, str(text or ""))
+
