@@ -490,10 +490,20 @@ class Learner(GameMixin):
         stop = stop or self.halt
         c = self.prompt.ctx(chat_id)
         prompt = self._correct_prompt(chat_id, lang, langs, original, c)
-        got = self._ask_json(c, prompt, 1500 + len(original) // 2, stop, temperature=0.2)
-        if self.dead or stop.is_set():
+
+        def make(_why, _attempt):
+            got = self._ask_json(c, prompt, 1500 + len(original) // 2, stop, temperature=0.2)
+            if self.dead or stop.is_set():
+                raise GateStop()
+            return got
+
+        def usable(got, _ctx):  # the gate: a correction in the answer (_correction: its shape, quote marks unquoted)
+            data = self._correction(lang, original, got)
+            return GateHit(fail=False, n=0, out=data) if data else "no usable correction"
+        data, rec = GATES.run("correction", make, [Gate("correction_json", "correction", usable, counted=False)],
+                              store=self.store, tpl="LEARN_CORRECT")
+        if rec["cancelled"]:
             return None  # cancelled, not failed: done again later
-        data = self._correction(lang, original, got)
         if not data:
             self._correction_failed(chat_id, uid, typed, "The model gave no usable correction. Try again.")
             return None

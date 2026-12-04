@@ -1099,17 +1099,16 @@ class Engine(EngineView):
         narr = self.prompt.narration_lang(c) or "Indonesia"
         lang = narr.lower()
         expected = "id" if lang.startswith(("indo", "id")) else "de" if lang.startswith(("jer", "deu", "ger", "de")) else "en"
-        dom, shares = TXT.narration_language(full, expected)
+        lv = used.get("lang")
+        # the story's gates (STORY_GATES, no model call): the narration's language; in game mode for a beginner reader
+        # how much of the target language the reply shows them (counted: story_too_much_german) and whether it is far
+        # too much; machine-made prose in English
+        sg = {"expected": expected, "lv": lv, "cards": c["cards"]}
+        _, story_step = GATES.check("story", full, STORY_GATES, sg, store=self.store)
+        dom, shares, much, way_over = sg["dom"], sg["shares"], sg["much"], sg["way_over"]
         rewrite_lang = None
         fixes = []
         wrong_lang = dom != expected and shares.get(dom, 0) > 0.5
-        lv = used.get("lang")
-        # game mode, a beginner reader: how much of the target language the reply shows them (no model call)
-        much = None
-        if lv and lv.get("reader_band") in Reader.LIMITS:
-            much = Reader.amount(TXT.lines_in(full, lv["code"]), lv["code"], lv["reader_band"],
-                                 skip=Reader.names(c["cards"]))
-        way_over = bool(much and much["way_over"])
         lang_fails = int((self.store.chat(chat_id) or {}).get("settings", {}).get("lang_fail") or 0)
         if getattr(self, "_rewriting", False):  # this reply is itself a rewrite: count whether it fixed the language
             self.store.chat_settings(chat_id, lang_fail=lang_fails + 1 if wrong_lang or way_over else 0)
@@ -1129,7 +1128,6 @@ class Engine(EngineView):
             flags.append({"kind": "lang_much", "text": f"Too much {lv['label']} for a reader at {band}: "
                                                        + ", ".join(much["why"]) + "."})
             fixes.append(Reader.amount_fix(band, lv["label"], narr))
-            Reader.gate(self.store, "story_too_much_german")
             if way_over and lang_fails < 2:  # far too much: written again once (same guard as the language rewrite)
                 again = (f"The previous answer had far too much {lv['label']} for the reader, who is at {band}. Write "
                          f"this turn again: " + Reader.rule(band, lv["label"], narr, lv["code"]))
@@ -1150,7 +1148,7 @@ class Engine(EngineView):
                 fixes.append(f"The previous turn had {lv['label']} sentences without a translation: translate EVERY sentence.")
             self._lang_points(chat_id, mid, c, lv)
         if expected == "en":
-            slop = SLOP.tells(full)
+            slop = sg["slop"]
             if slop:
                 flags.append({"kind": "slop", "text": "Machine-made prose: " + "; ".join(slop)})
                 fixes.append("The previous reply read machine-made (" + "; ".join(slop) + "). Write this one plainer and "
@@ -1171,13 +1169,19 @@ class Engine(EngineView):
                                                            + "; ".join(acts[:3])})
         m["meta"]["flags"] = flags
         self.store.update_message(mid, meta=m["meta"])
-        if rewrite_lang and not getattr(self, "_rewriting", False) and not self.stop.is_set() \
-                and os.environ.get("QCHAT_LANG_REWRITE", "1") != "0":
+        again = bool(rewrite_lang and not getattr(self, "_rewriting", False) and not self.stop.is_set()
+                     and os.environ.get("QCHAT_LANG_REWRITE", "1") != "0")
+        self._story_outcome(story_step, again)
+        if again:
             self.emit("toast", {"text": (f"Too much {lv['label']} for your level; the turn was rewritten. Swipe to see the "
                                          f"old version.") if german_rewrite else
                                 f"Narration is not in {narr}; the turn was rewritten. Swipe to see the old version.",
                                 "kind": "warn"})
-            self._rewrite(chat_id, mid, rewrite_lang)
+            self._story_retry = True  # the rewrite's own checks give this run's outcome
+            try:
+                self._rewrite(chat_id, mid, rewrite_lang)
+            finally:
+                self._story_retry = False
             return
         # choices (game format)
         gm = self.prompt.gm(c)
@@ -1226,6 +1230,18 @@ class Engine(EngineView):
                 self._rewrite(chat_id, mid, note)
         elif cmode == "latar":
             self.continuity_jobs.append((chat_id, mid))
+
+    def _story_outcome(self, step, again):
+        """The story run's outcome per kind (Gates.tally "story"): a reply no gate fired on passed first time; one the
+        language rewrite writes again gets its outcome from the rewrite's own checks (retries when it passes, else
+        fallbacks); one kept with its flags is a fallback. A rewrite for another reason (facts, continuity) is not a
+        new run."""
+        fired = bool(step["gates"])
+        if getattr(self, "_rewriting", False):
+            if getattr(self, "_story_retry", False):
+                GATES.tally("story", "fallbacks" if fired else "retries", self.store)
+        elif not (fired and again):
+            GATES.tally("story", "fallbacks" if fired else "first_try", self.store)
 
     def _rewrite(self, chat_id, mid, note):
         """Strict mode: write the turn again (in a group round only this speaker's part) with a correction; the wrong
