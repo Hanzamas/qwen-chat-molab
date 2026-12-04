@@ -3,6 +3,7 @@ XP for the reader's own English (a mixed message feeds both languages), builder 
 model from the sentence patterns of the phrase kit, Rebuild (the reader's own corrected sentences in pieces), talk XP
 from shadowing, and the English boss."""
 import re
+import time
 
 import pytest
 
@@ -330,11 +331,12 @@ def test_builder_quests_are_judged_without_the_model(engine, nb, fake, learner, 
     assert len(done) == 1 and done[0]["quest"]["id"] == q["id"]
     assert done[0]["why"] == 'A contrast with but: you built it! "I\'m tired, but I keep walking."'
     quest_xp = [ev for ev in _evs(learner, "xp") if ev["reason"] == "quest"]
-    assert [(ev["lang"], ev["gain"]) for ev in quest_xp] == [("en", pytest.approx(1.5))]
-    assert learner.reader("en")["value"] > en + 1.5
+    assert [(ev["lang"], ev["gain"]) for ev in quest_xp] == [("en", pytest.approx(0.75))]  # half: the correction decides
+    assert learner.reader("en")["value"] > en + 0.75
     assert len(fake["log"]) == n  # no model call
     st = learner.quests(chat)
     assert st["active"] == [] and st["done"][0]["id"] == q["id"] and st["done"][0]["done_by"] == uid
+    assert st["done"][0]["pending_fix"]["uid"] == uid
     assert not (nb["STORE"].chat(chat)["settings"] or {}).get("game_notes")  # no story reward
     # an English line in quotes counts (the reader wrote it), a translation in parentheses does not
     q2 = learner.quest_new(chat, lang="en")
@@ -342,6 +344,222 @@ def test_builder_quests_are_judged_without_the_model(engine, nb, fake, learner, 
     assert learner.quests(chat)["active"] == [q2]
     _play(nb, learner, chat, 'Aku bilang ke dia: "Sorry, but I have to go now."')
     assert learner.quests(chat)["active"] == []
+
+
+# ---------- the builder judge: gates, the correction's half, "I did use it" ----------
+
+def _builder(nb, learner, monkeypatch, chat, key):
+    """An English builder quest for pattern `key` (GAME_PATTERNS id without "en_")."""
+    pat = next(p for p in nb["GAME_PATTERNS"]["en"] if p["id"] == "en_" + key)
+    monkeypatch.setattr(learner, "_pattern_pick", lambda recent=(): pat)
+    return learner.quest_new(chat, lang="en")
+
+
+def _quest_xp(learner):
+    return [ev["gain"] for ev in _evs(learner, "xp") if ev["reason"] == "quest"]
+
+
+def _fixes(learner):
+    return [(e["qid"], e["right"], e["fix"], e["checked"]) for e in _evs(learner, "quest_fix")]
+
+
+def _wait(cond, timeout=5.0):
+    end = time.time() + timeout
+    while time.time() < end and not cond():
+        time.sleep(0.05)
+    return cond()
+
+
+def test_keyword_typos_are_fixed_and_real_words_never(nb):
+    fix = nb["en_fix_keywords"]
+    assert fix("I stay home becuase it rains, althought I like rain.") == \
+        "I stay home because it rains, although I like rain."
+    assert fix("Unles you come, I go. Wich one? It woud be nice.") == "Unless you come, I go. Which one? It would be nice."
+    assert fix("Im sure theres a cat. Id rather walk.") == "I'm sure there's a cat. I'd rather walk."
+    for same in ("I thought there were three.", "The hose is wet.", "My father would know.", "She was going home.",
+                 "Id card", "I see them there."):
+        assert fix(same) == same, same
+
+
+def test_the_builder_judge_counts_built_sentences_only(engine, nb, learner, monkeypatch):
+    S = nb["STORE"]
+    chat = _german_story(nb, engine, game=True)
+    S.chat_settings(chat, learn_correct=False)  # no correction will come: the whole XP at once
+    monkeypatch.setattr(learner, "_game_quietly", lambda cid, uid: None)
+    q = _builder(nb, learner, monkeypatch, chat, "because")
+    _play(nb, learner, chat, "Because hungry.")  # a fragment
+    _play(nb, learner, chat, "I open the window because it is hot.")  # the example
+    _play(nb, learner, chat, "I open the window, because it's hot.")  # a near copy of it
+    S.add_message(chat, S.chat(chat)["head_id"], "assistant",
+                  'Ms Lee looks out. "I stay inside because the rain is so heavy today."')
+    _play(nb, learner, chat, "*nods* I stay inside because the rain is so heavy today.")  # a line of the story
+    assert learner.quests(chat)["active"] == [q] and not _evs(learner, "quest_done")
+    assert learner.quality() == {"builder_short": 1, "builder_copy": 3}
+    learner.events.clear()
+    uid = _play(nb, learner, chat, "I stay at home becuase my leg hurts.")  # a keyword typo is forgiven
+    done = _evs(learner, "quest_done")
+    assert [d["quest"]["id"] for d in done] == [q["id"]]
+    assert done[0]["why"] == 'A reason with because: you built it! "I stay at home becuase my leg hurts."'
+    assert _quest_xp(learner) == [pytest.approx(1.5)] and not _evs(learner, "quest_fix")
+    d = learner.quests(chat)["done"][0]
+    assert d["done_by"] == uid and "pending_fix" not in d
+    assert learner.quality() == {"builder_short": 1, "builder_copy": 3, "builder_typo_fixed": 1}
+
+
+def test_the_correction_decides_the_second_half(engine, nb, fake, learner, monkeypatch):
+    S = nb["STORE"]
+    chat = _german_story(nb, engine, game=True)
+    monkeypatch.setattr(learner, "_game_quietly", lambda cid, uid: None)
+    # right: half at the hit, the other half and a check mark when the correction says ok
+    q = _builder(nb, learner, monkeypatch, chat, "because")
+    text = "I stay at home because my leg hurts."
+    uid = _play(nb, learner, chat, text)
+    assert _quest_xp(learner) == [pytest.approx(0.75)] and not _evs(learner, "quest_fix")
+    pf = learner.quests(chat)["done"][0]["pending_fix"]
+    assert pf["uid"] == uid and pf["sentence"] == text and pf["xp"] == 0.75
+    _answer(fake, {"corrected": text, "natural": text, "why": []})
+    learner.correct(chat, uid)
+    assert _quest_xp(learner) == [pytest.approx(0.75)] * 2 and _fixes(learner) == [(q["id"], True, "", True)]
+    d = learner.quests(chat)["done"][0]
+    assert d["why"] == f'A reason with because: you built it! "{text}" ✓' and "pending_fix" not in d and "fix" not in d
+    learner.builder_settle(chat, uid, None)  # once only
+    assert len(_quest_xp(learner)) == 2
+    # a mistake the correction fixes, the pattern kept: right too
+    learner.events.clear()
+    q = _builder(nb, learner, monkeypatch, chat, "because")
+    uid = _play(nb, learner, chat, "Aku capek. I stays at home because my leg hurt.")
+    _answer(fake, {"corrected": "Aku capek. I stay at home because my leg hurts.", "natural": "I'm staying home.",
+                   "why": ["stay", "hurts"]})
+    learner.correct(chat, uid)
+    assert _quest_xp(learner) == [pytest.approx(0.75)] * 2 and _fixes(learner) == [(q["id"], True, "", True)]
+    # the correction drops the pattern: no more XP, the right form instead (never a penalty)
+    learner.events.clear()
+    q = _builder(nb, learner, monkeypatch, chat, "used_to")
+    en = learner.reader("en")["value"]
+    uid = _play(nb, learner, chat, "I use to play football every day.")
+    _answer(fake, {"corrected": "I usually play football every day.", "natural": "I play football every day.",
+                   "why": ["'use to' is for the past"]})
+    learner.correct(chat, uid)
+    fix = 'Almost! The right form: "I usually play football every day."'
+    assert _quest_xp(learner) == [pytest.approx(0.75)] and _fixes(learner) == [(q["id"], False, fix, True)]
+    d = learner.quests(chat)["done"][0]
+    assert d["fix"] == fix and not d["why"].endswith("✓") and learner.reader("en")["value"] >= en + 0.75
+    # the correction came first: the judge settles at once
+    learner.events.clear()
+    q = _builder(nb, learner, monkeypatch, chat, "although")
+    text = "Although it rains, I walk to school."
+    uid = _user(nb, chat, text, correction=_fix(text))
+    learner._game_player(chat, uid)
+    assert _quest_xp(learner) == [pytest.approx(0.75)] * 2 and _fixes(learner) == [(q["id"], True, "", True)]
+    # the correction failed first: the other half anyway
+    learner.events.clear()
+    q = _builder(nb, learner, monkeypatch, chat, "unless")
+    text = "I won't go out unless the rain stops."
+    uid = S.add_message(chat, S.chat(chat)["head_id"], "user", text, meta={"typed": text, "correction_error": "x"})
+    learner._game_player(chat, uid)
+    assert _quest_xp(learner) == [pytest.approx(0.75)] * 2 and _fixes(learner) == [(q["id"], True, "", False)]
+    assert not learner.quests(chat)["done"][0]["why"].endswith("✓")
+
+
+def test_the_second_half_comes_when_no_correction_will(engine, nb, fake, learner, monkeypatch):
+    S = nb["STORE"]
+    chat = _german_story(nb, engine, game=True)
+    monkeypatch.setattr(learner, "_game_quietly", lambda cid, uid: None)
+    # corrections off in the chat: everything at once
+    S.chat_settings(chat, learn_correct=False)
+    _builder(nb, learner, monkeypatch, chat, "because")
+    _play(nb, learner, chat, "I stay at home because my leg hurts.")
+    assert _quest_xp(learner) == [pytest.approx(1.5)] and "pending_fix" not in learner.quests(chat)["done"][0]
+    S.chat_settings(chat, learn_correct=True)
+    # English the correction does not look at (it checks the German line of this message): at once too
+    learner.events.clear()
+    _builder(nb, learner, monkeypatch, chat, "but")
+    _play(nb, learner, chat, 'Aku bilang "Ich bin sehr müde." lalu "I am tired, but I keep walking."')
+    assert _quest_xp(learner) == [pytest.approx(1.5)]
+    # the correction fails: the other half
+    learner.events.clear()
+    q = _builder(nb, learner, monkeypatch, chat, "although")
+    text = "Although it rains, I walk to school."
+    uid = _play(nb, learner, chat, text)
+    assert _quest_xp(learner) == [pytest.approx(0.75)]
+    learner._correction_failed(chat, uid, text, "The model gave no usable correction. Try again.")
+    assert _quest_xp(learner) == [pytest.approx(0.75)] * 2 and _fixes(learner) == [(q["id"], True, "", False)]
+    # no correction in FIX_WAIT seconds
+    learner.events.clear()
+    monkeypatch.setattr(learner, "FIX_WAIT", 0.2)
+    q = _builder(nb, learner, monkeypatch, chat, "unless")
+    _play(nb, learner, chat, "I won't go out unless the rain stops.")
+    assert _wait(lambda: len(_quest_xp(learner)) == 2), _quest_xp(learner)
+    assert _fixes(learner) == [(q["id"], True, "", False)] and "pending_fix" not in learner.quests(chat)["done"][0]
+    # a timer lost (the app restarted): the next player message gives it
+    learner.events.clear()
+    monkeypatch.setattr(learner, "FIX_WAIT", 1000.0)
+    q = _builder(nb, learner, monkeypatch, chat, "so")
+    _play(nb, learner, chat, "My phone was dead, so I called her from the hotel.")
+    monkeypatch.setattr(learner, "FIX_WAIT", 0.0)
+    _play(nb, learner, chat, "Aku diam.")
+    assert _quest_xp(learner) == [pytest.approx(0.75)] * 2 and _fixes(learner) == [(q["id"], True, "", False)]
+
+
+def test_i_did_use_it(engine, nb, fake, learner, monkeypatch):
+    S, LLM_CLIENT, LLM = nb["STORE"], nb["LLM_CLIENT"], nb["LLM"]
+    chat = _german_story(nb, engine, game=True)
+    S.chat_settings(chat, learn_correct=False)
+    monkeypatch.setattr(learner, "_game_quietly", lambda cid, uid: None)
+    lanes, real = [], learner._ask_json
+    monkeypatch.setattr(learner, "_ask_json", lambda *a, **k: (lanes.append(LLM_CLIENT.priority()), real(*a, **k))[1])
+    q = _builder(nb, learner, monkeypatch, chat, "because")
+    n = len(fake["log"])
+    # no English of the reader's yet: a friendly line, no model call
+    _play(nb, learner, chat, "Aku diam.")
+    r = learner.quest_claim(chat, q["id"])
+    assert r["used"] is False and q["example"] in r["line"] and len(fake["log"]) == n
+    # not used: a friendly line with the example
+    _play(nb, learner, chat, "I stay at home since my leg hurts. I order a tea.", inserted=["I order a tea."])
+    _play(nb, learner, chat, 'Aku bilang "Ich bin müde." (I am tired because I ran.)')
+    assert learner.quests(chat)["active"] == [q]
+    _answer(fake, {"used": False, "quote": ""})
+    r = learner.quest_claim(chat, q["id"])
+    assert r == {"used": False, "quote": "", "quests": learner.quests(chat),
+                 "line": f'Not yet. Try a sentence like this one: "{q["example"]}"'}
+    sent = fake["log"][-1]["messages"][-1]["content"]
+    assert "- I stay at home since my leg hurts." in sent and q["title"] in sent and q["example"] in sent
+    assert "Aku" not in sent and "I am tired because" not in sent and "I order a tea" not in sent  # own English only
+    # a quote that is not in the reader's sentences does not count
+    _answer(fake, {"used": True, "quote": "I went home because I was ill."})
+    r = learner.quest_claim(chat, q["id"])
+    assert r["used"] is False and learner.quests(chat)["active"] == [q]
+    assert learner.quality() == {"builder_claim_no": 2}
+    # used (the fake server quotes the first sentence): done with the whole XP, the sentence kept for the patterns
+    learner.events.clear()
+    r = learner.quest_claim(chat, q["id"])
+    assert r["used"] is True and r["quote"] == "I stay at home since my leg hurts."
+    st = learner.quests(chat)
+    assert st["active"] == [] and st["done"][0]["id"] == q["id"] and "pending_fix" not in st["done"][0]
+    assert st["done"][0]["why"] == 'A reason with because: you used it! "I stay at home since my leg hurts."'
+    assert _quest_xp(learner) == [pytest.approx(1.5)] and learner.quality()["builder_claim_ok"] == 1
+    misses = learner.game_state(chat)["misses"]
+    assert [(m["pattern"], m["sentence"]) for m in misses] == [("en_because", "I stay at home since my leg hurts.")]
+    assert len(fake["log"]) == n + 3 and lanes == [LLM.ASKED] * 3
+    assert S.meta_get("learn_claims") == {"day": learner._today(), "n": 3}
+    # at most five a day; a quest that is gone or no builder quest
+    q2 = _builder(nb, learner, monkeypatch, chat, "but")
+    S.meta_set("learn_claims", {"day": learner._today(), "n": 5})
+    with pytest.raises(nb["LearnError"], match="5 times a day"):
+        learner.quest_claim(chat, q2["id"])
+    S.meta_set("learn_claims", {"day": "2000-01-01", "n": 5})  # a new day
+    _answer(fake, {"used": False, "quote": ""})
+    assert learner.quest_claim(chat, q2["id"])["used"] is False
+    with pytest.raises(nb["LearnError"], match="no longer there"):
+        learner.quest_claim(chat, "q-gone")
+    learner.quest_skip(chat, q2["id"])
+    _answer(fake, QUEST)
+    story_q = learner.quest_new(chat)
+    with pytest.raises(nb["LearnError"], match="Only English"):
+        learner.quest_claim(chat, story_q["id"])
+    # the misses keep the last 50
+    S.meta_set("learn_pattern_misses", [{"pattern": "en_so", "sentence": f"s{i}", "at": i} for i in range(60)])
+    assert [m["sentence"] for m in learner.pattern_misses()] == [f"s{i}" for i in range(10, 60)]
 
 
 # ---------- Rebuild ----------

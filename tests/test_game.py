@@ -12,7 +12,8 @@ from conftest import wait_idle
 from test_lang import _german_story
 
 GAME_KEYS = ("learn_reader", "learn_chunks", "learn_badges", "learn_stats", "learn_daily", "learn_boss", "learn_boss_open",
-             "learn_new_day", "learn_boss_done", "learn_bad", "learn_rebuild", "learn_day")
+             "learn_new_day", "learn_boss_done", "learn_bad", "learn_rebuild", "learn_day", "learn_claims",
+             "learn_pattern_misses")
 
 
 @pytest.fixture(autouse=True)
@@ -538,7 +539,7 @@ def test_badges_and_game_state(engine, nb, fake, learner, monkeypatch):
     assert next(b for b in badges if b["id"] == "words_50")["at"] and next(b for b in badges if b["id"] == "first_boss")["at"] is None
     state = learner.game_state(chat)
     assert set(state) == {"chat_id", "on", "lang", "reader", "quests", "chunks", "boss", "badges", "daily", "collection",
-                          "quality", "bad", "readers", "bosses", "en_on", "quality_test"}
+                          "quality", "bad", "readers", "bosses", "en_on", "quality_test", "misses"}
     assert state["on"] and state["lang"] == "de" and state["reader"]["band"] == "A0" and len(state["chunks"]) == 6
     assert state["collection"] == {"total": 50, "mastered": 0} and state["daily"] == {"done_today": False, "due": 5}
     assert state["boss"]["ready"] is False and state["quests"]["active"] == []

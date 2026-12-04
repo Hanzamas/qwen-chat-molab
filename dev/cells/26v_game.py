@@ -30,6 +30,17 @@ Return ONLY JSON: {{"done": ["quest id"], "quote": {{"quest id": "the exact word
 "why": {{"quest id": "a short, warm reason in English"}}}} ("done" is an empty list when no quest is complete; "quote"
 copies the words of the message as written)."""
 
+GAME_CLAIM = """A player who is learning English has this small goal in a roleplay story: use the structure "{title}".
+{goal}
+An example of it: "{example}"
+
+English sentences the player wrote:
+{sentences}
+
+Does one of these sentences use this structure as a real clause? A grammar mistake or a typo is fine. The keyword alone
+in another meaning, a question about the words, or a fragment without a verb does not count.
+Return ONLY JSON: {{"used": true or false, "quote": "the sentence that uses it, copied exactly as written, or empty"}}"""
+
 GAME_BOSS = """Write a short voicemail that {who} leaves for the player in a roleplay story. The player is learning {lang}
 and reads at level {band}; write it one step harder, at {step}: {size}. It fits the story so far:
 {scene}
@@ -115,6 +126,14 @@ class GameMixin:
     BOSS_REPLY_EN = (30.0, 25.0, 20.0, 5.0)
     # the English track (chat setting learn_game_en): builder quests from GAME_PATTERNS, Rebuild and talk XP
     PATTERN_RECENT, STRETCH = 5, 0.3   # patterns a new builder quest must not repeat; the chance of one band above
+    # the builder judge's gates: a sentence of at least 5 words, no near copy of the example (word Jaccard), no line of
+    # the last 3 story replies (share of its words found there, in order)
+    BUILDER_WORDS, BUILDER_COPY, BUILDER_STORY, BUILDER_REPLIES = 5, 0.6, 0.8, 3
+    # a builder quest gives half its XP at the hit and the other half when the message's correction says the sentence
+    # is right (or none comes: corrections off, failed, or not here after FIX_WAIT seconds)
+    FIX_WAIT = 120.0
+    # "I did use it": claims a day, and the sentences the patterns missed that are kept (meta learn_pattern_misses)
+    CLAIM_DAY, MISSES_KEEP = 5, 50
     REBUILD_XP, TALK_XP, DAY_CAP = 0.2, 0.2, 2.0   # a Rebuild right at once, a good shadowing; each at most 2.0 a day
     TALK_MIN = 60        # the shadowing score that gives talk XP
     REBUILD_WORDS, REBUILD_CHUNKS, REBUILD_OPEN, REBUILD_RECENT = (4, 14), (3, 7), 5, 20
@@ -628,6 +647,7 @@ class GameMixin:
             return False
         typed = self._typed(m)
         inserted, names = (m.get("meta") or {}).get("inserted") or [], Reader.names(c["cards"])
+        self._builder_settle_due(chat_id)  # a half still waiting after FIX_WAIT (its timer lost to a restart): given now
         n = self.own_words(typed, lang, inserted, names)
         if n:
             self._gain(chat_id, lang, min(self.WORD_XP_MAX, self.WORD_XP * n), "own words")
@@ -955,23 +975,288 @@ class GameMixin:
         self._event(chat_id, {"type": "quest_new", "quest": quest})
         return quest
 
+    @classmethod
+    def _builder_units(cls, text, inserted=()):
+        """The English sentences of a message as the reader wrote them (lang_sentences), a roleplay action between
+        asterisks apart from the words around it ("*sighs* Walking to the door, I ...")."""
+        out = []
+        for s in cls.lang_sentences(text, "en", inserted):
+            for part in re.split(r"\*+", s):
+                part = part.strip(" _~-–—\"'“”„«»")
+                if part and part not in out:
+                    out.append(part)
+        return out
+
+    @staticmethod
+    def _story_sents(text):
+        """The sentences of a story reply, and those of its quoted lines on their own."""
+        t = str(text or "")
+        return TXT.sentences(t) + [s for m in TXT.QUOTE.finditer(t) for s in TXT.sentences(m.group(1))]
+
+    @staticmethod
+    def _in_order(words, other):
+        """How many of `words` are in `other`, in order (the longest common subsequence)."""
+        prev = [0] * (len(other) + 1)
+        for a in words:
+            cur = [0]
+            for j, b in enumerate(other):
+                cur.append(prev[j] + 1 if a == b else max(prev[j + 1], cur[j]))
+            prev = cur
+        return prev[-1]
+
+    @classmethod
+    def builder_match(cls, text, pat, story=(), inserted=()):
+        """The English builder judge for one pattern (no model): the first English sentence of a player message that
+        has the pattern once keyword typos are fixed (en_fix_keywords) and that the reader built: at least
+        BUILDER_WORDS words, not the quest's example or a near copy of it (word Jaccard BUILDER_COPY or more), not a
+        line of the story (BUILDER_STORY of its words, in order, in one sentence of `story`: the last replies' texts).
+        {"hit": the sentence as written or None, "gates": the gates that stopped a sentence with the pattern
+        ("builder_short", "builder_copy"), "fixed": the hit needed a typo fix}."""
+        ex = set(Freq.tokens(en_fix_keywords(pat.get("example") or "")))
+        lines = [Freq.tokens(s) for r in story or () for s in cls._story_sents(r)]
+        gates = []
+        for s in cls._builder_units(text, inserted):
+            fixed = en_fix_keywords(s)
+            if not re.search(pat["re"], fixed, re.I):
+                continue
+            words = Freq.tokens(fixed)
+            ws = set(words)
+            if len(words) < cls.BUILDER_WORDS:
+                gates.append("builder_short")
+                continue
+            if (ex and len(ws & ex) / len(ws | ex) >= cls.BUILDER_COPY) or \
+                    any(cls._in_order(words, line) >= cls.BUILDER_STORY * len(words) for line in lines):
+                gates.append("builder_copy")
+                continue
+            return {"hit": s, "gates": gates, "fixed": not re.search(pat["re"], s, re.I)}
+        return {"hit": None, "gates": gates, "fixed": False}
+
+    def _builder_story(self, chat_id, before):
+        """The texts of the last BUILDER_REPLIES story replies before message `before` (the builder judge's copy
+        check)."""
+        try:
+            path = self.store.path(chat_id)
+        except Exception:
+            return []
+        ids = [m["id"] for m in path]
+        path = path[:ids.index(before)] if before in ids else path
+        return [m["content"] for m in path if m["role"] == "assistant" and (m.get("content") or "").strip()
+                and not m.get("ooc")][-self.BUILDER_REPLIES:]
+
     def _builder_judge(self, chat_id, uid, typed, inserted=()):
         """The English builder quests a player message completes (no model call): one of its English sentences, as
-        the reader wrote it, has the quest's pattern. The quests done."""
+        the reader wrote it, has the quest's pattern (builder_match, against the last story replies; its gates are
+        counted). A quest done gives half its XP at once; the other half waits for the message's correction (A3:
+        builder_settle) when one will look at the sentence, else it comes at once too. The quests done."""
         active = [x for x in self._quests(chat_id)["active"] if x.get("kind") == "builder"]
         if not active:
             return []
-        sents = self.lang_sentences(typed, "en", inserted)
         pats = {p["id"]: p for p in GAME_PATTERNS.get("en") or []}
-        done = []
+        story = self._builder_story(chat_id, uid)
+        done, wait = [], False
         for quest in active:
             pat = pats.get(quest.get("pattern"))
-            hit = next((s for s in sents if pat and re.search(pat["re"], s, re.I)), None)
-            if hit:
-                why = f'{quest["title"]}: you built it! "{self._clean(hit, 160)}"'
-                if self._quest_done(chat_id, quest["id"], why, uid):
-                    done.append(quest["id"])
+            if not pat:
+                continue
+            res = self.builder_match(typed, pat, story=story, inserted=inserted)
+            for g in res["gates"]:
+                self._gate(g)
+            hit = res["hit"]
+            if not hit:
+                continue
+            if res["fixed"]:
+                self._gate("builder_typo_fixed")
+            xp = float(quest.get("xp") or self.QUEST_XP)
+            coming = self._fix_coming(chat_id, typed, hit)
+            why = f'{quest["title"]}: you built it! "{self._clean(hit, 160)}"'
+            pending = {"pending_fix": {"uid": uid, "sentence": hit, "xp": round(xp / 2, 3),
+                                       "at": int(time.time())}} if coming else None
+            if self._quest_done(chat_id, quest["id"], why, uid, xp=xp / 2 if coming else xp, extra=pending):
+                done.append(quest["id"])
+                wait = wait or coming
+        if wait:
+            self._fix_check(chat_id, uid)  # the correction may have come first
+            t = threading.Timer(self.FIX_WAIT, self._fix_timeout, args=(chat_id, uid))
+            t.daemon = True
+            t.start()
         return done
+
+    def _fix_coming(self, chat_id, typed, sentence):
+        """A correction will look at this English sentence of a player message: corrections are on in the chat
+        (learn_correct) and the text they check (foreign_part) holds the sentence."""
+        if not ((self.store.chat(chat_id) or {}).get("settings") or {}).get("learn_correct", True):
+            return False
+        try:
+            lang, original, langs = self.foreign_part(typed)
+        except Exception:
+            return False
+        return bool(lang) and "en" in langs and self.norm(sentence) in self.norm(original)
+
+    def _fix_check(self, chat_id, uid):
+        """Builder quests waiting on message `uid` settled now when its correction is there already (or failed)."""
+        meta = (self.store.msg(uid) or {}).get("meta") or {}
+        if isinstance(meta.get("correction"), dict):
+            self.builder_settle(chat_id, uid, meta["correction"])
+        elif meta.get("correction_error"):
+            self.builder_settle(chat_id, uid, None)
+
+    def _fix_timeout(self, chat_id, uid):
+        if self.dead:
+            return
+        try:
+            self._fix_check(chat_id, uid)
+            self.builder_settle(chat_id, uid, None)  # no correction in FIX_WAIT seconds: the other half anyway
+        except Exception:
+            pass  # the next player message settles it (_builder_settle_due)
+
+    def _builder_settle_due(self, chat_id):
+        """Builder quests still waiting for a correction after FIX_WAIT seconds (their timer was lost) settled now."""
+        try:
+            now = time.time()
+            uids = {x["pending_fix"].get("uid") for x in self._quests(chat_id)["done"]
+                    if isinstance(x.get("pending_fix"), dict)
+                    and now - float(x["pending_fix"].get("at") or 0) >= self.FIX_WAIT}
+            for uid in uids:
+                self._fix_check(chat_id, uid)
+                self.builder_settle(chat_id, uid, None)
+        except Exception:
+            pass  # bookkeeping never stops a turn
+
+    @classmethod
+    def _counterpart(cls, sentence, text):
+        """The sentence of `text` closest to `sentence` (most of its words, in order): a sentence's form in the
+        corrected message. "" when no sentence shares a word."""
+        words = Freq.tokens(sentence)
+        best, score = "", 0.0
+        for s in cls._story_sents(text):
+            for part in re.split(r"\*+", s):
+                part = part.strip(" _~-–—\"'“”„«»")
+                w = Freq.tokens(part)
+                if w and words:
+                    sc = cls._in_order(words, w) / max(len(words), len(w))
+                    if sc > score:
+                        best, score = part, sc
+        return best
+
+    @classmethod
+    def builder_verdict(cls, pat, sentence, correction):
+        """(right, the right form) of a builder quest's sentence from its message's correction (no model): right when
+        the correction says ok, or the sentence's corrected or natural form still has the pattern; else the corrected
+        form. No correction (None): right, unchecked."""
+        if not isinstance(correction, dict) or correction.get("ok"):
+            return True, ""
+        forms = [cls._counterpart(sentence, correction.get(k) or "") for k in ("corrected", "natural")]
+        if pat and any(f and re.search(pat["re"], en_fix_keywords(f), re.I) for f in forms):
+            return True, ""
+        return False, forms[0] or cls._clean(correction.get("corrected"), 200)
+
+    def builder_settle(self, chat_id, uid, correction=None):
+        """The builder quests message `uid` did, once its correction is known (correction: its meta "correction"), or
+        once none will come (None): right → the other half of the XP, and a ✓ on "why" when the correction checked it;
+        almost right → no more XP, and "fix" is the right form ('Almost! The right form: "..."'). Each sends quest_fix
+        {qid, right, fix, checked, quest}. Settles each quest once (the correction and the judge come in either
+        order). Returns the quests settled."""
+        pats = {p["id"]: p for p in GAME_PATTERNS.get("en") or []}
+        out = []
+        with self.store.lock:
+            q = self._quests(chat_id)
+            for i, x in enumerate(q["done"]):
+                pf = x.get("pending_fix")
+                if not isinstance(pf, dict) or pf.get("uid") != uid:
+                    continue
+                right, form = self.builder_verdict(pats.get(x.get("pattern")), str(pf.get("sentence") or ""),
+                                                   correction)
+                checked = isinstance(correction, dict)
+                x = {k: v for k, v in x.items() if k != "pending_fix"}
+                if right and checked:
+                    x["why"] = (str(x.get("why") or "") + " ✓").strip()
+                if not right:
+                    x["fix"] = f'Almost! The right form: "{self._clean(form, 200)}"'
+                q["done"][i] = x
+                out.append((x, right, checked, float(pf.get("xp") or 0)))
+            if out:
+                self._save_quests(chat_id, q)
+        for x, right, checked, half in out:
+            if right and half > 0:
+                self._gain(chat_id, x.get("lang") or "en", half, "quest")
+            self._event(chat_id, {"type": "quest_fix", "qid": x["id"], "right": right, "fix": x.get("fix", ""),
+                                  "checked": checked, "quest": x})
+        return [x for x, *_ in out]
+
+    # ---------- "I did use it": the reader claims a builder quest the patterns missed (one model call) ----------
+
+    def _own_english(self, chat_id, n=3):
+        """[(message id, its English sentences as the reader wrote them)] of the reader's last n messages."""
+        try:
+            path = self.store.path(chat_id)
+        except Exception:
+            return []
+        out = []
+        for m in [m for m in path if m["role"] == "user"][-n:]:
+            sents = self.lang_sentences(self._typed(m), "en", (m.get("meta") or {}).get("inserted") or [])
+            if sents:
+                out.append((m["id"], sents))
+        return out
+
+    def quest_claim(self, chat_id, qid, stop=None):
+        """"I did use it" on an active builder quest: one model call (run it in the reader's lane) reads the English
+        sentences of the reader's last 3 messages (own words) and says whether one uses the structure; its quote must
+        be in them (_quote_ok). Used: the quest is done with its full XP (gate builder_claim_ok) and the sentence goes
+        to meta learn_pattern_misses (the last MISSES_KEEP: {"pattern", "sentence", "at"}) to improve the patterns.
+        Not used: a friendly line with the example (gate builder_claim_no). At most CLAIM_DAY claims a day.
+        {"used", "line", "quote", "quests"}, or None when cancelled."""
+        stop = stop or self.halt
+        quest = next((x for x in self._quests(chat_id)["active"] if x.get("id") == qid), None)
+        if not quest:
+            raise self.Error("That quest is no longer there.")
+        if quest.get("kind") != "builder":
+            raise self.Error("Only English sentence quests can be checked like this.")
+        day = self._today()
+        claims = self.store.meta_get("learn_claims") or {}
+        if not isinstance(claims, dict) or claims.get("day") != day:
+            claims = {"day": day, "n": 0}
+        if int(claims.get("n") or 0) >= self.CLAIM_DAY:
+            raise self.Error(f"You can ask {self.CLAIM_DAY} times a day. Try again tomorrow!")
+        example = quest.get("example") or ""
+        msgs = self._own_english(chat_id)
+        sents = [s for _, ss in msgs for s in ss]
+        if not sents:
+            return {"used": False, "quote": "", "quests": self.quests(chat_id),
+                    "line": f'No English sentence of yours yet. Try one like this: "{example}"'}
+        prompt = GAME_CLAIM.format(title=quest.get("title", ""), goal=quest.get("goal", ""), example=example,
+                                   sentences="\n".join(f"- {s}" for s in sents[-12:]))
+        with LLM_CLIENT.lane(LLM.ASKED):  # the reader waits for it
+            got = self._ask_json(self._ctx(chat_id), prompt, 200, stop, temperature=0.1)
+        if self.dead or stop.is_set():
+            return None
+        with self.store.lock:
+            claims = self.store.meta_get("learn_claims") or {}
+            if not isinstance(claims, dict) or claims.get("day") != day:
+                claims = {"day": day, "n": 0}
+            claims["n"] = int(claims.get("n") or 0) + 1
+            self.store.meta_set("learn_claims", claims)
+        quote = self._clean(got.get("quote"), 300)
+        where = next(((uid, s) for uid, ss in msgs for s in ss if quote and self._quote_ok(quote, s, "en")), None)
+        if got.get("used") is not True or not where:
+            self._gate("builder_claim_no")
+            return {"used": False, "quote": "", "quests": self.quests(chat_id),
+                    "line": f'Not yet. Try a sentence like this one: "{example}"'}
+        uid, sentence = where
+        why = f'{quest["title"]}: you used it! "{self._clean(sentence, 160)}"'
+        if not self._quest_done(chat_id, qid, why, uid, xp=float(quest.get("xp") or self.QUEST_XP)):
+            raise self.Error("That quest is no longer there.")
+        self._gate("builder_claim_ok")
+        with self.store.lock:
+            rows = [x for x in self.store.meta_get("learn_pattern_misses") or [] if isinstance(x, dict)]
+            rows.append({"pattern": quest.get("pattern", ""), "sentence": sentence, "at": round(time.time(), 1)})
+            self.store.meta_set("learn_pattern_misses", rows[-self.MISSES_KEEP:])
+        return {"used": True, "quote": sentence, "quests": self.quests(chat_id),
+                "line": f"You did! {quest['title']}: done."}
+
+    def pattern_misses(self):
+        """The sentences the builder patterns missed and the reader showed ("I did use it"): [{"pattern", "sentence",
+        "at"}], oldest first."""
+        return [x for x in self.store.meta_get("learn_pattern_misses") or [] if isinstance(x, dict)][-self.MISSES_KEEP:]
 
     def _drop_quest(self, chat_id, qid, kind):
         """An active quest out, remembered as skipped or bad (a new quest must not repeat it). Returns it."""
@@ -1061,14 +1346,16 @@ class GameMixin:
             self._quest_done(chat_id, i, why.get(i, ""), uid)
         return {"done": kept, "why": why}
 
-    def _quest_done(self, chat_id, qid, why, uid):
+    def _quest_done(self, chat_id, qid, why, uid, xp=None, extra=None):
+        """An active quest done: moved to done (with `extra` fields), XP (its "xp", or `xp`), quest_done, badges. The
+        quest, or None when it is no longer active."""
         with self.store.lock:
             q = self._quests(chat_id)
             quest = next((x for x in q["active"] if x.get("id") == qid), None)
             if not quest:
                 return None
             q["active"] = [x for x in q["active"] if x.get("id") != qid]
-            quest = {**quest, "done_at": round(time.time(), 1), "why": why, "done_by": uid}
+            quest = {**quest, "done_at": round(time.time(), 1), "why": why, "done_by": uid, **(extra or {})}
             q["done"].append(quest)
             self._save_quests(chat_id, q)
             stats = self.store.meta_get("learn_stats") or {}
@@ -1077,8 +1364,8 @@ class GameMixin:
         if quest.get("reward"):
             self._add_note(chat_id, f"The player just reached a small goal ({quest['title']}). Let this happen in the story "
                                     f"now, naturally: {quest['reward']}", after=uid)
-        self._gain(chat_id, quest.get("lang") or self._game_lang(chat_id), float(quest.get("xp") or self.QUEST_XP),
-                   "quest")
+        self._gain(chat_id, quest.get("lang") or self._game_lang(chat_id),
+                   float(quest.get("xp") or self.QUEST_XP) if xp is None else float(xp), "quest")
         self._event(chat_id, {"type": "quest_done", "quest": quest, "why": why})
         self._badge(chat_id, "first_quest")
         if stats["quests"] >= 10:
@@ -1364,12 +1651,13 @@ class GameMixin:
     @classmethod
     def _pattern_hit(cls, text, pattern_id):
         """The first English sentence of `text` (lang_sentences: as written, translations in parentheses out) that has
-        the sentence pattern `pattern_id` of GAME_PATTERNS["en"] (its regex, case-insensitive), or None. Only the
-        regex: the builder judge's gates (length, copies) are not applied here."""
+        the sentence pattern `pattern_id` of GAME_PATTERNS["en"] (its regex, case-insensitive, after keyword typos are
+        fixed: en_fix_keywords), or None. The builder judge's gates (length, copies) are not applied here."""
         pat = cls._pattern_of(pattern_id)
         if not pat:
             return None
-        return next((s for s in cls.lang_sentences(text, "en") if re.search(pat["re"], s, re.I)), None)
+        return next((s for s in cls.lang_sentences(text, "en") if re.search(pat["re"], en_fix_keywords(s), re.I)),
+                    None)
 
     @classmethod
     def _patterns_used(cls, text, low="B1"):
@@ -1725,7 +2013,9 @@ class GameMixin:
             in_lang = self.own_words(reply, lang) > 0
             ok = bool(fix and fix["ok"])
             if pid:  # the English boss asked for a structure: used and right 30, used 25, English 20, else 5
-                hit = in_lang and bool(self._pattern_hit(reply, pid))
+                # the builder judge's gates: typos fixed, a real sentence, not the example or a line of the voicemail
+                pat = self._pattern_of(pid)
+                hit = in_lang and bool(pat) and bool(self.builder_match(reply, pat, story=[b.get("text") or ""])["hit"])
                 R = self.BOSS_REPLY_EN
                 pts = R[0] if hit and ok else R[1] if hit else R[2] if in_lang else R[3]
             else:
@@ -2011,7 +2301,8 @@ class GameMixin:
         ...}, "badges", "daily": {"done_today", "due"}, "collection": {"total", "mastered"}, "quality": {gate: count}
         (what the quality gates caught), "bad": [{"kind", "text", "at"}] (what the reader marked bad, the last 20),
         "readers": {lang: reader}, "bosses": {lang: boss status}, "en_on": the English track, "quality_test": the last
-        quality test or None}. "reader" and "boss" are the story language's."""
+        quality test or None, "misses": pattern_misses() (sentences the builder patterns missed)}. "reader" and "boss"
+        are the story language's."""
         chat = self.store.chat(chat_id) if chat_id else None
         c = self.prompt.ctx(chat_id) if chat else None
         on = bool(c) and Reader.game_on(c)
@@ -2028,4 +2319,4 @@ class GameMixin:
                 "daily": {"done_today": self._daily_done_today(), "due": due},
                 "collection": {"total": col["total"], "mastered": col["mastered"]}, "quality": self.quality(),
                 "bad": [x for x in self.store.meta_get("learn_bad") or [] if isinstance(x, dict)][-self.BAD_KEEP:],
-                "quality_test": self.quality_test_state()}
+                "quality_test": self.quality_test_state(), "misses": self.pattern_misses()}

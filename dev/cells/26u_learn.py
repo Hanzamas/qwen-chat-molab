@@ -448,6 +448,10 @@ class Learner(GameMixin):
             if not m or m["chat_id"] != chat_id or self._typed(m) != typed or (m.get("meta") or {}).get("correction"):
                 return
             self.store.update_message(uid, meta={**(m.get("meta") or {}), "correction_error": str(error)[:300]})
+        try:
+            self.builder_settle(chat_id, uid, None)  # no correction: a builder quest's second half of XP anyway
+        except Exception:
+            pass
         self.engine.emit("history", chat_id)
 
     def _correction(self, lang, original, got):
@@ -470,7 +474,8 @@ class Learner(GameMixin):
 
     def correct(self, chat_id, uid, stop=None, expect=None):
         """Check the German or English of one player message; kept in its meta "correction". A correction with
-        mistakes adds a mistake card. Writing points: +2 when it was right, +1 when it had mistakes.
+        mistakes adds a mistake card. Writing points: +2 when it was right, +1 when it had mistakes. English builder
+        quests the message did get the second half of their XP, or the right form (builder_settle).
         An unusable answer is noted as "correction_error" (the page offers to try again); a stopped one is not.
         expect: the text the caller means (the message must still say it)."""
         m = self.store.msg(uid)
@@ -501,6 +506,12 @@ class Learner(GameMixin):
         self.skill_add(lang, "write", 2 if data["ok"] else 1, chat_id)
         if not data["ok"]:
             self.engine.vocab_add(original[:500], data["corrected"], "; ".join(data["why"]), data["natural"], lang, "mistake")
+        try:
+            # builder quests this message did: the second half of their XP when the sentence is right, else its right
+            # form (the judge may come later: it looks for the correction itself)
+            self.builder_settle(chat_id, uid, data)
+        except Exception:
+            pass
         try:
             if data["ok"] and self.game_on(chat_id, c):  # each language of the message that counts in this chat
                 inserted, names = (m.get("meta") or {}).get("inserted") or [], Reader.names(c["cards"])
