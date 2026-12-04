@@ -216,6 +216,7 @@ class Translator:
                                 max_tokens=max_tokens + thinking_budget(c["preset"], "off"), stop=stop or self.halt)
         return self.engine._json(acc["content"]) or {}
 
+    @traced("translate", ids=True)
     def translate(self, chat_id, root, stop=None):
         """Translate one reply (a bot turn, keyed by its first message) and keep it with that message. True when done."""
         stop = stop or self.halt
@@ -310,6 +311,7 @@ class Translator:
             return out
         return {"text": text, "chunks": chunks, "en": side("en"), "id": side("id")}
 
+    @traced("word_order")
     def word_order(self, chat_id, text, lang_label="German", stop=None):
         """Chunks of a foreign line with roles and a literal gloss, and their order in natural English and Indonesian.
         Kept per sentence: asking again costs nothing (the background breakdown fills the same entries).

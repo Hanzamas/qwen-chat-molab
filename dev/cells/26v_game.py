@@ -927,7 +927,8 @@ class GameMixin:
                 info["template"] = True
             return fields
         fields, _ = GATES.run("quest", make, [Gate("quest_pick", "quest", pick, counted=False)], fallback=template,
-                              fallback_gate="quest_template", store=self.store, tpl="GAME_QUEST")
+                              fallback_gate="quest_template", store=self.store, tpl="GAME_QUEST",
+                              trace={"chat_id": chat_id})
         return fields
 
     def _pattern_pick(self, recent=()):
@@ -1263,7 +1264,7 @@ class GameMixin:
                 return "not used, or the quote is not one of the reader's sentences"
             return GateHit(fail=False, out=where)
         where, rec = GATES.run("claim", make, [Gate("builder_claim_no", "claim", quoted)], store=self.store,
-                               tpl="GAME_CLAIM")
+                               tpl="GAME_CLAIM", trace={"chat_id": chat_id})
         if rec["cancelled"]:
             return None
         if not where:
@@ -1371,7 +1372,7 @@ class GameMixin:
             return GateHit(fail=False, n=missing) if missing else None
         jctx = {"kept": []}
         got, rec = GATES.run("judge", make, [Gate("judge_no_quote", "judge", quoted)], ctx=jctx, store=self.store,
-                             tpl="GAME_JUDGE")
+                             tpl="GAME_JUDGE", trace={"chat_id": chat_id, "mid": uid})
         if rec["cancelled"]:
             return None
         kept = jctx["kept"]
@@ -1891,8 +1892,9 @@ class GameMixin:
 
         def solve(data, _ctx):
             qs = ctx["qs"]
-            solved = self._boss_answers(c, GAME_BOSS_SOLVE.format(lang=Lang.LABEL.get(lang, lang), text=data["text"],
-                                                                  questions=self._boss_qtext(qs)), len(qs), stop)
+            with LLM_CLIENT.trace(by="solve"):
+                solved = self._boss_answers(c, GAME_BOSS_SOLVE.format(lang=Lang.LABEL.get(lang, lang), text=data["text"],
+                                                                      questions=self._boss_qtext(qs)), len(qs), stop)
             if solved is None:
                 raise GateStop()
             wrong = sum(1 for q, a in zip(qs, solved) if a is not None and a != q["answer"])
@@ -1904,7 +1906,8 @@ class GameMixin:
 
         def guess(data, _ctx):
             kept = ctx["qs"]
-            guessed = self._boss_answers(c, GAME_BOSS_GUESS.format(questions=self._boss_qtext(kept)), len(kept), stop)
+            with LLM_CLIENT.trace(by="guess"):
+                guessed = self._boss_answers(c, GAME_BOSS_GUESS.format(questions=self._boss_qtext(kept)), len(kept), stop)
             if guessed is None:
                 raise GateStop()
             easy = [a == q["answer"] for q, a in zip(kept, guessed)]
@@ -1962,7 +1965,7 @@ class GameMixin:
             data, _ = GATES.run("boss", make, self._boss_gates(c, lang, stop, names, trace, ctx), tries=self.BOSS_TRIES,
                                 ctx=ctx, fail_gate="boss_failed", store=self.store,
                                 error=self.Error("The boss could not be made well this time. Try again in a minute."),
-                                tpl="GAME_BOSS+EN" if en else "GAME_BOSS")
+                                tpl="GAME_BOSS+EN" if en else "GAME_BOSS", trace={"chat_id": sid})
         if data is None:
             return None
         out = {"from": who, **data}
@@ -2290,7 +2293,8 @@ class GameMixin:
                 continue
             cancel = AnyEvent(e.bg_cancel, self.halt, *mine)
             t0 = time.time()
-            with GATES.sink() as sink:  # this thread's gate counts go to the test, never to the reader's line
+            # this thread's gate counts go to the test, never to the reader's line; its requests are marked as the test's
+            with GATES.sink() as sink, LLM_CLIENT.trace(chat_id=sid, test=True, turn=None, mid=None):
                 try:
                     c = self.prompt.ctx(sid)
                     row = (self._qt_boss if kind == "boss" else self._qt_quest)(sid, c, lang, cancel)

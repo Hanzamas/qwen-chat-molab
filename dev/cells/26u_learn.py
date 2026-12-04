@@ -501,7 +501,7 @@ class Learner(GameMixin):
             data = self._correction(lang, original, got)
             return GateHit(fail=False, n=0, out=data) if data else "no usable correction"
         data, rec = GATES.run("correction", make, [Gate("correction_json", "correction", usable, counted=False)],
-                              store=self.store, tpl="LEARN_CORRECT")
+                              store=self.store, tpl="LEARN_CORRECT", trace={"chat_id": chat_id, "mid": uid})
         if rec["cancelled"]:
             return None  # cancelled, not failed: done again later
         if not data:
@@ -539,6 +539,7 @@ class Learner(GameMixin):
                                     tr_rule='always "" (empty).' if lang == "en" else 'the English of "natural".',
                                     id_style=LEARN_ID_STYLE)
 
+    @traced("correction")
     def _check_text(self, chat_id, lang, text, stop=None):
         """The correction shape for a text that is no stored message (a boss reply), or None. Nothing is stored."""
         lang = lang if lang in Lang.LABEL else "de"
@@ -549,6 +550,7 @@ class Learner(GameMixin):
 
     # ---------- writing help, subjects, cards ----------
 
+    @traced("help_write")
     def help_write(self, chat_id, text, lang=None, stop=None):
         """Turn the player's draft into a line in the story's target language (English when the draft is mostly English):
         simple (A2), at the reader's level, and the way a local says it, each with English and Indonesian."""
@@ -587,6 +589,7 @@ class Learner(GameMixin):
             return None
         return {"input": text, "lang": lang, "options": options, "action": str(got.get("action") or "").strip()}
 
+    @traced("switch")
     def switch_subject(self, chat_id, text, stop=None):
         """One German sentence for every subject, with the words that changed. Kept per sentence."""
         text = self._unquote(text)[:300]
@@ -653,6 +656,7 @@ class Learner(GameMixin):
                 uniq.append(x)
         return uniq
 
+    @traced("meanings")
     def meanings(self, c, lines, stop=None):
         """English and Indonesian meanings of lines: [{"en", "id"}] ("" where it could not be made). Kept per line."""
         out = [self.store.meta_get("mn:" + Translator.digest(x)) for x in lines]
@@ -669,6 +673,7 @@ class Learner(GameMixin):
                         self.store.meta_set("mn:" + Translator.digest(lines[i]), out[i])
         return [x or {"en": "", "id": ""} for x in out]
 
+    @traced("challenge")
     def challenge(self, chat_id, lang="de", stop=None):
         """The Indonesian meaning of a line from the recent story; the reader writes it in `lang`."""
         lang = "en" if lang == "en" else "de"
@@ -687,6 +692,7 @@ class Learner(GameMixin):
             raise LearnError("Couldn't get the meaning of a story line from the model. Try again.")
         return {"lang": lang, "prompt_id": mean["id"], "ref": ref, "source": "story"}
 
+    @traced("challenge")
     def challenge_check(self, chat_id, answer, ref, lang, prompt_id="", stop=None):
         """The reader's answer to a challenge: the correction shape, the reference and a score 0-100."""
         answer = str(answer or "").strip()[:1000]
@@ -805,6 +811,7 @@ class Learner(GameMixin):
             self.store.update_message(root, meta={**meta, **values, "learn_h": {**(meta.get("learn_h") or {}), part: h}})
         return True
 
+    @traced("study", ids=True)
     def study(self, chat_id, root, stop=None):
         """Background work on one reply (keyed by its first message): its German lines broken down (kept per sentence
         and per line), their nouns ("nouns" in the meta) and new words (cards, when learn_vocab is on), and the hard

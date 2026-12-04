@@ -1,7 +1,7 @@
 UI_APP_JS = r"""
 const MAX_FILE = 25 * 1024 * 1024;
-const TAB_ICONS = { chat: "sliders", story: "book", cards: "card", memory: "bookmark", model: "cpu", learn: "learn" };
-const TAB_NAMES = { chat: "Chat", story: "Story", cards: "Cards", memory: "Memory", model: "Model", learn: "Learn" };
+const TAB_ICONS = { chat: "sliders", story: "book", cards: "card", memory: "bookmark", model: "cpu", learn: "learn", debug: "tool" };
+const TAB_NAMES = { chat: "Chat", story: "Story", cards: "Cards", memory: "Memory", model: "Model", learn: "Learn", debug: "Debug" };
 const KIND_ICON = { chat: "chat", rp: "book", group: "users", studio: "sparkles" };
 // Values the server stores or compares (knowledge kinds, truth and sources, thread kinds and statuses, proposal and
 // fact status, fame, reply length, lore kinds) stay as they are; only the text on screen is English. An unknown value
@@ -123,7 +123,9 @@ function render({ model, el }) {
     req: {}, modalQueue: [], dictGen: 0, guards: new Map(),
     // game mode: its panel for the open chat, the word collection and its filter, the daily five, the boss, and per
     // chat the text inserted into the draft (phrase chips, writing help): it goes with the message as not typed
-    game: null, coll: null, collF: "all", collN: 120, daily: null, boss: null, bossOpen: false, ins: new Map() };
+    game: null, coll: null, collF: "all", collN: 120, daily: null, boss: null, bossOpen: false, ins: new Map(),
+    // the trace (Debug tab) and the "Why?" view of replies (id -> {open, wait, error, lines, requests, n})
+    trace: null, traceKind: "", traceWait: false, why: new Map() };
   const rootActive = () => el.getRootNode().activeElement || document.activeElement;
   const els = new Map();
   const fol = follower(scroll, (on) => { $(".qr-jump").hidden = on; });
@@ -603,7 +605,9 @@ function render({ model, el }) {
     const ba = (act, ic, title) => b(act, ic, title, it.answer_id || it.id);
     if (it.kind === "user") return `<div class="qr-actions">${sw}${it.has_note ? b("note-view", "eye", "System note for this turn") : ""}${b("copy", "copy", "Copy")}${b("edit", "edit", "Edit (creates a branch)")}${b("pin", "pin", it.pinned ? "Unpin" : "Pin")}${b("branch", "branch", "Branch from here")}${b("delete", "trash", "Delete")}</div>`;
     const drama = storyChat() && !it.ooc ? `<button class="qr-icon qr-xs qr-drama ${state.playing === it.root ? "on" : ""}" data-act="drama" data-id="${it.id}" title="Audio drama: read this reply aloud" aria-label="Audio drama: read this reply aloud" aria-pressed="${state.playing === it.root}">${icon("headphones")}</button>` : "";
-    return `<div class="qr-actions">${sw}${drama}${trBtn(it)}${b("copy", "copy", "Copy")}${b("reroll", "refresh", "Regenerate")}${b("continue", "forward", "Continue")}${ba("edit", "edit", "Edit")}${ba("pin", "pin", it.pinned ? "Unpin" : "Pin")}${ba("chapter", "bookmark", "Mark chapter")}${ba("fact-check", "flag", "Fact-check")}${ba("continuity", "users", "Check continuity")}${b("branch", "branch", "Branch from here")}${b("delete", "trash", "Delete")}</div>`;
+    const wo = !!(state.why.get(it.id) || {}).open;
+    const why = `<button type="button" class="qr-xs qr-whybtn ${wo ? "on" : ""}" data-act="why" data-id="${it.id}" title="Why? What the model did for this reply" aria-label="Why? What the model did for this reply" aria-expanded="${wo}">${icon("help")}Why?</button>`;
+    return `<div class="qr-actions">${sw}${drama}${trBtn(it)}${why}${b("copy", "copy", "Copy")}${b("reroll", "refresh", "Regenerate")}${b("continue", "forward", "Continue")}${ba("edit", "edit", "Edit")}${ba("pin", "pin", it.pinned ? "Unpin" : "Pin")}${ba("chapter", "bookmark", "Mark chapter")}${ba("fact-check", "flag", "Fact-check")}${ba("continuity", "users", "Check continuity")}${b("branch", "branch", "Branch from here")}${b("delete", "trash", "Delete")}</div>`;
   }
   function statsLine(st) {
     if (!st) return "";
@@ -721,7 +725,39 @@ function render({ model, el }) {
       ${it.partial ? `<div class="qr-partial">${icon("warn")}Reply cut off. <button class="qr-btn qr-sm" data-act="continue" data-id="${it.id}">Continue</button></div>` : ""}
       ${it.error ? `<div class="qr-error">${esc(it.error)}</div>` : ""}
       ${flags ? `<div class="qr-flags">${flags}<button class="qr-btn qr-sm" data-act="reroll" data-id="${it.id}">${icon("refresh")}Regenerate</button></div>` : ""}
-      ${facts}${choices}${statsLine(it.stats)}${actionsBar(it)}</div>`;
+      ${facts}${choices}${statsLine(it.stats)}${actionsBar(it)}${whyHTML(it)}</div>`;
+  }
+  // ---- "Why?": what the model did for a reply (its trace), in plain words; the raw records in a details block ----
+  function whyHTML(it) {
+    const w = state.why.get(it.id);
+    if (!w || !w.open) return "";
+    const lines = Array.isArray(w.lines) ? w.lines : [], reqs = Array.isArray(w.requests) ? w.requests : [];
+    const body = w.error ? `<p class="qr-error">${esc(w.error)}</p>` : w.wait ? `<p class="qr-muted">Loading…</p>`
+      : `<ul class="qr-why-list">${lines.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>
+        ${reqs.length ? `<details class="qr-why-raw" data-key="why-raw-${it.id}" ${state.open.has(`why-raw-${it.id}`) ? "open" : ""}><summary>Raw records (${fmtN(reqs.length)})</summary><pre>${esc(JSON.stringify(reqs, null, 1))}</pre></details>` : ""}`;
+    return `<div class="qr-why" role="region" aria-label="Why this reply" data-why="${it.id}">
+      <div class="qr-why-h"><b>Why this reply</b><button type="button" class="qr-icon qr-xs" data-act="why" data-id="${it.id}" title="Close" aria-label="Close the Why view">${icon("x")}</button></div>
+      ${body}</div>`;
+  }
+  const whySig = (it) => { const w = state.why.get(it.id); return w && w.open ? `W${w.n}` : ""; };
+  function toggleWhy(it) {
+    const w = state.why.get(it.id) || { open: false, n: 0 };
+    w.open = !w.open;
+    w.n = (w.n || 0) + 1;
+    if (w.open && !w.lines && (!w.wait || Date.now() - (w.at || 0) > 15000)) {  // asked once; again after a lost answer
+      w.wait = true; w.error = ""; w.at = Date.now();
+      send("trace_why", { mid: it.id, ids: (it.ids || []).length ? it.ids : [it.id] });
+    }
+    state.why.set(it.id, w);
+    redrawWhy(it.id);
+  }
+  // the reply again with its Why view; the focus stays on the control that had it (or its twin after the redraw)
+  function redrawWhy(id) {
+    const f = rootActive(), d = f && list.contains(f) && f.tagName === "SUMMARY" ? f.closest("details[data-key]") : null;
+    const sel = d ? `details[data-key="${CSS.escape(d.dataset.key)}"] > summary`
+      : f && list.contains(f) && f.dataset && f.dataset.act ? `[data-act="${CSS.escape(f.dataset.act)}"][data-id="${id}"]` : "";
+    renderHistory();
+    if (sel && !f.isConnected) { const n = list.querySelector(sel) || list.querySelector(`[data-act="why"][data-id="${id}"]`); if (n) n.focus({ preventScroll: true }); }
   }
   function renderHistory() {
     const h = hist;
@@ -749,7 +785,7 @@ function render({ model, el }) {
       let js = sigOf.get(it);
       if (js === undefined) { js = JSON.stringify(it); sigOf.set(it, js); }
       const sig = js + (state.learn ? "L" : "") + (state.avSig || "") + (it.root === state.lastBot ? "Z" : "")
-        + (state.trOpen.has(it.root) ? "T" : "") + state.lsig;
+        + (state.trOpen.has(it.root) ? "T" : "") + state.lsig + whySig(it);
       let node = els.get(key);
       if (!node || node._sig !== sig) {
         const tmp = document.createElement("div");
@@ -975,12 +1011,13 @@ function render({ model, el }) {
     if (state.tab === "cards" || state.tab === "story") send("library");
     if (state.tab === "memory") send("memory", { q: "" });
     if (state.tab === "learn") { send("vocab"); send("skills"); askGame(); state.coll = null; state.collWait = false; }
+    if (state.tab === "debug") askTrace();
     renderDrawer();
   }
   function renderDrawer() {
     if (drawer.hidden) return;
     $(".qr-tabs").innerHTML = Object.keys(TAB_NAMES).map((t) => `<button class="qr-tabbtn ${t === state.tab ? "on" : ""}" data-act="tab" data-tab="${t}">${icon(TAB_ICONS[t])}${TAB_NAMES[t]}</button>`).join("");
-    const fn = { chat: tabChat, story: tabStory, cards: tabCards, memory: tabMemory, model: tabModel, learn: tabLearn }[state.tab];
+    const fn = { chat: tabChat, story: tabStory, cards: tabCards, memory: tabMemory, model: tabModel, learn: tabLearn, debug: tabDebug }[state.tab];
     if (state.tab === "cards" && state.cardView && state.formDirty === state.cardView && dbody.querySelector(".qr-card-form")) return;
     // typed and not saved yet stays (the manual system prompt, the author's note, the story book)
     redraw(dbody, fn, state.tab === "story" || state.tab === "learn" || state.tab === "chat");
@@ -2415,6 +2452,71 @@ function render({ model, el }) {
       <section><h4>Changes made by the model</h4>${(a.log || []).map((l) => `<div class="qr-memrow ${l.undone ? "undone" : ""}"><span class="qr-badge">${esc(l.action)}</span>
         <span>#${l.memory_id} ${esc((l.after || l.before || "").slice(0, 160))}</span>${l.undone ? '<span class="qr-muted">undone</span>' : `<button class="qr-btn qr-sm" data-act="mem-undo" data-id="${l.id}">Undo</button>`}</div>`).join("") || '<div class="qr-muted">None yet.</div>'}</section>`;
   }
+  // ---- the Debug tab: the trace of the model requests (what each was for, time, tokens, what the checks caught) ----
+  const LANE_NAMES = { 0: "story", 1: "asked", 5: "background" };
+  const KIND_NAMES = { story: "Story reply", chat: "Chat reply", state: "State check", choices: "Choices", fact: "Fact check",
+    continuity: "Continuity check", speaker: "Next speaker", quest: "Quest", judge: "Quest judge", claim: "Quest check",
+    boss: "Boss", rarity: "Word rarity", correction: "Correction", translate: "Translation", word_order: "Word order",
+    study: "Study", help_write: "Writing help", switch: "Sentence work", meanings: "Meanings", challenge: "Challenge", other: "Other" };
+  const kindName = (k) => KIND_NAMES[k] || String(k || "other").replace(/_/g, " ");
+  const secs = (ms) => `${((Number(ms) || 0) / 1000).toFixed(1)} s`;
+  const clock = (at) => new Date((Number(at) || 0) * 1000).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  function askTrace() { state.traceWait = true; ask("trace", "trace", { kind: state.traceKind || null }); }
+  function traceReqHTML(r) {
+    const bits = [kindName(r.kind) + (r.by ? ` (${r.by})` : ""), `${LANE_NAMES[r.lane] ?? `lane ${r.lane ?? "?"}`} lane`, secs(r.ms)];
+    if (r.prompt_tokens != null || r.output_tokens != null) bits.push(`${fmtN(r.prompt_tokens)} in, ${fmtN(r.output_tokens)} out`);
+    if ((Number(r.try) || 1) > 1) bits.push(`try ${r.try}`);
+    if (r.test) bits.push("quality test");
+    const gates = Array.isArray(r.gates) ? r.gates : [], checked = Array.isArray(r.checked) ? r.checked : [];
+    const caught = gates.length ? ` · <span class="qr-tr-caught">caught: ${esc(gates.join(", "))}</span>` : checked.length ? " · checked, nothing caught" : "";
+    return `<li class="${r.ok === false ? "bad" : ""}">${esc(bits.join(" · "))}${caught}${r.fallback ? " · <b>fallback</b>" : ""}${r.error ? ` · <span class="qr-error">${esc(r.error)}</span>` : ""}</li>`;
+  }
+  // the kind filter's options (every kind recorded, and the one chosen even before the trace came)
+  function traceKindOpts() {
+    const t = state.trace, kinds = [...(t && Array.isArray(t.kinds) ? t.kinds : [])];
+    if (state.traceKind && !kinds.includes(state.traceKind)) kinds.push(state.traceKind);
+    return `<option value="">All</option>${kinds.map((k) => `<option value="${esc(k)}" ${k === state.traceKind ? "selected" : ""}>${esc(kindName(k))}</option>`).join("")}`;
+  }
+  function tabDebug() {
+    return `<section class="qr-trace"><h4>Trace</h4>
+      <div class="qr-help">Every model request: what it was for, how long it took, its tokens, and what the checks caught. Never the text. It stays on this computer.</div>
+      <div class="qr-row qr-wrap qr-tr-bar"><label class="qr-tr-kind">Kind <select class="qr-trace-kind">${traceKindOpts()}</select></label><button type="button" class="qr-btn qr-sm" data-act="trace-refresh">Refresh</button><button type="button" class="qr-btn qr-sm" data-act="trace-copy">Copy</button></div>
+      <div class="qr-tr-body">${traceBody()}</div></section>`;
+  }
+  // a new trace: only the part under the bar is drawn again (the filter and the buttons keep focus), the open turns stay
+  function renderTrace() {
+    if (drawer.hidden || state.tab !== "debug") return;
+    const body = dbody.querySelector(".qr-tr-body"), sel = dbody.querySelector(".qr-trace-kind");
+    if (!body || !sel) { keepFocus(renderDrawer); return; }
+    const k = focusKey(rootActive());
+    redraw(body, traceBody);
+    const opts = traceKindOpts();
+    if (sel._opts !== opts) { sel.innerHTML = opts; sel._opts = opts; }
+    sel.value = state.traceKind || "";
+    refocus(k, body);
+  }
+  function traceBody() {
+    const t = state.trace, wait = state.traceWait ? `<p class="qr-muted">Loading…</p>` : "";
+    if (!t || (wait && (t.kind || "") !== (state.traceKind || ""))) return wait || `<p class="qr-muted">Nothing yet.</p>`;  // another kind is on its way
+    if (t.error) return `<p class="qr-error">${esc(t.error)}</p>`;
+    const sum = Object.entries(t.summary && typeof t.summary === "object" ? t.summary : {});
+    const sumHTML = sum.length ? `<p><b>Per kind</b></p><ul class="qr-tr-sum">${sum.map(([k, s]) => `<li><b>${esc(kindName(k))}</b>: ${fmtN(s.runs)} ${s.runs === 1 ? "run" : "runs"}`
+      + (s.pass_rate != null ? `, ${Math.round(s.pass_rate * 100)}% passed first time` : "") + (s.avg_ms != null ? `, ${secs(s.avg_ms)} on average` : "")
+      + (s.avg_output != null ? `, ${fmtN(s.avg_output)} tokens out` : "") + (s.fallbacks ? `, ${fmtN(s.fallbacks)} ${s.fallbacks === 1 ? "fallback" : "fallbacks"}` : "")
+      + (s.errors ? `, ${fmtN(s.errors)} ${s.errors === 1 ? "error" : "errors"}` : "") + "</li>").join("")}</ul>` : "";
+    const turns = Array.isArray(t.turns) ? t.turns : [];
+    const turnHTML = (g) => {
+      const k = `tr-${g.turn}`, rs = Array.isArray(g.requests) ? g.requests : [];
+      const ms = rs.reduce((a, r) => a + (Number(r.ms) || 0), 0), tries = Math.max(1, ...rs.map((r) => Number(r.try) || 1));
+      const caught = rs.some((r) => Array.isArray(r.gates) && r.gates.length);
+      return `<details class="qr-tr-turn" data-key="${esc(k)}" ${state.open.has(k) ? "open" : ""}><summary>${icon("right", "qr-sum-i")}<span>${esc(clock(g.at))} · ${fmtN(rs.length)} ${rs.length === 1 ? "request" : "requests"} · ${secs(ms)}${tries > 1 ? ` · ${tries} tries` : ""}${caught ? " · caught" : ""}</span></summary>
+        <ul class="qr-tr-reqs">${rs.map(traceReqHTML).join("")}</ul></details>`;
+    };
+    const other = Array.isArray(t.other) ? t.other : [];
+    return `${sumHTML}<p><b>Last turns</b> <span class="qr-muted">(newest first)</span></p>${turns.length ? turns.map(turnHTML).join("") : `<p class="qr-muted">No turns yet.</p>`}
+      ${other.length ? `<details class="qr-tr-turn" data-key="tr-other" ${state.open.has("tr-other") ? "open" : ""}><summary>${icon("right", "qr-sum-i")}<span>Other requests, outside a turn (${fmtN(other.length)})</span></summary>
+        <ul class="qr-tr-reqs">${other.map(traceReqHTML).join("")}</ul></details>` : ""}`;
+  }
   function tabModel() {
     const boot = get("boot"), s = get("server");
     const sel = state.modelSel || s.preset || (boot.presets[0] || {}).name;
@@ -2667,6 +2769,7 @@ function render({ model, el }) {
   dbody.addEventListener("change", (e) => {
     const t = e.target;
     if (t.classList.contains("qr-know-holder")) send("knowledge", { holder: t.value });
+    if (t.classList.contains("qr-trace-kind")) { state.traceKind = t.value; askTrace(); renderTrace(); }
     if (t.classList.contains("qr-ctx-sel")) state.modelCtx = Number(t.value);
     else if (t.classList.contains("qr-mtp")) state.modelMtp = t.checked;
     else if (t.classList.contains("qr-emb")) state.modelEmb = t.checked;
@@ -2813,6 +2916,12 @@ function render({ model, el }) {
         const it = hist.items.find((x) => x.root === id);
         if (state.trOpen.has(id) && it && !it.tr_id) askTr(id, true);
         break; }
+      case "why": { const it = hist.items.find((x) => x.kind === "bot" && x.id === id); if (it) toggleWhy(it); break; }
+      case "trace-refresh": askTrace(); break;
+      case "trace-copy": { const t = state.trace;
+        if (!t || t.error) { toast("Nothing to copy yet.", "warn"); break; }
+        copyText(JSON.stringify({ kind: t.kind || "", summary: t.summary || {}, by_kind: t.by_kind || {}, turns: t.turns || [], other: t.other || [] }, null, 1))
+          .then((ok) => (ok ? toast("Trace copied (JSON).") : toast("Could not copy here. Select the text and press Ctrl+C.", "warn"))); break; }
       case "wordorder": {
         const k = normLine(btn.dataset.text);
         if (state.wo.has(k)) { openModal("Word order", woHTML(state.wo.get(k))); break; }
@@ -3123,6 +3232,23 @@ function render({ model, el }) {
     // an answer to an older request than the latest of its kind is dropped
     if (a.req != null && Object.prototype.hasOwnProperty.call(state.req, a.kind) && a.req !== state.req[a.kind]) return;
     const failed = !!(d && typeof d === "object" && !Array.isArray(d) && d.error);
+    if (a.kind === "trace") {
+      state.traceWait = false;
+      state.trace = d && typeof d === "object" && !Array.isArray(d) ? d : { error: "No trace came back. Try again." };
+      renderTrace();
+      return;
+    }
+    if (a.kind === "trace_why") {
+      const id = Number(d && d.mid), w = state.why.get(id);
+      if (!w) return;
+      w.wait = false;
+      w.error = failed ? String(d.error) : "";
+      w.lines = failed ? null : (Array.isArray(d.lines) ? d.lines.map(String) : []);
+      w.requests = failed ? [] : (Array.isArray(d.requests) ? d.requests : []);
+      w.n = (w.n || 0) + 1;
+      if (w.open) redrawWhy(id);
+      return;
+    }
     if (a.kind === "fame") { showLate("Fame suggestions", () => fameModal(d.rows || [], true)); return; }
     if (a.kind === "proposals") {
       state.props = d;

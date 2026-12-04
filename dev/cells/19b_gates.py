@@ -50,6 +50,26 @@ GATE_WHY = {
     "story_empty": "The reply came back empty, so it was written again.",
 }
 
+# Short names of the checks (the "Why?" view's "Checked: ..." line).
+GATE_LABEL = {
+    "story_language": "language", "story_too_much_german": "amount of the language you learn",
+    "story_way_over": "far too much", "story_slop": "machine-made prose", "boss_parse": "form",
+    "boss_options": "options", "boss_level": "level", "boss_match": "word matching", "boss_wrong_key": "answer key",
+    "boss_guessable": "guessing", "quest_pick": "quest checks", "judge_no_quote": "quote",
+    "builder_claim_no": "quote", "rarity_list": "word list", "correction_json": "form",
+}
+
+
+# What each kind of request is for, in the Trace and the "Why?" view.
+KIND_LABEL = {
+    "story": "Story reply", "chat": "Chat reply", "state": "State check", "choices": "Choices", "fact": "Fact check",
+    "continuity": "Continuity check", "speaker": "Next speaker", "quest": "Quest", "judge": "Quest judge",
+    "claim": "Quest check", "boss": "Boss", "rarity": "Word rarity", "correction": "Correction",
+    "translate": "Translation", "word_order": "Word order", "study": "Study", "help_write": "Writing help",
+    "switch": "Sentence work", "meanings": "Meanings", "challenge": "Challenge", "other": "Other",
+}
+
+
 class Gate:
     """One check of a model output, or of the reader's own text (kind "player"). check(out, ctx) returns None (it
     passed), a reason (str), reasons (a list; empty: passed), True (failed, no reason) or a GateHit; it never calls the
@@ -235,13 +255,14 @@ class Gates:
         return out, step
 
     def run(self, kind, make, gates=(), tries=1, fallback=None, ctx=None, error=None, fail_gate=None,
-            fallback_gate=None, store=None, tpl=""):
+            fallback_gate=None, store=None, tpl="", trace=None):
         """Make an output and check it. make(reasons, attempt) calls the model (attempt 1, 2, ...; reasons: what the
         last try failed on, [] at first) and raises GateStop when cancelled. The gates run in order; the first that
         fails ends the try and its reasons go to the next make. After `tries` failed tries: fallback(ctx) (counted as
         fallback_gate; None from it means no output), else fail_gate is counted and `error` raised (a friendly
         LearnError), else no output. Every gate that fired is counted by its name, the run's outcome per kind, and the
-        tries' requests in the trace get their checks. Returns (out or None, record): record {"kind", "tries": [{"try",
+        tries' requests in the trace get their checks (trace: more fields for them, e.g. {"chat_id", "mid"}; tpl: the
+        prompt template's name). Returns (out or None, record): record {"kind", "tries": [{"try",
         "gates", "reasons", "checked", "ok"}], "ok", "fallback", "cancelled"}."""
         ctx = {} if ctx is None else ctx
         rec = {"kind": kind, "tries": [], "ok": False, "fallback": False, "cancelled": False}
@@ -250,7 +271,8 @@ class Gates:
         for attempt in range(1, max(1, int(tries)) + 1):
             step = {"try": attempt, "gates": [], "reasons": [], "checked": [], "ok": False}
             rec["tries"].append(step)
-            with self._frame(kind=kind, try_=attempt, run=run_id, **({"tpl": tpl} if tpl else {})) as fr:
+            fields = {**dict(trace or {}), "kind": kind, "try_": attempt, "run": run_id, **({"tpl": tpl} if tpl else {})}
+            with self._frame(**fields) as fr:
                 try:
                     out = make(list(reasons), attempt)
                     out, failed = self._apply(gates, out, ctx, step, store)
@@ -323,4 +345,69 @@ STORY_GATES = (Gate("story_language", "story", _story_language, counted=False),
                Gate("story_way_over", "story", _story_way_over, counted=False),
                Gate("story_slop", "story", _story_slop, counted=False))
 
-GATES = Gates(STORE)
+def traced(kind, ids=False):
+    """A method decorator: the model requests it makes are of `kind` in the trace. ids: its first two arguments are
+    the chat and the message it is about (chat_id, mid)."""
+    def wrap(fn):
+        def inner(self, *a, **k):
+            fields = {"kind": kind}
+            if ids and len(a) >= 2:
+                fields.update(chat_id=a[0], mid=a[1])
+            with LLM_CLIENT.trace(**fields):
+                return fn(self, *a, **k)
+        inner.__name__, inner.__qualname__, inner.__doc__ = fn.__name__, fn.__qualname__, fn.__doc__
+        inner.__wrapped__ = fn
+        return inner
+    return wrap
+
+
+def trace_lines(rows, mids):
+    """The "Why?" view of a reply in plain words, from its trace rows (TraceLog.why): how it was written (tries, time,
+    tokens), what was checked and what the checks caught, and the side requests made for it."""
+    mids = {int(m) for m in mids if str(m).lstrip("-").isdigit()}
+    if not rows:
+        return ["Nothing was recorded for this reply. Replies written before the trace began have no record."]
+    mine = [r for r in rows if r["mid"] in mids]
+    main = [r for r in rows if r["kind"] in ("story", "chat")]
+    reply = [r for r in main if r["mid"] in mids]
+    out = []
+    if reply:
+        secs = sum(r["ms"] or 0 for r in reply) / 1000
+        toks = sum(r["output_tokens"] or 0 for r in reply)
+        n = len(reply)
+        line = f"Written in {secs:.1f} s with {n} model {'request' if n == 1 else 'requests'}"
+        out.append(line + (f", {toks:,} tokens." if toks else "."))
+        first = next((r["ttft_ms"] for r in reply if r["ttft_ms"]), None)
+        if first:
+            out.append(f"The first words came after {first / 1000:.1f} s.")
+    last = max([r["try"] or 1 for r in reply] or [1])
+    if last > 1:
+        out.append(f"It took {last} tries.")
+    for t in range(1, last):  # what made each earlier try go again
+        gates = list(dict.fromkeys(g for r in main if (r["try"] or 1) == t for g in r["gates"]))
+        if gates:
+            out.append(f"Try {t}: " + " ".join(GATE_WHY.get(g, g.replace("_", " ")) for g in gates))
+    final = [r for r in reply if (r["try"] or 1) == last]
+    checked = list(dict.fromkeys(g for r in final for g in r["checked"]))
+    fired = list(dict.fromkeys(g for r in final for g in r["gates"]))
+    if checked:
+        out.append("Checked: " + ", ".join(GATE_LABEL.get(g, g.replace("_", " ")) for g in checked) + ".")
+        if not fired:
+            out.append("Nothing was caught.")
+    out += [GATE_WHY.get(g, g.replace("_", " ")) for g in fired]
+    details = list(dict.fromkeys(x for r in final for x in r["reasons"]))
+    if fired and details:
+        out.append("Details: " + "; ".join(details[:6]) + ".")
+    if any(r["fallback"] for r in final):
+        out.append("It was kept with a warning, as nothing better came.")
+    side = [r for r in mine if r["kind"] not in ("story", "chat")]
+    if side:
+        out.append("Also: " + ", ".join(f"{KIND_LABEL.get(r['kind'], r['kind'])} {(r['ms'] or 0) / 1000:.1f} s"
+                                         for r in side) + ".")
+    errs = [r["error"] for r in rows if r["error"]]
+    if errs:
+        out.append("An error came back: " + errs[-1])
+    return out or ["No model request was recorded for this reply."]
+
+
+GATES = Gates(STORE, LLM_CLIENT, TRACE)

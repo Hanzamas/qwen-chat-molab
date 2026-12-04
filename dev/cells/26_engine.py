@@ -526,8 +526,38 @@ class Engine(EngineView):
     MAX_CALLS_ROUND, MAX_CALLS_TURN = 10, 20
     GARBLED = {"runaway": "text repeating itself", "leak": "tool calls written as text", "tools": "too many tool calls"}
 
-    def _turn(self, chat_id, extra=None, pending_estimate=0, length_override=None, group_note=True, also=None,
-              seg_after=False, speaker=None, no_time=False, safe=False, focus=None, think_off=False):
+    def _turn(self, chat_id, *args, **kw):
+        """One reply (_turn_body), traced: every model request made for it carries the chat, the turn's id and its try
+        (a second try after a broken or empty reply, or a rewrite, is a later try of the same turn), and the reply's
+        message id once it is known. Returns the error, if any."""
+        cur = self.llm.trace_now() if hasattr(self.llm, "trace_now") else {}
+        nested = bool(cur.get("turn")) and cur.get("chat_id") == chat_id
+        turn = cur["turn"] if nested else "t" + secrets.token_hex(5)
+        attempt = int(cur.get("try") or 1) + 1 if nested else 1
+        if not hasattr(self.llm, "trace"):
+            return self._turn_body(chat_id, *args, **kw)
+        with self.llm.trace(kind=None, chat_id=chat_id, mid=None, turn=turn, try_=attempt, run=None, by=None):
+            return self._turn_body(chat_id, *args, **kw)
+
+    def _trace_turn(self, gates=None, reasons=(), mid=None, **more):
+        """The trace of this try of the turn: its story requests get what the checks found (gates, reasons, ok, ...);
+        mid: the reply's message id, on the turn's requests and on those still to come. Never raises."""
+        try:
+            fr = self.llm.trace_frame()
+            if fr is None:
+                return
+            f = self.llm.trace_now()
+            if mid:
+                fr.set(mid=mid)
+                TRACE.set_turn_mid(f.get("turn"), mid)
+            if gates is not None:
+                rids = fr.ids(("story", "chat"), int(f.get("try") or 1))
+                TRACE.annotate(rids, gates=list(gates), reasons=list(reasons), **more)
+        except Exception:
+            pass
+
+    def _turn_body(self, chat_id, extra=None, pending_estimate=0, length_override=None, group_note=True, also=None,
+                   seg_after=False, speaker=None, no_time=False, safe=False, focus=None, think_off=False):
         """One reply. also: lines for every round of this turn, not stored (a group speaker, a correction).
         seg_after: a group round's later speaker; its checks cover only its own part. focus: the @Name a group turn
         centres on, once taken from the chat settings (None: take it now). think_off: the second try after an empty
@@ -642,9 +672,10 @@ class Engine(EngineView):
 
                 # After many failed tool calls in a row the model must answer with what it has.
                 force_answer = fails_in_row >= 6
-                acc = self.llm.chat(msgs, tools=tools, kwargs=kw_main, sampling=sampling, max_tokens=max_tokens,
-                                    on_delta=on_delta, stop=AnyEvent(self.stop, round_stop),
-                                    tool_choice="none" if force_answer else None)
+                with self.llm.trace(kind="story" if c["kind"] in ("rp", "group") else "chat"):
+                    acc = self.llm.chat(msgs, tools=tools, kwargs=kw_main, sampling=sampling, max_tokens=max_tokens,
+                                        on_delta=on_delta, stop=AnyEvent(self.stop, round_stop),
+                                        tool_choice="none" if force_answer else None)
                 live["thinking"] = False
                 usage = acc["usage"] or usage
                 if acc["usage"]:
@@ -757,6 +788,7 @@ class Engine(EngineView):
             # Roll back: the broken reply becomes a side branch, and the time, status, dice, memories and feelings its
             # tool calls recorded leave the active branch with it. Then one calmer try; a second break stops here.
             label = self.GARBLED.get(garbled, garbled)
+            self._trace_turn(["story_garbled"], [label], ok=False)
             self.store.set_head(chat_id, start_head)
             turn["head"] = start_head
             self.store.side_log("garbled", {"why": garbled, "safe": safe}, chat_id, start_head)
@@ -778,6 +810,7 @@ class Engine(EngineView):
             # after its tool calls. Set it aside like a broken reply and ask once more with thinking off.
             self.store.side_log("empty_reply", {"finish": (acc or {}).get("finish"), "think_off": think_off}, chat_id,
                                 start_head)
+            self._trace_turn(["story_empty"], ["no reply text"], ok=False)
             if not think_off:
                 self.store.set_head(chat_id, start_head)
                 turn["head"] = start_head
@@ -813,6 +846,7 @@ class Engine(EngineView):
             if focus:
                 meta["focus"] = focus  # a strict-mode rewrite of this turn keeps the @Name it centred on
             self.store.update_message(final_id, meta=meta)
+        self._trace_turn(mid=final_id)
         if not error and not self.stop.is_set() and c["kind"] in ("rp", "group") and not turn["ooc"]:
             try:
                 self._after_turn(chat_id, final_id, c, used_info)
@@ -1053,9 +1087,10 @@ class Engine(EngineView):
                 instr = (f"Continue the narration exactly from the end of the last answer with {add} more paragraph(s) "
                          f"({tgt['sent_lo']}-{tgt['sent_hi']} sentences per paragraph). Do not repeat what is already there, do "
                          f"not write the player's speech or decisions, do not write a lead-in. Go straight to the next paragraph.")
-                acc = self.llm.complete(self.prompt.side(chat_id, instr), kwargs=self.prompt.kwargs(c),
-                                        sampling=self.prompt.sampling(c), max_tokens=self._default_max_tokens(c),
-                                        tools=self.tools.specs(c), stop=self.stop)
+                with self.llm.trace(kind="story", by="more"):
+                    acc = self.llm.complete(self.prompt.side(chat_id, instr), kwargs=self.prompt.kwargs(c),
+                                            sampling=self.prompt.sampling(c), max_tokens=self._default_max_tokens(c),
+                                            tools=self.tools.specs(c), stop=self.stop)
                 more = TXT.dedupe_parens((acc["content"] or "").strip())
                 if more:
                     self.store.update_message(mid, content=m["content"].rstrip() + "\n\n" + more)
@@ -1172,6 +1207,8 @@ class Engine(EngineView):
         again = bool(rewrite_lang and not getattr(self, "_rewriting", False) and not self.stop.is_set()
                      and os.environ.get("QCHAT_LANG_REWRITE", "1") != "0")
         self._story_outcome(story_step, again)
+        self._trace_turn(story_step["gates"], story_step["reasons"], checked=story_step["checked"],
+                         ok=story_step["ok"], fallback=bool(story_step["gates"]) and not again)
         if again:
             self.emit("toast", {"text": (f"Too much {lv['label']} for your level; the turn was rewritten. Swipe to see the "
                                          f"old version.") if german_rewrite else
@@ -1268,6 +1305,7 @@ class Engine(EngineView):
         finally:
             self._rewriting = False
 
+    @traced("state", ids=True)
     def _state_check(self, chat_id, mid, c, path, full, auto_time=True, unmet=None):
         """Side task after a turn: record what the narration shows but no tool recorded. If time still did not move
         (and the turn is not a time skip), it moves by an estimate from the length of the scene."""
@@ -1356,6 +1394,7 @@ class Engine(EngineView):
                 return obj
         return None
 
+    @traced("choices")
     def _choices(self, chat_id, c, path):
         gm = self.prompt.gm(c)
         np_ = self._range(gm.get("choice_problems"), (1, 3))
@@ -1398,6 +1437,7 @@ class Engine(EngineView):
 
     # ---------- fact check ----------
 
+    @traced("fact", ids=True)
     def _fact_check(self, chat_id, mid, announce, stop=None):
         # foreground (announce / strict) stops with Stop; background checks stop when the user sends something
         stop = stop or (self.stop if announce else self.bg_cancel)
@@ -1557,6 +1597,7 @@ class Engine(EngineView):
                 f"- {d['event']}: {'SUCCESS' if d['success'] else 'FAILURE'} ({d['odds']:.0%})" for d in dice))
         return "\n".join(lines), full
 
+    @traced("continuity", ids=True)
     def _continuity_check(self, chat_id, mid, announce=False, stop=None):
         stop = stop or (self.stop if announce else self.bg_cancel)
         c = self.prompt.ctx(chat_id)
@@ -1681,6 +1722,7 @@ class Engine(EngineView):
             names = [ch["name"] for ch in able]
         return names or [ch["name"] for ch in c["cards"]["character"]]
 
+    @traced("speaker")
     def _next_speaker(self, chat_id, c, names, spoken, first=False):
         msgs = self.prompt.side(chat_id, NEXT_SPEAKER.format(names=", ".join(names), spoken=", ".join(spoken) or "-"))
         data = None
