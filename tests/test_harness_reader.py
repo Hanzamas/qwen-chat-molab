@@ -623,7 +623,7 @@ def test_widget_reader_commands(app, engine, nb, fake, learner, auxes):
     a = _run(app, auxes, "goals_set", 64, "game", goals=["speak_en"])
     assert a["data"]["plan"]["goals"] == ["speak_en"]
     a = _run(app, auxes, "goals_set", 65, "game", goals=["understand_de", "write_en", "speak_en"])
-    assert "up to two" in a["data"]["error"]
+    assert "up to two" in a["data"]["error"] and a["data"]["goals"] == ["understand_de", "write_en", "speak_en"]
     a = _run(app, auxes, "quiz_set", 66, "game", on=False)
     assert a["data"]["plan"]["quiz_on"] is False
     _run(app, auxes, "quiz_set", 67, "game", on=True)
@@ -635,3 +635,20 @@ def test_widget_reader_commands(app, engine, nb, fake, learner, auxes):
     assert a["data"] == {"root": root, "dismissed": True}
     a = _run(app, auxes, "quiz_answer", 70, "quiz", root=999999, choice=0)
     assert a["data"]["error"] and a["data"]["root"] == 999999
+
+
+def test_widget_boss_check_passes_the_phrase_chips(app, engine, nb, learner, auxes, monkeypatch):
+    chat = _german_story(nb, engine, game=True)
+    app.w.chat = {"id": chat}
+    got = {}
+
+    def check(bid, answers, reply="", chat_id=None, inserted=()):
+        got.update(bid=bid, reply=reply, inserted=list(inserted), chat_id=chat_id)
+        return {"score": 25, "passed": False}
+    monkeypatch.setattr(learner, "boss_check", check)
+    a = _run(app, auxes, "boss_check", 71, "boss_result", id="b1", answers=[0], reply="Danke!",
+             inserted=["Danke!", 5, "  ", "Ich hätte gern"])
+    assert got == {"bid": "b1", "reply": "Danke!", "inserted": ["Danke!", "Ich hätte gern"], "chat_id": chat}
+    assert a["data"]["id"] == "b1" and a["data"]["score"] == 25
+    _run(app, auxes, "boss_check", 72, "boss_result", id="b1", answers=[0], reply="Ja.")
+    assert got["inserted"] == []                                    # no chips: nothing goes as inserted

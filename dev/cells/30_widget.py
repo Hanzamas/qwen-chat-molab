@@ -607,7 +607,7 @@ class ChatApp:
                # the reader (Phase 2): comprehension quests, the quiz, goals, the Me view
                "quest_answer": ("quest_answer", {"qid": "qid"}), "quiz_answer": ("quiz", {"root": "root"}),
                "quiz_dismiss": ("quiz", {"root": "root"}), "quiz_set": ("game", {"quiz_on": "on"}),
-               "goals_set": ("game", {}), "me": ("me", {}),
+               "goals_set": ("game", {"goals": "goals"}), "me": ("me", {}),
                # the trace (Debug tab, "Why?")
                "trace": ("trace", {"kind": "kind"}), "trace_why": ("trace_why", {"mid": "mid"}),
                "signals": ("signals", {}), "signals_dump": ("signals_dump", {})}
@@ -1533,7 +1533,7 @@ class ChatApp:
         def run(cid):
             self.learner.goals_set(goals)
             return self.learner.game_state(cid)
-        self._game_answer("game", run)
+        self._game_answer("game", run, {"goals": [str(x)[:40] for x in goals][:5] if isinstance(goals, list) else []})
 
     def c_me(self):
         """The Me view (Play tab): aux me."""
