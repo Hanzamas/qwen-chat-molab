@@ -1651,6 +1651,22 @@ def _(CFG, Path, json, os, re, sqlite3, threading, time):
         INSERT INTO knowledge_fts(knowledge_fts, rowid, text) VALUES ('delete', old.id, old.text);
         INSERT INTO knowledge_fts(rowid, text) VALUES (new.id, new.text);
     END;
+    CREATE TABLE IF NOT EXISTS trace (
+        id INTEGER PRIMARY KEY, rid TEXT NOT NULL, at REAL NOT NULL, chat_id INTEGER, mid INTEGER, turn TEXT, run TEXT,
+        kind TEXT NOT NULL DEFAULT 'other', lane INTEGER, ms INTEGER, ttft_ms INTEGER, prompt_tokens INTEGER,
+        output_tokens INTEGER, finish TEXT, attempt INTEGER NOT NULL DEFAULT 1, gates TEXT NOT NULL DEFAULT '[]',
+        reasons TEXT NOT NULL DEFAULT '[]', checked TEXT NOT NULL DEFAULT '[]', ok INTEGER, fallback INTEGER NOT NULL DEFAULT 0,
+        error TEXT NOT NULL DEFAULT '', extra TEXT NOT NULL DEFAULT '{}'
+    );
+    CREATE INDEX IF NOT EXISTS trace_rid ON trace (rid);
+    CREATE INDEX IF NOT EXISTS trace_mid ON trace (mid);
+    CREATE INDEX IF NOT EXISTS trace_turn ON trace (turn);
+    CREATE TABLE IF NOT EXISTS signals (
+        id INTEGER PRIMARY KEY, at REAL NOT NULL, chat_id INTEGER, lang TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL,
+        item TEXT NOT NULL DEFAULT '', value REAL NOT NULL DEFAULT 1
+    );
+    CREATE INDEX IF NOT EXISTS signals_kind_item ON signals (kind, item);
+    CREATE INDEX IF NOT EXISTS signals_item ON signals (item);
     """
 
 
@@ -7664,7 +7680,451 @@ def _(
 
 
 @app.cell(hide_code=True)
-def _(CFG, SERVERS, Sys, json, threading, time, urllib):
+def _(STORE, TXT, json, math, re, secrets, threading, time):
+    import queue as _queue
+
+
+    class StoreQueue:
+        """Writes bookkeeping rows (the trace) from one background thread, so a request, a turn or a click never waits for
+        them: an op is queued (a full queue drops it), the writer runs a batch of ops under the store's lock and commits
+        once. A failing op is skipped. These rows do not mark the database changed (no backup, no page refresh)."""
+
+        SIZE = 5000    # queued ops at most
+        BATCH = 200    # ops per commit at most
+
+        def __init__(self, store):
+            self.store = store
+            self.q = _queue.Queue(maxsize=self.SIZE)
+            self._thread = None
+            self._start = threading.Lock()
+            self.dropped = 0
+
+        def put(self, op):
+            """Queue op(conn) for the writer thread. Never blocks, never raises; False when it was dropped."""
+            try:
+                self._ensure()
+                self.q.put_nowait(op)
+                return True
+            except Exception:
+                self.dropped += 1
+                return False
+
+        def _ensure(self):
+            t = self._thread
+            if t is not None and t.is_alive():
+                return
+            with self._start:
+                if self._thread is None or not self._thread.is_alive():
+                    self._thread = threading.Thread(target=self._loop, name="qchat-trace-writer", daemon=True)
+                    self._thread.start()
+
+        def _loop(self):
+            while True:
+                ops = [self.q.get()]
+                while len(ops) < self.BATCH:
+                    try:
+                        ops.append(self.q.get_nowait())
+                    except _queue.Empty:
+                        break
+                try:
+                    with self.store.lock:
+                        conn = self.store.conn  # read each time: a database Load opens a new connection
+                        for op in ops:
+                            try:
+                                op(conn)
+                            except Exception:
+                                pass
+                        conn.commit()
+                except Exception:
+                    pass
+                finally:
+                    for _ in ops:
+                        self.q.task_done()
+
+        def flush(self, timeout=5.0):
+            """Wait until every queued op ran (a copy of the trace, the tests). True when it did in time."""
+            end = time.time() + timeout
+            with self.q.all_tasks_done:
+                while self.q.unfinished_tasks:
+                    left = end - time.time()
+                    if left <= 0:
+                        return False
+                    self.q.all_tasks_done.wait(left)
+            return True
+
+
+    class TraceLog:
+        """The trace: one row per model request (recorded by LLM.chat), what it was for and how it went: {at, chat_id, mid
+        (the message it belongs to, when known), turn (the story turn's id), run (the gate run's id), kind, lane, ms, ttft_ms
+        (first token), prompt_tokens, output_tokens, finish, try, gates (the gates that fired), reasons, checked (the gates
+        that ran), ok (passed its gates; None: not checked), fallback, error (short), extra: {by, test, tpl}}. Never a
+        prompt, an output or a message: they are big and private. Rows of the last KEEP_TURNS turns and the side requests
+        around them stay (pruned on write); writes go through a queue (StoreQueue) and never block or break a turn."""
+
+        KEEP_TURNS = 200
+        KEEP_ROWS = 5000
+        PRUNE_EVERY = 100
+        LIST_MAX, TEXT_MAX = 12, 200   # gates, reasons, checked: items and their length
+        COLS = ("rid", "at", "chat_id", "mid", "turn", "run", "kind", "lane", "ms", "ttft_ms", "prompt_tokens",
+                "output_tokens", "finish", "attempt", "gates", "reasons", "checked", "ok", "fallback", "error", "extra")
+
+        def __init__(self, store, writer=None):
+            self.store = store
+            self.writer = writer or StoreQueue(store)
+            self._n = 0
+            self._lock = threading.Lock()
+
+        @staticmethod
+        def _int(v):
+            try:
+                return None if v is None or isinstance(v, bool) else int(v)
+            except (TypeError, ValueError):
+                return None
+
+        @classmethod
+        def _text(cls, v, n=None):
+            return re.sub(r"\s+", " ", str(v or "")).strip()[:n or cls.TEXT_MAX]
+
+        @classmethod
+        def _list(cls, xs):
+            return json.dumps([cls._text(x) for x in list(xs or ())[:cls.LIST_MAX] if str(x or "").strip()],
+                              ensure_ascii=False)
+
+        def add(self, rec):
+            """Queue one request's record (the fields above; "try" is its attempt). Its id (rid), or "" when it could not
+            be queued. Never raises."""
+            try:
+                rid = "r" + secrets.token_hex(6)
+                extra = {k: v for k, v in (rec.get("extra") or {}).items() if k in ("by", "test", "tpl") and v}
+                ok = rec.get("ok")
+                row = (rid, float(rec.get("at") or time.time()), self._int(rec.get("chat_id")), self._int(rec.get("mid")),
+                       self._text(rec.get("turn"), 40) or None, self._text(rec.get("run"), 40) or None,
+                       self._text(rec.get("kind"), 40) or "other", self._int(rec.get("lane")), self._int(rec.get("ms")),
+                       self._int(rec.get("ttft_ms")), self._int(rec.get("prompt_tokens")), self._int(rec.get("output_tokens")),
+                       self._text(rec.get("finish"), 40) or None, max(1, self._int(rec.get("try")) or 1),
+                       self._list(rec.get("gates")), self._list(rec.get("reasons")), self._list(rec.get("checked")),
+                       None if ok is None else int(bool(ok)), int(bool(rec.get("fallback"))), self._text(rec.get("error")),
+                       json.dumps({k: (self._text(v, 40) if isinstance(v, str) else bool(v)) for k, v in extra.items()}))
+                with self._lock:
+                    self._n += 1
+                    prune = self._n % max(1, int(self.PRUNE_EVERY)) == 0
+                sql = f"INSERT INTO trace ({', '.join(self.COLS)}) VALUES ({', '.join('?' * len(self.COLS))})"
+
+                def op(conn):
+                    conn.execute(sql, row)
+                    if prune:
+                        self._prune(conn)
+                return rid if self.writer.put(op) else ""
+            except Exception:
+                return ""
+
+        def annotate(self, rids, **fields):
+            """Add what the checks found to requests already recorded: gates, reasons, checked (lists), ok (None, True or
+            False), fallback, mid (set only where it is still empty). Never raises."""
+            try:
+                rids = [str(r) for r in rids or () if r]
+                sets, args = [], []
+                for k, v in fields.items():
+                    if k in ("gates", "reasons", "checked"):
+                        sets.append(f"{k} = ?")
+                        args.append(self._list(v))
+                    elif k == "ok":
+                        sets.append("ok = ?")
+                        args.append(None if v is None else int(bool(v)))
+                    elif k == "fallback":
+                        sets.append("fallback = ?")
+                        args.append(int(bool(v)))
+                    elif k == "mid" and self._int(v):
+                        sets.append("mid = COALESCE(mid, ?)")
+                        args.append(self._int(v))
+                if not rids or not sets:
+                    return
+                for i in range(0, len(rids), 200):
+                    part = rids[i:i + 200]
+                    sql = f"UPDATE trace SET {', '.join(sets)} WHERE rid IN ({', '.join('?' * len(part))})"
+                    self.writer.put(lambda conn, sql=sql, a=tuple(args) + tuple(part): conn.execute(sql, a))
+            except Exception:
+                pass
+
+        def set_turn_mid(self, turn, mid):
+            """The turn's requests that have no message yet belong to reply `mid` (every try of the turn). Never raises."""
+            try:
+                if turn and self._int(mid):
+                    self.writer.put(lambda conn: conn.execute("UPDATE trace SET mid = ? WHERE turn = ? AND mid IS NULL",
+                                                              (self._int(mid), str(turn))))
+            except Exception:
+                pass
+
+        def _prune(self, conn):
+            """Keep the last KEEP_TURNS turns (with every request since the oldest of them began) and at most KEEP_ROWS."""
+            keep = max(1, int(self.KEEP_TURNS))
+            n = conn.execute("SELECT COUNT(DISTINCT turn) FROM trace WHERE turn IS NOT NULL").fetchone()[0]
+            if n > keep:
+                cut = conn.execute("SELECT MIN(s) FROM (SELECT MIN(at) AS s FROM trace WHERE turn IS NOT NULL GROUP BY turn "
+                                   "ORDER BY s DESC LIMIT ?)", (keep,)).fetchone()[0]
+                if cut is not None:
+                    conn.execute("DELETE FROM trace WHERE at < ? OR turn IN (SELECT turn FROM trace WHERE turn IS NOT NULL "
+                                 "GROUP BY turn HAVING MIN(at) < ?)", (cut, cut))
+            conn.execute("DELETE FROM trace WHERE id <= (SELECT id FROM trace ORDER BY id DESC LIMIT 1 OFFSET ?)",
+                         (max(1, int(self.KEEP_ROWS)),))
+
+        def prune(self):
+            """Prune now (in the writer thread). Never raises."""
+            self.writer.put(self._prune)
+
+        def flush(self, timeout=5.0):
+            return self.writer.flush(timeout)
+
+        # ---------- reading ----------
+
+        @staticmethod
+        def _row(r):
+            def load(v, empty):
+                try:
+                    x = json.loads(v) if v else empty
+                    return x if isinstance(x, type(empty)) else empty
+                except (TypeError, ValueError):
+                    return empty
+            extra = load(r.get("extra"), {})
+            return {"id": r["id"], "rid": r["rid"], "at": r["at"], "chat_id": r["chat_id"], "mid": r["mid"],
+                    "turn": r["turn"], "run": r["run"], "kind": r["kind"], "lane": r["lane"], "ms": r["ms"],
+                    "ttft_ms": r["ttft_ms"], "prompt_tokens": r["prompt_tokens"], "output_tokens": r["output_tokens"],
+                    "finish": r["finish"], "try": r["attempt"], "gates": load(r.get("gates"), []),
+                    "reasons": load(r.get("reasons"), []), "checked": load(r.get("checked"), []),
+                    "ok": None if r["ok"] is None else bool(r["ok"]), "fallback": bool(r["fallback"]), "error": r["error"],
+                    "by": extra.get("by", ""), "test": bool(extra.get("test")), "tpl": extra.get("tpl", "")}
+
+        def rows(self, where="1", args=(), limit=None):
+            sql = f"SELECT * FROM trace WHERE {where} ORDER BY at, id" + (f" LIMIT {int(limit)}" if limit else "")
+            return [self._row(r) for r in self.store.q(sql, args)]
+
+        def why(self, mids):
+            """The trace of one reply (its message ids): its requests and those of the earlier tries of its turn, oldest
+            first."""
+            mids = [m for m in (self._int(x) for x in mids or ()) if m][:200]
+            if not mids:
+                return []
+            self.flush(1.0)
+            marks = ", ".join("?" * len(mids))
+            turns = [r["turn"] for r in self.store.q(f"SELECT DISTINCT turn FROM trace WHERE mid IN ({marks}) "
+                                                     "AND turn IS NOT NULL", mids)]
+            if not turns:
+                return self.rows(f"mid IN ({marks})", mids)
+            return self.rows(f"mid IN ({marks}) OR turn IN ({', '.join('?' * len(turns))})", mids + turns)
+
+        def summary(self, rows=None):
+            """Per kind: {"requests", "runs", "checked" (runs whose gates ran), "first_try" (of those, passed on the first
+            try), "pass_rate" (first_try / checked, None without checks), "fallbacks", "errors", "avg_ms", "avg_prompt",
+            "avg_output"}."""
+            rows = self.rows() if rows is None else rows
+            out = {}
+            for kind in sorted({r["kind"] for r in rows}):
+                rs = [r for r in rows if r["kind"] == kind]
+                runs = {}
+                for r in rs:
+                    runs.setdefault(r["run"] or r["rid"], []).append(r)
+                checked = [v for v in runs.values() if any(x["ok"] is not None for x in v)]
+                first = [v for v in checked if any(x["try"] == 1 and x["ok"] for x in v)]
+
+                def avg(key):
+                    xs = [r[key] for r in rs if isinstance(r[key], (int, float))]
+                    return round(sum(xs) / len(xs)) if xs else None
+                out[kind] = {"requests": len(rs), "runs": len(runs), "checked": len(checked), "first_try": len(first),
+                             "pass_rate": round(len(first) / len(checked), 3) if checked else None,
+                             "fallbacks": sum(1 for v in runs.values() if any(x["fallback"] for x in v)),
+                             "errors": sum(1 for r in rs if r["error"]), "avg_ms": avg("ms"),
+                             "avg_prompt": avg("prompt_tokens"), "avg_output": avg("output_tokens")}
+            return out
+
+        def view(self, kind=None, turns=20, other=50):
+            """The Debug tab's Trace: {"turns": [{"turn", "chat_id", "mid", "at", "requests": [row, oldest first]}, newest
+            first], "other": [requests outside a turn, newest first], "summary": per kind (summary), "kinds": every kind
+            recorded}. kind: only requests of that kind."""
+            self.flush(1.0)
+            kind = self._text(kind, 40) or None
+            cond, args = ("kind = ?", [kind]) if kind else ("1", [])
+            ids = [r["turn"] for r in self.store.q(f"SELECT turn, MIN(at) AS s FROM trace WHERE turn IS NOT NULL AND {cond} "
+                                                   "GROUP BY turn ORDER BY s DESC LIMIT ?", args + [max(1, int(turns))])]
+            groups = []
+            if ids:
+                rs = self.rows(f"turn IN ({', '.join('?' * len(ids))}) AND {cond}", ids + args)
+                for t in ids:
+                    reqs = [r for r in rs if r["turn"] == t]
+                    if reqs:
+                        mid = next((r["mid"] for r in reversed(reqs) if r["mid"]), None)
+                        groups.append({"turn": t, "chat_id": reqs[0]["chat_id"], "mid": mid, "at": reqs[0]["at"],
+                                       "requests": reqs})
+            loose = [self._row(r) for r in self.store.q(f"SELECT * FROM trace WHERE turn IS NULL AND {cond} ORDER BY id DESC "
+                                                        "LIMIT ?", args + [max(0, int(other))])]
+            return {"turns": groups, "other": loose, "summary": self.summary(),
+                    "kinds": [r["kind"] for r in self.store.q("SELECT DISTINCT kind FROM trace ORDER BY kind")]}
+
+
+    TRACE = TraceLog(STORE)
+
+
+    class SignalLog:
+        """Learning signals: data for the reader's profile (Phase 2), recorded from day one. One row per thing the reader
+        did: {at, chat_id, lang, kind, item, value}. Items: "w:<lang>:<word>" (a word, lowercase), "p:<pattern id>",
+        "g:<lang>:<grammar type>", "c:<chunk id>", "m:<message id>" (answer_ms: the reader's message), "b:<boss id>" (a
+        boss's questions), "v:<card id>" (a card that is no single word), or "" (the language as a whole). Never a message
+        or a sentence: only items and values. The last KEEP rows stay (pruned on write). Writes go through the trace's queue
+        (StoreQueue): they never wait, and a failure is ignored. Nothing here is ever trusted for XP."""
+
+        KINDS = ("hover", "listen", "relisten", "shadow", "answer_ms", "quest_skip", "quest_giveup", "quest_bad", "too_hard",
+                 "too_easy", "claim", "quest_done", "correction", "rebuild", "card", "boss_answer", "boss_reply")
+        PAGE_KINDS = ("hover", "listen", "relisten", "shadow")  # the page's own (c_signals); values 0..1
+        KEEP, PRUNE_EVERY = 20000, 200
+        BATCH_MAX = 200    # page signals per command at most
+        WORDS_MAX = 40     # word items of one text at most
+        ITEM = re.compile(r"w:[a-z]{2}:\w{1,40}|p:[\w.-]{1,60}|g:[a-z]{2}:[\w-]{1,40}|c:[\w.-]{1,60}|m:\d{1,12}"
+                          r"|b:[\w-]{1,40}|v:\d{1,12}|")
+
+        def __init__(self, store, writer=None):
+            self.store = store
+            self.writer = writer or StoreQueue(store)
+            self._n = 0
+            self._lock = threading.Lock()
+
+        @classmethod
+        def item(cls, item):
+            """The item as stored ("w:" and "g:" items lowercase), or None when it is no item."""
+            item = str(item if item is not None else "").strip()
+            if item[:2] in ("w:", "g:"):
+                item = item.lower()
+                if item[:2] == "w:" and item[5:].isdigit():
+                    return None
+            return item if cls.ITEM.fullmatch(item) else None
+
+        @classmethod
+        def words(cls, lang, text, n=None):
+            """The word items of a text ("w:<lang>:<word>", each once, in order; at most n, WORDS_MAX by default)."""
+            out, n = [], n or cls.WORDS_MAX
+            if not re.fullmatch(r"[a-z]{2}", str(lang or "")):
+                return out
+            for w in TXT.words(text):
+                it = cls.item(f"w:{lang}:{w}")
+                if it and it not in out:
+                    out.append(it)
+                    if len(out) >= n:
+                        break
+            return out
+
+        def _row(self, kind, item, value, chat_id, lang, at=None):
+            """One row, validated: (at, chat_id, lang, kind, item, value), or None."""
+            if kind not in self.KINDS:
+                return None
+            item = self.item(item)
+            if item is None:
+                return None
+            try:
+                value = float(1.0 if value is None else value)
+            except (TypeError, ValueError):
+                return None
+            if not math.isfinite(value):
+                return None
+            lang = str(lang or "").strip().lower()
+            lang = lang if re.fullmatch(r"[a-z]{2}", lang) else ""
+            try:
+                chat_id = None if chat_id is None or isinstance(chat_id, bool) else int(chat_id)
+            except (TypeError, ValueError):
+                chat_id = None
+            now = time.time()
+            try:
+                at = float(at) if at is not None else now
+            except (TypeError, ValueError):
+                at = now
+            if not (now - 86400 <= at <= now + 60):  # a page clock far off: the time it arrived
+                at = now
+            return (round(at, 3), chat_id, lang, kind, item, max(-1e12, min(1e12, value)))
+
+        def _put(self, rows):
+            rows = [r for r in rows if r]
+            if not rows:
+                return 0
+            with self._lock:
+                before = self._n
+                self._n += len(rows)
+                every = max(1, int(self.PRUNE_EVERY))
+                prune = before // every != self._n // every
+            keep = max(1, int(self.KEEP))
+
+            def op(conn):
+                conn.executemany("INSERT INTO signals (at, chat_id, lang, kind, item, value) VALUES (?, ?, ?, ?, ?, ?)", rows)
+                if prune:
+                    conn.execute("DELETE FROM signals WHERE id <= (SELECT id FROM signals ORDER BY id DESC LIMIT 1 OFFSET ?)",
+                                 (keep,))
+            return len(rows) if self.writer.put(op) else 0
+
+        def add(self, kind, item="", value=1.0, chat_id=None, lang=""):
+            """Record one signal. True when it was queued. Never raises."""
+            try:
+                return self._put([self._row(kind, item, value, chat_id, lang)]) == 1
+            except Exception:
+                return False
+
+        def add_many(self, kind, items, value=1.0, chat_id=None, lang=""):
+            """Record one signal per item (the same value), or per (item, value) pair. How many were queued. Never raises."""
+            try:
+                rows = []
+                for x in list(items or ())[:self.BATCH_MAX]:
+                    it, v = x if isinstance(x, (tuple, list)) else (x, value)
+                    rows.append(self._row(kind, it, v, chat_id, lang))
+                return self._put(rows)
+            except Exception:
+                return 0
+
+        def page(self, batch, chat_id=None):
+            """The page's signals (the widget command signals): a list of {kind (PAGE_KINDS), item, lang, value (0..1),
+            at, chat}. Only the first BATCH_MAX count; anything malformed is skipped. How many were stored. A batch that is
+            no list is an error."""
+            if not isinstance(batch, list):
+                raise ValueError("signals: the batch must be a list")
+            rows = []
+            for x in batch[:self.BATCH_MAX]:
+                if not isinstance(x, dict) or x.get("kind") not in self.PAGE_KINDS:
+                    continue
+                try:
+                    value = min(1.0, max(0.0, float(1.0 if x.get("value") is None else x.get("value"))))
+                except (TypeError, ValueError):
+                    continue
+                cid = x.get("chat")
+                rows.append(self._row(x["kind"], str(x.get("item") or "")[:80], value,
+                                      cid if isinstance(cid, int) and not isinstance(cid, bool) else chat_id,
+                                      str(x.get("lang") or "")[:5], x.get("at")))
+            try:
+                return self._put(rows)
+            except Exception:
+                return 0
+
+        def flush(self, timeout=5.0):
+            return self.writer.flush(timeout)
+
+        def rows(self, where="1", args=(), limit=None):
+            """Rows, oldest first: {"id", "at", "chat_id", "lang", "kind", "item", "value"}."""
+            sql = f"SELECT * FROM signals WHERE {where} ORDER BY id" + (f" LIMIT {int(limit)}" if limit else "")
+            return self.store.q(sql, args)
+
+        def counts(self):
+            """{"total", "kinds": {kind: rows}} (after the queued writes, waiting a second at most)."""
+            self.flush(1.0)
+            kinds = {r["kind"]: r["n"] for r in self.store.q("SELECT kind, COUNT(*) AS n FROM signals GROUP BY kind "
+                                                             "ORDER BY kind")}
+            return {"total": sum(kinds.values()), "kinds": kinds}
+
+        def dump(self):
+            """Every row kept as JSON lines, oldest first ({at, chat_id, lang, kind, item, value})."""
+            self.flush(2.0)
+            return "".join(json.dumps({k: r[k] for k in ("at", "chat_id", "lang", "kind", "item", "value")},
+                                      ensure_ascii=False) + "\n" for r in self.rows())
+
+
+    SIGNALS = SignalLog(STORE, TRACE.writer)
+    return SIGNALS, SignalLog, TRACE
+
+
+@app.cell(hide_code=True)
+def _(CFG, SERVERS, Sys, TRACE, json, re, threading, time, urllib):
     import http.client as _http_client
     import socket as _socket
 
@@ -7685,6 +8145,36 @@ def _(CFG, SERVERS, Sys, json, threading, time, urllib):
             return False
 
 
+    class _TraceFrame:
+        """One frame of LLM.trace(): its fields, and the requests recorded inside it (inner frames' too)."""
+
+        def __init__(self, llm, fields):
+            self.llm, self.fields, self.made = llm, fields, []
+
+        def __enter__(self):
+            self.llm._trace_stack().append(self)
+            return self
+
+        def __exit__(self, *exc):
+            stack = self.llm._trace_stack()
+            if self in stack:
+                stack.remove(self)
+            return False
+
+        def set(self, **fields):
+            """Change this frame's fields (the reply's message id once it is known): requests from now on carry them."""
+            self.fields.update(LLM._trace_fields(fields))
+
+        @property
+        def rids(self):
+            return [r for r, _, _ in self.made]
+
+        def ids(self, kinds=None, try_=None):
+            """The trace ids of the requests made inside this frame, of these kinds and this try (None: any)."""
+            kinds = (kinds,) if isinstance(kinds, str) else kinds
+            return [r for r, k, t in self.made if (kinds is None or k in kinds) and (try_ is None or t == try_)]
+
+
     class LLM:
         """OpenAI-compatible client for the running server (vLLM, or llama.cpp behind the proxy)."""
 
@@ -7692,10 +8182,13 @@ def _(CFG, SERVERS, Sys, json, threading, time, urllib):
         # what the reader is waiting for (word order, writing help, an asked translation), and background work.
         STORY, ASKED, BACKGROUND = 0, 1, 5
 
-        def __init__(self, servers):
+        TRACE_FIELDS = ("kind", "chat_id", "mid", "try", "turn", "run", "by", "test", "tpl")
+
+        def __init__(self, servers, tracer=None):
             self.servers = servers
             self._ctx_cache = {}
             self._local = threading.local()
+            self.tracer = tracer  # TRACE: every request is recorded there (never its text)
 
         def lane(self, n):
             """with LLM_CLIENT.lane(LLM.BACKGROUND): requests made by this thread inside the block carry priority n."""
@@ -7704,6 +8197,74 @@ def _(CFG, SERVERS, Sys, json, threading, time, urllib):
         def priority(self):
             """The priority of requests made by the current thread (STORY unless a lane says otherwise)."""
             return getattr(self._local, "p", self.STORY)
+
+        # ---------- the trace ----------
+
+        @classmethod
+        def _trace_fields(cls, fields):
+            return {("try" if k == "try_" else k): v for k, v in fields.items() if ("try" if k == "try_" else k)
+                    in cls.TRACE_FIELDS}
+
+        def trace(self, **fields):
+            """with LLM_CLIENT.trace(kind="quest", chat_id=..., mid=...): requests this thread makes inside the block are
+            recorded in the trace with these fields (kind, chat_id, mid, try_ (the attempt), turn, run, by, test, tpl). Frames
+            nest like lane(): an inner one's fields win, a None clears one. A request outside any kind is kind "other". The
+            frame (.set(**fields), .rids, .ids(kinds, try_))."""
+            return _TraceFrame(self, self._trace_fields(fields))
+
+        def _trace_stack(self):
+            stack = getattr(self._local, "trace", None)
+            if stack is None:
+                stack = self._local.trace = []
+            return stack
+
+        def trace_now(self):
+            """The fields this thread's requests carry now ({} outside any trace frame)."""
+            out = {}
+            for fr in self._trace_stack():
+                out.update(fr.fields)
+            return out
+
+        def trace_frame(self):
+            """This thread's innermost trace frame, or None."""
+            stack = self._trace_stack()
+            return stack[-1] if stack else None
+
+        @staticmethod
+        def _short_error(err):
+            """An error in a few words for the trace, the API key and tokens taken out."""
+            text = re.sub(r"\s+", " ", f"{type(err).__name__}: {err}")
+            key = str(getattr(CFG, "API_KEY", "") or "")
+            if key:
+                text = text.replace(key, "[key]")
+            text = re.sub(r"(?i)bearer\s+\S+", "Bearer [key]", text)
+            return re.sub(r"\bhf_[A-Za-z0-9]{8,}", "[token]", text).strip()[:200]
+
+        def _record(self, t0, acc, err):
+            """One request into the trace: what it was for (the trace frames), its lane, time, first token, tokens, finish
+            and error. Never its text. Never raises."""
+            tracer = self.tracer
+            if tracer is None:
+                return
+            try:
+                f = self.trace_now()
+                acc = acc if isinstance(acc, dict) else {}
+                usage = acc.get("usage") if isinstance(acc.get("usage"), dict) else {}
+                first = acc.get("t_think") or acc.get("t_answer")
+                kind, attempt = f.get("kind") or "other", int(f.get("try") or 1)
+                rid = tracer.add({"at": t0, "chat_id": f.get("chat_id"), "mid": f.get("mid"), "turn": f.get("turn"),
+                                  "run": f.get("run"), "kind": kind, "lane": self.priority(),
+                                  "ms": round((time.time() - t0) * 1000),
+                                  "ttft_ms": round((first - t0) * 1000) if first else None,
+                                  "prompt_tokens": usage.get("prompt_tokens"), "output_tokens": usage.get("completion_tokens"),
+                                  "finish": acc.get("finish") or ("error" if err is not None else None), "try": attempt,
+                                  "error": self._short_error(err) if err is not None else "",
+                                  "extra": {k: f[k] for k in ("by", "test", "tpl") if f.get(k)}})
+                if rid:
+                    for fr in self._trace_stack():
+                        fr.made.append((rid, kind, attempt))
+            except Exception:
+                pass
 
         def scheduled(self):
             """The server schedules by priority: vLLM started with --scheduling-policy priority. Only then may a request
@@ -7764,7 +8325,19 @@ def _(CFG, SERVERS, Sys, json, threading, time, urllib):
 
         def chat(self, messages, tools=None, kwargs=None, sampling=None, max_tokens=None, on_delta=None, stop=None,
                  tool_choice=None, timeout=7200):
-            """Streamed chat completion. Returns {content, reasoning, calls, usage, finish, t_think, t_answer}."""
+            """Streamed chat completion. Returns {content, reasoning, calls, usage, finish, t_think, t_answer}. Every call is
+            recorded in the trace (see trace())."""
+            t0, acc, err = time.time(), None, None
+            try:
+                acc = self._chat(messages, tools, kwargs, sampling, max_tokens, on_delta, stop, tool_choice, timeout)
+                return acc
+            except BaseException as e:
+                err = e
+                raise
+            finally:
+                self._record(t0, acc, err)
+
+        def _chat(self, messages, tools, kwargs, sampling, max_tokens, on_delta, stop, tool_choice, timeout):
             cur = self.servers.current()
             body = {"model": CFG.SERVED_NAME, "messages": messages, "stream": True, "stream_options": {"include_usage": True},
                     **(sampling or {}), "chat_template_kwargs": kwargs or {}}
@@ -7874,8 +8447,426 @@ def _(CFG, SERVERS, Sys, json, threading, time, urllib):
                              tool_choice="none" if tools else None, timeout=timeout, stop=stop, on_delta=on_delta)
 
 
-    LLM_CLIENT = LLM(SERVERS)
+    LLM_CLIENT = LLM(SERVERS, TRACE)
     return LLM, LLM_CLIENT
+
+
+@app.cell(hide_code=True)
+def _(LLM_CLIENT, Reader, SLOP, STORE, TRACE, TXT, secrets, threading):
+    class GateStop(Exception):
+        """A make or a check was cancelled (Stop, a new turn): Gates.run returns (None, its record)."""
+
+
+    _GATE_SAME = object()
+
+
+    class GateHit:
+        """What a gate found in one output. reasons: what is wrong, as rules for the next try (and the trace); fail: this
+        try fails (default: when there are reasons); n: how many to count under the gate's name (default 1 on a fail,
+        else 0); out: the output as the gate leaves it (a filter, a fix; default unchanged); counts: other gates' counts the
+        check made ({name: n}, e.g. the quest pick's per-candidate gates)."""
+
+        __slots__ = ("reasons", "fail", "n", "out", "counts")
+
+        def __init__(self, reasons=(), fail=None, n=None, out=_GATE_SAME, counts=None):
+            self.reasons = [str(r) for r in (reasons or ()) if str(r)]
+            self.fail = bool(self.reasons) if fail is None else bool(fail)
+            self.n = (1 if self.fail else 0) if n is None else max(0, int(n or 0))
+            self.out = out
+            self.counts = {str(k): int(v) for k, v in (counts or {}).items() if v}
+
+
+    # The plain line the page shows for a gate that fired (the "Why?" view of a reply; GATE_TEXT on the page is the
+    # quality line's plural form of the same).
+    GATE_WHY = {
+        "boss_parse": "The voicemail came back in a broken form.",
+        "boss_options": "A question had the same option twice, so it was dropped.",
+        "boss_level": "The voicemail was too hard for the level.",
+        "boss_match": "A question could be answered by matching words, so it was set aside.",
+        "boss_wrong_key": "A question had a wrong answer key, so it was set aside.",
+        "boss_guessable": "A question could be guessed without the voicemail.",
+        "boss_failed": "The boss could not be made well.",
+        "quest_pick": "None of the model's quests passed the checks.",
+        "quest_similar": "A quest was too much like a recent one.",
+        "quest_off_scene": "A quest did not fit the scene.",
+        "quest_template": "The quest was made from a phrase instead.",
+        "judge_no_quote": "A quest did not count: the judge did not quote your own words.",
+        "builder_claim_no": "The check did not find the sentence in your messages.",
+        "rarity_list": "A word's rarity came from the word list.",
+        "correction_json": "The correction came back in a broken form.",
+        "builder_short": "A sentence was too short to count.",
+        "builder_copy": "A sentence was a copy, so it did not count.",
+        "builder_typo_fixed": "A small typo in a quest word was forgiven.",
+        "story_language": "The narration was in the wrong language.",
+        "story_too_much_german": "The reply had too much of the language you learn for your level.",
+        "story_way_over": "The reply had far too much of the language you learn.",
+        "story_slop": "The reply read like machine-made prose.",
+        "story_garbled": "The reply broke, so it was written again.",
+        "story_empty": "The reply came back empty, so it was written again.",
+    }
+
+    # Short names of the checks (the "Why?" view's "Checked: ..." line).
+    GATE_LABEL = {
+        "story_language": "language", "story_too_much_german": "amount of the language you learn",
+        "story_way_over": "far too much", "story_slop": "machine-made prose", "boss_parse": "form",
+        "boss_options": "options", "boss_level": "level", "boss_match": "word matching", "boss_wrong_key": "answer key",
+        "boss_guessable": "guessing", "quest_pick": "quest checks", "judge_no_quote": "quote",
+        "builder_claim_no": "quote", "rarity_list": "word list", "correction_json": "form",
+    }
+
+
+    # What each kind of request is for, in the Trace and the "Why?" view.
+    KIND_LABEL = {
+        "story": "Story reply", "chat": "Chat reply", "state": "State check", "choices": "Choices", "fact": "Fact check",
+        "continuity": "Continuity check", "speaker": "Next speaker", "quest": "Quest", "judge": "Quest judge",
+        "claim": "Quest check", "boss": "Boss", "rarity": "Word rarity", "correction": "Correction",
+        "translate": "Translation", "word_order": "Word order", "study": "Study", "help_write": "Writing help",
+        "switch": "Sentence work", "meanings": "Meanings", "challenge": "Challenge", "other": "Other",
+    }
+
+
+    class Gate:
+        """One check of a model output, or of the reader's own text (kind "player"). check(out, ctx) returns None (it
+        passed), a reason (str), reasons (a list; empty: passed), True (failed, no reason) or a GateHit; it never calls the
+        model, except the boss's blind solve and guess checks. name: the key counted in meta learn_stats["gates"]
+        (counted=False: traced only); kind: the output it checks; why: the plain line the page shows when it fired."""
+
+        def __init__(self, name, kind, check, why="", counted=True):
+            self.name, self.kind, self.check, self.counted = str(name), str(kind), check, bool(counted)
+            self.why = why or GATE_WHY.get(self.name, self.name.replace("_", " "))
+
+        def __call__(self, out, ctx):
+            hit = self.check(out, ctx)
+            if hit is None or isinstance(hit, GateHit):
+                return hit
+            if isinstance(hit, str):
+                return GateHit([hit]) if hit else None
+            if isinstance(hit, (list, tuple)):
+                return GateHit(hit) if hit else None
+            return GateHit(fail=True) if hit else None
+
+        def __repr__(self):
+            return f"Gate({self.name!r}, {self.kind!r})"
+
+
+    class GateSink(dict):
+        """The quality test's own tally for one item: {gate: count} (a plain dict of the counts) and .kinds, the runs'
+        outcomes ({kind: {"runs", "first_try", ...}}). Nothing of it reaches the reader's quality line."""
+
+        def __init__(self):
+            super().__init__()
+            self.kinds = {}
+
+
+    class _GateSinkCtx:
+        def __init__(self, tls):
+            self.tls = tls
+
+        def __enter__(self):
+            self.prev = getattr(self.tls, "sink", None)
+            self.tls.sink = self.sink = GateSink()
+            return self.sink
+
+        def __exit__(self, *exc):
+            self.tls.sink = self.prev
+            return False
+
+
+    class _NoFrame:
+        """Stands in for a trace frame when there is no trace."""
+        rids = ()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def ids(self, *a, **k):
+            return []
+
+
+    class Gates:
+        """The gate pipeline: every check of a model output (and of the reader's text for the builder quests) is a Gate,
+        run here, so each decision is counted the same way (meta learn_stats["gates"], the page's quality line), each
+        run's outcome per kind (learn_stats["by_kind"]) and each request's checks in the trace.
+        run(): make, check, try again with the reasons, then a fallback or a friendly error. check(): one pass of gates
+        over an output that is not made again here (the story reply, the reader's sentence)."""
+
+        OUTCOMES = ("first_try", "retries", "fallbacks", "failed")
+
+        def __init__(self, store, llm=None, tracer=None):
+            self.store, self.llm, self.tracer = store, llm, tracer
+            self._tls = threading.local()
+
+        # ---------- counting ----------
+
+        def sink(self):
+            """with GATES.sink() as sink: gates counted in this thread go to sink ({gate: n}) and run outcomes to
+            sink.kinds, never to learn_stats (the quality test)."""
+            return _GateSinkCtx(self._tls)
+
+        def _sink(self):
+            return getattr(self._tls, "sink", None)
+
+        def count(self, name, n=1, store=None):
+            """Count a gate decision (learn_stats["gates"], or this thread's sink). n 0: nothing. Never raises."""
+            if not n:
+                return
+            sink = self._sink()
+            if sink is not None:
+                sink[name] = int(sink.get(name) or 0) + int(n)
+                return
+            try:
+                Reader.gate(store or self.store, name, n)
+            except Exception:
+                pass  # bookkeeping never stops the game
+
+        def tally(self, kind, outcome, store=None):
+            """One run of `kind` ended in `outcome` (first_try, retries, fallbacks, failed): learn_stats["by_kind"][kind]
+            {"runs", "first_try", "retries", "fallbacks", "failed"} (or this thread's sink). Never raises."""
+            if outcome not in self.OUTCOMES or not kind:
+                return
+            sink = self._sink()
+            if sink is not None:
+                row = sink.kinds.setdefault(kind, dict.fromkeys(("runs",) + self.OUTCOMES, 0))
+                row["runs"] += 1
+                row[outcome] += 1
+                return
+            st = store or self.store
+            try:
+                with st.lock:
+                    stats = st.meta_get("learn_stats") or {}
+                    stats = stats if isinstance(stats, dict) else {}
+                    by = stats.get("by_kind") if isinstance(stats.get("by_kind"), dict) else {}
+                    old = by.get(kind) if isinstance(by.get(kind), dict) else {}
+                    row = {k: int(old.get(k) or 0) for k in ("runs",) + self.OUTCOMES}
+                    row["runs"] += 1
+                    row[outcome] += 1
+                    stats["by_kind"] = {**by, kind: row}
+                    st.meta_set("learn_stats", stats)
+            except Exception:
+                pass
+
+        def by_kind(self, store=None):
+            """{kind: {"runs", "first_try", "retries", "fallbacks", "failed"}} of the reader's runs."""
+            stats = (store or self.store).meta_get("learn_stats") or {}
+            by = stats.get("by_kind") if isinstance(stats, dict) and isinstance(stats.get("by_kind"), dict) else {}
+            return {k: {o: int(v.get(o) or 0) for o in ("runs",) + self.OUTCOMES} for k, v in by.items() if isinstance(v, dict)}
+
+        # ---------- the trace ----------
+
+        def _frame(self, **fields):
+            fn = getattr(self.llm, "trace", None)
+            try:
+                return fn(**fields) if fn else _NoFrame()
+            except Exception:
+                return _NoFrame()
+
+        def note(self, rids, step, **more):
+            """Write a try's checks onto its requests in the trace (never raises)."""
+            if not self.tracer or not rids:
+                return
+            try:
+                self.tracer.annotate(list(rids), gates=step.get("gates") or [], reasons=step.get("reasons") or [],
+                                     checked=step.get("checked") or [], ok=step.get("ok"), **more)
+            except Exception:
+                pass
+
+        # ---------- running gates ----------
+
+        def _apply(self, gates, out, ctx, step, store, stop_at_fail=True):
+            """Run gates over out (in order): count what fired, keep their reasons. (out as the gates leave it, failed)."""
+            failed = False
+            for g in gates:
+                step["checked"].append(g.name)
+                hit = g(out, ctx)
+                if hit is None:
+                    continue
+                if (hit.n or hit.fail) and g.name not in step["gates"]:
+                    step["gates"].append(g.name)
+                if hit.n and g.counted:
+                    self.count(g.name, hit.n, store)
+                for k, v in hit.counts.items():
+                    if k not in step["gates"]:
+                        step["gates"].append(k)
+                    self.count(k, v, store)
+                if hit.out is not _GATE_SAME:
+                    out = hit.out
+                if hit.fail:
+                    failed = True
+                    step["reasons"] += [r for r in hit.reasons if r not in step["reasons"]]
+                    if stop_at_fail:
+                        break
+            step["ok"] = not failed
+            return out, failed
+
+        def check(self, kind, out, gates, ctx=None, store=None):
+            """One pass of all `gates` over an output made elsewhere (the story reply, the reader's sentence): each runs
+            (a fail does not stop the others), what fired is counted. (out as the gates leave it, step: {"gates",
+            "reasons", "checked", "ok"})."""
+            step = {"try": 1, "gates": [], "reasons": [], "checked": [], "ok": True}
+            out, _ = self._apply(gates, out, {} if ctx is None else ctx, step, store, stop_at_fail=False)
+            return out, step
+
+        def run(self, kind, make, gates=(), tries=1, fallback=None, ctx=None, error=None, fail_gate=None,
+                fallback_gate=None, store=None, tpl="", trace=None):
+            """Make an output and check it. make(reasons, attempt) calls the model (attempt 1, 2, ...; reasons: what the
+            last try failed on, [] at first) and raises GateStop when cancelled. The gates run in order; the first that
+            fails ends the try and its reasons go to the next make. After `tries` failed tries: fallback(ctx) (counted as
+            fallback_gate; None from it means no output), else fail_gate is counted and `error` raised (a friendly
+            LearnError), else no output. Every gate that fired is counted by its name, the run's outcome per kind, and the
+            tries' requests in the trace get their checks (trace: more fields for them, e.g. {"chat_id", "mid"}; tpl: the
+            prompt template's name). Returns (out or None, record): record {"kind", "tries": [{"try",
+            "gates", "reasons", "checked", "ok"}], "ok", "fallback", "cancelled"}."""
+            ctx = {} if ctx is None else ctx
+            rec = {"kind": kind, "tries": [], "ok": False, "fallback": False, "cancelled": False}
+            run_id = "g" + secrets.token_hex(5)
+            reasons, last = [], ()
+            for attempt in range(1, max(1, int(tries)) + 1):
+                step = {"try": attempt, "gates": [], "reasons": [], "checked": [], "ok": False}
+                rec["tries"].append(step)
+                fields = {**dict(trace or {}), "kind": kind, "try_": attempt, "run": run_id, **({"tpl": tpl} if tpl else {})}
+                with self._frame(**fields) as fr:
+                    try:
+                        out = make(list(reasons), attempt)
+                        out, failed = self._apply(gates, out, ctx, step, store)
+                    except GateStop:
+                        rec["cancelled"] = True
+                        self.note(fr.rids, {**step, "ok": None})
+                        return None, rec
+                    except BaseException:
+                        self.note(fr.rids, {**step, "ok": False})
+                        self.tally(kind, "failed", store)
+                        raise
+                    last = list(fr.rids)
+                self.note(last, step)
+                if not failed:
+                    rec["ok"] = True
+                    self.tally(kind, "first_try" if attempt == 1 else "retries", store)
+                    return out, rec
+                reasons = list(step["reasons"])
+            if fallback is not None:
+                out = fallback(ctx)
+                if out is not None:
+                    rec["fallback"] = True
+                    if fallback_gate:
+                        self.count(fallback_gate, 1, store)
+                        rec["tries"][-1]["gates"].append(fallback_gate)
+                    self.note(last, rec["tries"][-1], fallback=True)
+                    self.tally(kind, "fallbacks", store)
+                    return out, rec
+            self.tally(kind, "failed", store)
+            if error is not None:
+                if fail_gate:
+                    self.count(fail_gate, 1, store)
+                    rec["tries"][-1]["gates"].append(fail_gate)
+                    self.note(last, rec["tries"][-1])
+                raise error
+            return None, rec
+
+
+    def _story_language(full, ctx):
+        dom, shares = TXT.narration_language(full, ctx["expected"])
+        ctx["dom"], ctx["shares"] = dom, shares
+        return f"narration in {dom}, not {ctx['expected']}" if dom != ctx["expected"] and shares.get(dom, 0) > 0.5 else None
+
+
+    def _story_amount(full, ctx):
+        lv, much = ctx.get("lv"), None
+        if lv and lv.get("reader_band") in Reader.LIMITS:  # game mode, a beginner reader (no model call)
+            much = Reader.amount(TXT.lines_in(full, lv["code"]), lv["code"], lv["reader_band"],
+                                 skip=Reader.names(ctx["cards"]))
+        ctx["much"] = much
+        return list(much["why"]) if much else None
+
+
+    def _story_way_over(full, ctx):
+        ctx["way_over"] = bool(ctx.get("much") and ctx["much"]["way_over"])
+        return "twice the lines or the words" if ctx["way_over"] else None
+
+
+    def _story_slop(full, ctx):
+        ctx["slop"] = SLOP.tells(full) if ctx.get("expected") == "en" else []
+        # the labels only: a tell's details quote the reply, and the trace never keeps its text
+        return [str(x).split(":")[0].strip() for x in ctx["slop"]] or None
+
+
+    # The story turn's checks (26_engine _after_turn), all run on every reply (Gates.check). ctx: "expected" (the
+    # narration's language code), "lv" (the turn's language info), "cards"; they leave "dom", "shares", "much", "way_over"
+    # and "slop" in it. Only the German amount is counted in the quality line (as before); the rest are traced.
+    STORY_GATES = (Gate("story_language", "story", _story_language, counted=False),
+                   Gate("story_too_much_german", "story", _story_amount),
+                   Gate("story_way_over", "story", _story_way_over, counted=False),
+                   Gate("story_slop", "story", _story_slop, counted=False))
+
+    def traced(kind, ids=False):
+        """A method decorator: the model requests it makes are of `kind` in the trace. ids: its first two arguments are
+        the chat and the message it is about (chat_id, mid)."""
+        def wrap(fn):
+            def inner(self, *a, **k):
+                fields = {"kind": kind}
+                if ids and len(a) >= 2:
+                    fields.update(chat_id=a[0], mid=a[1])
+                with LLM_CLIENT.trace(**fields):
+                    return fn(self, *a, **k)
+            inner.__name__, inner.__qualname__, inner.__doc__ = fn.__name__, fn.__qualname__, fn.__doc__
+            inner.__wrapped__ = fn
+            return inner
+        return wrap
+
+
+    def trace_lines(rows, mids):
+        """The "Why?" view of a reply in plain words, from its trace rows (TraceLog.why): how it was written (tries, time,
+        tokens), what was checked and what the checks caught, and the side requests made for it."""
+        mids = {int(m) for m in mids if str(m).lstrip("-").isdigit()}
+        if not rows:
+            return ["Nothing was recorded for this reply. Replies written before the trace began have no record."]
+        mine = [r for r in rows if r["mid"] in mids]
+        main = [r for r in rows if r["kind"] in ("story", "chat")]
+        reply = [r for r in main if r["mid"] in mids]
+        out = []
+        if reply:
+            secs = sum(r["ms"] or 0 for r in reply) / 1000
+            toks = sum(r["output_tokens"] or 0 for r in reply)
+            n = len(reply)
+            line = f"Written in {secs:.1f} s with {n} model {'request' if n == 1 else 'requests'}"
+            out.append(line + (f", {toks:,} tokens." if toks else "."))
+            first = next((r["ttft_ms"] for r in reply if r["ttft_ms"]), None)
+            if first:
+                out.append(f"The first words came after {first / 1000:.1f} s.")
+        last = max([r["try"] or 1 for r in reply] or [1])
+        if last > 1:
+            out.append(f"It took {last} tries.")
+        for t in range(1, last):  # what made each earlier try go again
+            gates = list(dict.fromkeys(g for r in main if (r["try"] or 1) == t for g in r["gates"]))
+            if gates:
+                out.append(f"Try {t}: " + " ".join(GATE_WHY.get(g, g.replace("_", " ")) for g in gates))
+        final = [r for r in reply if (r["try"] or 1) == last]
+        checked = list(dict.fromkeys(g for r in final for g in r["checked"]))
+        fired = list(dict.fromkeys(g for r in final for g in r["gates"]))
+        if checked:
+            out.append("Checked: " + ", ".join(GATE_LABEL.get(g, g.replace("_", " ")) for g in checked) + ".")
+            if not fired:
+                out.append("Nothing was caught.")
+        out += [GATE_WHY.get(g, g.replace("_", " ")) for g in fired]
+        details = list(dict.fromkeys(x for r in final for x in r["reasons"]))
+        if fired and details:
+            out.append("Details: " + "; ".join(details[:6]) + ".")
+        if any(r["fallback"] for r in final):
+            out.append("It was kept with a warning, as nothing better came.")
+        side = [r for r in mine if r["kind"] not in ("story", "chat")]
+        if side:
+            out.append("Also: " + ", ".join(f"{KIND_LABEL.get(r['kind'], r['kind'])} {(r['ms'] or 0) / 1000:.1f} s"
+                                             for r in side) + ".")
+        errs = [r["error"] for r in rows if r["error"]]
+        if errs:
+            out.append("An error came back: " + errs[-1])
+        return out or ["No model request was recorded for this reply."]
+
+
+    GATES = Gates(STORE, LLM_CLIENT, TRACE)
+    return GATES, Gate, GateHit, GateStop, STORY_GATES, trace_lines, traced
 
 
 @app.cell(hide_code=True)
@@ -10207,6 +11198,7 @@ def _(
     EMB,
     EngineView,
     Files,
+    GATES,
     KNOW,
     LLM,
     LLM_CLIENT,
@@ -10216,14 +11208,17 @@ def _(
     RELATIONS,
     Reader,
     SERVERS,
-    SLOP,
+    SIGNALS,
     STORE,
     STORIES,
+    STORY_GATES,
+    SignalLog,
     SimpleNamespace,
     THREADS,
     TOOLS,
     TOOL_CARD_EDIT,
     TOP_FAME,
+    TRACE,
     TXT,
     WEB,
     WORLD,
@@ -10234,10 +11229,12 @@ def _(
     quant_of,
     random,
     re,
+    secrets,
     sys,
     threading,
     time,
     timedelta,
+    traced,
     urllib,
 ):
     FAME_SUGGEST = """Decide the fame (pamor) of each character below within their story's surroundings (a campus, for example):
@@ -10381,6 +11378,7 @@ def _(
             self.dead = False
             self.importing = False
             self.player_hooks = []  # fn(chat_id, message_id, typed text) after each player message in a story
+            self._reply_end = {}    # story chat id -> when its last reply was written (the answer_ms signal)
             # Re-running a cell makes a new Engine; the old one's idle loop and hooks must not keep working on the
             # same database next to it. The registry lives in sys.modules, which survives cell re-runs.
             reg = sys.modules.setdefault("_qchat_runtime", SimpleNamespace(engines=[]))
@@ -10670,6 +11668,9 @@ def _(
             if parsed["kind"] == "ooc" and m and (self.store.chat(chat_id) or {}).get("kind") in ("rp", "group"):
                 return self.slash(chat_id, "studio", m.group(1).strip())
             ins = [re.sub(r"\s+", " ", str(x)).strip()[:500] for x in (inserted or []) if isinstance(x, str) and x.strip()][:20]
+            end = self._reply_end.pop(chat_id, None)  # the reader answers the last reply: how long they took (a signal)
+            if end is not None and parsed["kind"] != "ooc":
+                parsed["answer_ms"] = max(0, round((time.time() - end) * 1000))
             return self.run(self._send, chat_id, parsed, files or [], ins, queue_text=text)
 
         def slash(self, chat_id, cmd, arg):
@@ -10712,6 +11713,8 @@ def _(
             if mention and chat["kind"] == "group":
                 self.store.chat_settings(chat_id, speaker=mention.group(1))
             uid = self.store.add_message(chat_id, chat["head_id"], "user", full, meta=meta, ooc=parsed["kind"] == "ooc", media=media)
+            if parsed.get("answer_ms") is not None and chat["kind"] in ("rp", "group"):
+                self._signal(lambda: SIGNALS.add("answer_ms", f"m:{uid}", parsed["answer_ms"], chat_id, TXT.lang_of(text)))
             self.emit("history", chat_id)
             extra = []
             if chat["kind"] in ("rp", "group") and parsed["kind"] != "ooc":
@@ -10768,8 +11771,40 @@ def _(
         MAX_CALLS_ROUND, MAX_CALLS_TURN = 10, 20
         GARBLED = {"runaway": "text repeating itself", "leak": "tool calls written as text", "tools": "too many tool calls"}
 
-        def _turn(self, chat_id, extra=None, pending_estimate=0, length_override=None, group_note=True, also=None,
-                  seg_after=False, speaker=None, no_time=False, safe=False, focus=None, think_off=False):
+        def _turn(self, chat_id, *args, **kw):
+            """One reply (_turn_body), traced: every model request made for it carries the chat, the turn's id and its try
+            (a second try after a broken or empty reply, or a rewrite, is a later try of the same turn), and the reply's
+            message id once it is known. Returns the error, if any."""
+            cur = self.llm.trace_now() if hasattr(self.llm, "trace_now") else {}
+            nested = bool(cur.get("turn")) and cur.get("chat_id") == chat_id
+            turn = cur["turn"] if nested else "t" + secrets.token_hex(5)
+            attempt = int(cur.get("try") or 1) + 1 if nested else 1
+            if not nested:
+                self._reply_end.pop(chat_id, None)  # a new reply is on its way: the reader no longer answers the last one
+            if not hasattr(self.llm, "trace"):
+                return self._turn_body(chat_id, *args, **kw)
+            with self.llm.trace(kind=None, chat_id=chat_id, mid=None, turn=turn, try_=attempt, run=None, by=None):
+                return self._turn_body(chat_id, *args, **kw)
+
+        def _trace_turn(self, gates=None, reasons=(), mid=None, **more):
+            """The trace of this try of the turn: its story requests get what the checks found (gates, reasons, ok, ...);
+            mid: the reply's message id, on the turn's requests and on those still to come. Never raises."""
+            try:
+                fr = self.llm.trace_frame()
+                if fr is None:
+                    return
+                f = self.llm.trace_now()
+                if mid:
+                    fr.set(mid=mid)
+                    TRACE.set_turn_mid(f.get("turn"), mid)
+                if gates is not None:
+                    rids = fr.ids(("story", "chat"), int(f.get("try") or 1))
+                    TRACE.annotate(rids, gates=list(gates), reasons=list(reasons), **more)
+            except Exception:
+                pass
+
+        def _turn_body(self, chat_id, extra=None, pending_estimate=0, length_override=None, group_note=True, also=None,
+                       seg_after=False, speaker=None, no_time=False, safe=False, focus=None, think_off=False):
             """One reply. also: lines for every round of this turn, not stored (a group speaker, a correction).
             seg_after: a group round's later speaker; its checks cover only its own part. focus: the @Name a group turn
             centres on, once taken from the chat settings (None: take it now). think_off: the second try after an empty
@@ -10884,9 +11919,10 @@ def _(
 
                     # After many failed tool calls in a row the model must answer with what it has.
                     force_answer = fails_in_row >= 6
-                    acc = self.llm.chat(msgs, tools=tools, kwargs=kw_main, sampling=sampling, max_tokens=max_tokens,
-                                        on_delta=on_delta, stop=AnyEvent(self.stop, round_stop),
-                                        tool_choice="none" if force_answer else None)
+                    with self.llm.trace(kind="story" if c["kind"] in ("rp", "group") else "chat"):
+                        acc = self.llm.chat(msgs, tools=tools, kwargs=kw_main, sampling=sampling, max_tokens=max_tokens,
+                                            on_delta=on_delta, stop=AnyEvent(self.stop, round_stop),
+                                            tool_choice="none" if force_answer else None)
                     live["thinking"] = False
                     usage = acc["usage"] or usage
                     if acc["usage"]:
@@ -10999,6 +12035,7 @@ def _(
                 # Roll back: the broken reply becomes a side branch, and the time, status, dice, memories and feelings its
                 # tool calls recorded leave the active branch with it. Then one calmer try; a second break stops here.
                 label = self.GARBLED.get(garbled, garbled)
+                self._trace_turn(["story_garbled"], [label], ok=False)
                 self.store.set_head(chat_id, start_head)
                 turn["head"] = start_head
                 self.store.side_log("garbled", {"why": garbled, "safe": safe}, chat_id, start_head)
@@ -11020,6 +12057,7 @@ def _(
                 # after its tool calls. Set it aside like a broken reply and ask once more with thinking off.
                 self.store.side_log("empty_reply", {"finish": (acc or {}).get("finish"), "think_off": think_off}, chat_id,
                                     start_head)
+                self._trace_turn(["story_empty"], ["no reply text"], ok=False)
                 if not think_off:
                     self.store.set_head(chat_id, start_head)
                     turn["head"] = start_head
@@ -11055,6 +12093,9 @@ def _(
                 if focus:
                     meta["focus"] = focus  # a strict-mode rewrite of this turn keeps the @Name it centred on
                 self.store.update_message(final_id, meta=meta)
+            self._trace_turn(mid=final_id)
+            if not error and c["kind"] in ("rp", "group"):
+                self._reply_end[chat_id] = time.time()
             if not error and not self.stop.is_set() and c["kind"] in ("rp", "group") and not turn["ooc"]:
                 try:
                     self._after_turn(chat_id, final_id, c, used_info)
@@ -11295,9 +12336,10 @@ def _(
                     instr = (f"Continue the narration exactly from the end of the last answer with {add} more paragraph(s) "
                              f"({tgt['sent_lo']}-{tgt['sent_hi']} sentences per paragraph). Do not repeat what is already there, do "
                              f"not write the player's speech or decisions, do not write a lead-in. Go straight to the next paragraph.")
-                    acc = self.llm.complete(self.prompt.side(chat_id, instr), kwargs=self.prompt.kwargs(c),
-                                            sampling=self.prompt.sampling(c), max_tokens=self._default_max_tokens(c),
-                                            tools=self.tools.specs(c), stop=self.stop)
+                    with self.llm.trace(kind="story", by="more"):
+                        acc = self.llm.complete(self.prompt.side(chat_id, instr), kwargs=self.prompt.kwargs(c),
+                                                sampling=self.prompt.sampling(c), max_tokens=self._default_max_tokens(c),
+                                                tools=self.tools.specs(c), stop=self.stop)
                     more = TXT.dedupe_parens((acc["content"] or "").strip())
                     if more:
                         self.store.update_message(mid, content=m["content"].rstrip() + "\n\n" + more)
@@ -11341,17 +12383,16 @@ def _(
             narr = self.prompt.narration_lang(c) or "Indonesia"
             lang = narr.lower()
             expected = "id" if lang.startswith(("indo", "id")) else "de" if lang.startswith(("jer", "deu", "ger", "de")) else "en"
-            dom, shares = TXT.narration_language(full, expected)
+            lv = used.get("lang")
+            # the story's gates (STORY_GATES, no model call): the narration's language; in game mode for a beginner reader
+            # how much of the target language the reply shows them (counted: story_too_much_german) and whether it is far
+            # too much; machine-made prose in English
+            sg = {"expected": expected, "lv": lv, "cards": c["cards"]}
+            _, story_step = GATES.check("story", full, STORY_GATES, sg, store=self.store)
+            dom, shares, much, way_over = sg["dom"], sg["shares"], sg["much"], sg["way_over"]
             rewrite_lang = None
             fixes = []
             wrong_lang = dom != expected and shares.get(dom, 0) > 0.5
-            lv = used.get("lang")
-            # game mode, a beginner reader: how much of the target language the reply shows them (no model call)
-            much = None
-            if lv and lv.get("reader_band") in Reader.LIMITS:
-                much = Reader.amount(TXT.lines_in(full, lv["code"]), lv["code"], lv["reader_band"],
-                                     skip=Reader.names(c["cards"]))
-            way_over = bool(much and much["way_over"])
             lang_fails = int((self.store.chat(chat_id) or {}).get("settings", {}).get("lang_fail") or 0)
             if getattr(self, "_rewriting", False):  # this reply is itself a rewrite: count whether it fixed the language
                 self.store.chat_settings(chat_id, lang_fail=lang_fails + 1 if wrong_lang or way_over else 0)
@@ -11371,7 +12412,6 @@ def _(
                 flags.append({"kind": "lang_much", "text": f"Too much {lv['label']} for a reader at {band}: "
                                                            + ", ".join(much["why"]) + "."})
                 fixes.append(Reader.amount_fix(band, lv["label"], narr))
-                Reader.gate(self.store, "story_too_much_german")
                 if way_over and lang_fails < 2:  # far too much: written again once (same guard as the language rewrite)
                     again = (f"The previous answer had far too much {lv['label']} for the reader, who is at {band}. Write "
                              f"this turn again: " + Reader.rule(band, lv["label"], narr, lv["code"]))
@@ -11392,7 +12432,7 @@ def _(
                     fixes.append(f"The previous turn had {lv['label']} sentences without a translation: translate EVERY sentence.")
                 self._lang_points(chat_id, mid, c, lv)
             if expected == "en":
-                slop = SLOP.tells(full)
+                slop = sg["slop"]
                 if slop:
                     flags.append({"kind": "slop", "text": "Machine-made prose: " + "; ".join(slop)})
                     fixes.append("The previous reply read machine-made (" + "; ".join(slop) + "). Write this one plainer and "
@@ -11413,13 +12453,21 @@ def _(
                                                                + "; ".join(acts[:3])})
             m["meta"]["flags"] = flags
             self.store.update_message(mid, meta=m["meta"])
-            if rewrite_lang and not getattr(self, "_rewriting", False) and not self.stop.is_set() \
-                    and os.environ.get("QCHAT_LANG_REWRITE", "1") != "0":
+            again = bool(rewrite_lang and not getattr(self, "_rewriting", False) and not self.stop.is_set()
+                         and os.environ.get("QCHAT_LANG_REWRITE", "1") != "0")
+            self._story_outcome(story_step, again)
+            self._trace_turn(story_step["gates"], story_step["reasons"], checked=story_step["checked"],
+                             ok=story_step["ok"], fallback=bool(story_step["gates"]) and not again)
+            if again:
                 self.emit("toast", {"text": (f"Too much {lv['label']} for your level; the turn was rewritten. Swipe to see the "
                                              f"old version.") if german_rewrite else
                                     f"Narration is not in {narr}; the turn was rewritten. Swipe to see the old version.",
                                     "kind": "warn"})
-                self._rewrite(chat_id, mid, rewrite_lang)
+                self._story_retry = True  # the rewrite's own checks give this run's outcome
+                try:
+                    self._rewrite(chat_id, mid, rewrite_lang)
+                finally:
+                    self._story_retry = False
                 return
             # choices (game format)
             gm = self.prompt.gm(c)
@@ -11469,6 +12517,18 @@ def _(
             elif cmode == "latar":
                 self.continuity_jobs.append((chat_id, mid))
 
+        def _story_outcome(self, step, again):
+            """The story run's outcome per kind (Gates.tally "story"): a reply no gate fired on passed first time; one the
+            language rewrite writes again gets its outcome from the rewrite's own checks (retries when it passes, else
+            fallbacks); one kept with its flags is a fallback. A rewrite for another reason (facts, continuity) is not a
+            new run."""
+            fired = bool(step["gates"])
+            if getattr(self, "_rewriting", False):
+                if getattr(self, "_story_retry", False):
+                    GATES.tally("story", "fallbacks" if fired else "retries", self.store)
+            elif not (fired and again):
+                GATES.tally("story", "fallbacks" if fired else "first_try", self.store)
+
         def _rewrite(self, chat_id, mid, note):
             """Strict mode: write the turn again (in a group round only this speaker's part) with a correction; the wrong
             version stays as a sibling. Dice already rolled stay: the new version follows them instead of rolling again."""
@@ -11494,6 +12554,7 @@ def _(
             finally:
                 self._rewriting = False
 
+        @traced("state", ids=True)
         def _state_check(self, chat_id, mid, c, path, full, auto_time=True, unmet=None):
             """Side task after a turn: record what the narration shows but no tool recorded. If time still did not move
             (and the turn is not a time skip), it moves by an estimate from the length of the scene."""
@@ -11582,6 +12643,7 @@ def _(
                     return obj
             return None
 
+        @traced("choices")
         def _choices(self, chat_id, c, path):
             gm = self.prompt.gm(c)
             np_ = self._range(gm.get("choice_problems"), (1, 3))
@@ -11624,6 +12686,7 @@ def _(
 
         # ---------- fact check ----------
 
+        @traced("fact", ids=True)
         def _fact_check(self, chat_id, mid, announce, stop=None):
             # foreground (announce / strict) stops with Stop; background checks stop when the user sends something
             stop = stop or (self.stop if announce else self.bg_cancel)
@@ -11783,6 +12846,7 @@ def _(
                     f"- {d['event']}: {'SUCCESS' if d['success'] else 'FAILURE'} ({d['odds']:.0%})" for d in dice))
             return "\n".join(lines), full
 
+        @traced("continuity", ids=True)
         def _continuity_check(self, chat_id, mid, announce=False, stop=None):
             stop = stop or (self.stop if announce else self.bg_cancel)
             c = self.prompt.ctx(chat_id)
@@ -11907,6 +12971,7 @@ def _(
                 names = [ch["name"] for ch in able]
             return names or [ch["name"] for ch in c["cards"]["character"]]
 
+        @traced("speaker")
         def _next_speaker(self, chat_id, c, names, spoken, first=False):
             msgs = self.prompt.side(chat_id, NEXT_SPEAKER.format(names=", ".join(names), spoken=", ".join(spoken) or "-"))
             data = None
@@ -12480,7 +13545,22 @@ def _(
                     interval = 1.0 if reps == 1 else 3.0 if reps == 2 else v["interval"] * ease
                 self.store.x("UPDATE vocab SET ease = ?, interval = ?, reps = ?, due = ? WHERE id = ?",
                              (ease, interval, reps, now + interval * 86400 + (600 if grade == 0 else 0), vid))
+            self._signal(lambda: self._card_signal(v, grade))
             return True
+
+        def _card_signal(self, v, grade):
+            """A card review as a signal: a word card by its word, any other card by its id."""
+            lang, words = str(v.get("lang") or ""), TXT.words(v.get("term") or "")
+            one = v.get("kind") == "word" and len(words) == 1 and SignalLog.item(f"w:{lang}:{words[0]}")
+            SIGNALS.add("card", one or f"v:{v['id']}", grade, self.active_chat or None, lang)
+
+        @staticmethod
+        def _signal(fn):
+            """Record a learning signal; whatever goes wrong there never reaches the turn."""
+            try:
+                fn()
+            except Exception:
+                pass
 
         def recall_test(self, chat_id, n=5):
             self.run(self._recall_test, chat_id, n)
@@ -12550,6 +13630,7 @@ def _(
     thinking_kwargs,
     threading,
     time,
+    traced,
 ):
     TRANSLATE_ID = """Translate the roleplay passage below into Indonesian for a reader who follows the story in English.
     Return ONLY JSON: {{"paras": ["...", "..."]}} with exactly {n} items, one per numbered paragraph, in the same order.
@@ -12769,6 +13850,7 @@ def _(
                                     max_tokens=max_tokens + thinking_budget(c["preset"], "off"), stop=stop or self.halt)
             return self.engine._json(acc["content"]) or {}
 
+        @traced("translate", ids=True)
         def translate(self, chat_id, root, stop=None):
             """Translate one reply (a bot turn, keyed by its first message) and keep it with that message. True when done."""
             stop = stop or self.halt
@@ -12863,6 +13945,7 @@ def _(
                 return out
             return {"text": text, "chunks": chunks, "en": side("en"), "id": side("id")}
 
+        @traced("word_order")
         def word_order(self, chat_id, text, lang_label="German", stop=None):
             """Chunks of a foreign line with roles and a literal gloss, and their order in natural English and Indonesian.
             Kept per sentence: asking again costs nothing (the background breakdown fills the same entries).
@@ -12888,11 +13971,17 @@ def _(
 def _(
     AnyEvent,
     Freq,
+    GATES,
     GameMixin,
+    Gate,
+    GateHit,
+    GateStop,
     LLM,
     LLM_CLIENT,
     Lang,
     Reader,
+    SIGNALS,
+    SignalLog,
     TXT,
     Translator,
     os,
@@ -12902,6 +13991,7 @@ def _(
     thinking_kwargs,
     threading,
     time,
+    traced,
 ):
     import difflib
 
@@ -13395,10 +14485,20 @@ def _(
             stop = stop or self.halt
             c = self.prompt.ctx(chat_id)
             prompt = self._correct_prompt(chat_id, lang, langs, original, c)
-            got = self._ask_json(c, prompt, 1500 + len(original) // 2, stop, temperature=0.2)
-            if self.dead or stop.is_set():
+
+            def make(_why, _attempt):
+                got = self._ask_json(c, prompt, 1500 + len(original) // 2, stop, temperature=0.2)
+                if self.dead or stop.is_set():
+                    raise GateStop()
+                return got
+
+            def usable(got, _ctx):  # the gate: a correction in the answer (_correction: its shape, quote marks unquoted)
+                data = self._correction(lang, original, got)
+                return GateHit(fail=False, n=0, out=data) if data else "no usable correction"
+            data, rec = GATES.run("correction", make, [Gate("correction_json", "correction", usable, counted=False)],
+                                  store=self.store, tpl="LEARN_CORRECT", trace={"chat_id": chat_id, "mid": uid})
+            if rec["cancelled"]:
                 return None  # cancelled, not failed: done again later
-            data = self._correction(lang, original, got)
             if not data:
                 self._correction_failed(chat_id, uid, typed, "The model gave no usable correction. Try again.")
                 return None
@@ -13408,6 +14508,7 @@ def _(
                     return None  # deleted, or the id is another message now (a database was loaded)
                 meta = {k: v for k, v in (m.get("meta") or {}).items() if k != "correction_error"}
                 self.store.update_message(uid, meta={**meta, "correction": data})
+            self._correction_signals(chat_id, lang, langs, data, (m.get("meta") or {}).get("inserted") or [])
             self.skill_add(lang, "write", 2 if data["ok"] else 1, chat_id)
             if not data["ok"]:
                 self.engine.vocab_add(original[:500], data["corrected"], "; ".join(data["why"]), data["natural"], lang, "mistake")
@@ -13428,12 +14529,41 @@ def _(
             self.engine.emit("history", chat_id)
             return data
 
+        def _correction_signals(self, chat_id, lang, langs, data, inserted=()):
+            """A correction as signals. The words of the reader's own sentences in each language of the message
+            (lang_sentences: inserted text and translations out): 1 for a word the fix kept, 0 for one it changed (at most
+            SignalLog.WORDS_MAX a language). And per language (item ""): 1 when the message was right, or when only another
+            language's words changed; else 0. Never raises."""
+            try:
+                ok = bool(data.get("ok"))
+                kept, per = {}, {}
+                for w in TXT.words(data.get("corrected") or ""):
+                    kept[w] = kept.get(w, 0) + 1
+                for code in dict.fromkeys([lang] + list(langs or [])):
+                    words = per[code] = {}
+                    for s in self.lang_sentences(data.get("original") or "", code, inserted):
+                        for w in TXT.words(s):
+                            it = SignalLog.item(f"w:{code}:{w}")
+                            if not it:
+                                continue
+                            good = bool(ok or kept.get(w))
+                            if kept.get(w):
+                                kept[w] -= 1
+                            words[it] = min(words.get(it, 1), int(good))
+                changed = {code for code, words in per.items() if 0 in words.values()}
+                for code, words in per.items():
+                    SIGNALS.add("correction", "", int(ok or bool(changed and code not in changed)), chat_id, code)
+                    SIGNALS.add_many("correction", list(words.items())[:SignalLog.WORDS_MAX], 1, chat_id, code)
+            except Exception:
+                pass
+
         def _correct_prompt(self, chat_id, lang, langs, text, c):
             names = " and ".join(Lang.LABEL.get(x, x) for x in langs)
             return LEARN_CORRECT.format(level=self.level(chat_id, lang, c), lang=Lang.LABEL[lang], langs=names, text=text,
                                         tr_rule='always "" (empty).' if lang == "en" else 'the English of "natural".',
                                         id_style=LEARN_ID_STYLE)
 
+        @traced("correction")
         def _check_text(self, chat_id, lang, text, stop=None):
             """The correction shape for a text that is no stored message (a boss reply), or None. Nothing is stored."""
             lang = lang if lang in Lang.LABEL else "de"
@@ -13444,6 +14574,7 @@ def _(
 
         # ---------- writing help, subjects, cards ----------
 
+        @traced("help_write")
         def help_write(self, chat_id, text, lang=None, stop=None):
             """Turn the player's draft into a line in the story's target language (English when the draft is mostly English):
             simple (A2), at the reader's level, and the way a local says it, each with English and Indonesian."""
@@ -13482,6 +14613,7 @@ def _(
                 return None
             return {"input": text, "lang": lang, "options": options, "action": str(got.get("action") or "").strip()}
 
+        @traced("switch")
         def switch_subject(self, chat_id, text, stop=None):
             """One German sentence for every subject, with the words that changed. Kept per sentence."""
             text = self._unquote(text)[:300]
@@ -13548,6 +14680,7 @@ def _(
                     uniq.append(x)
             return uniq
 
+        @traced("meanings")
         def meanings(self, c, lines, stop=None):
             """English and Indonesian meanings of lines: [{"en", "id"}] ("" where it could not be made). Kept per line."""
             out = [self.store.meta_get("mn:" + Translator.digest(x)) for x in lines]
@@ -13564,6 +14697,7 @@ def _(
                             self.store.meta_set("mn:" + Translator.digest(lines[i]), out[i])
             return [x or {"en": "", "id": ""} for x in out]
 
+        @traced("challenge")
         def challenge(self, chat_id, lang="de", stop=None):
             """The Indonesian meaning of a line from the recent story; the reader writes it in `lang`."""
             lang = "en" if lang == "en" else "de"
@@ -13582,6 +14716,7 @@ def _(
                 raise LearnError("Couldn't get the meaning of a story line from the model. Try again.")
             return {"lang": lang, "prompt_id": mean["id"], "ref": ref, "source": "story"}
 
+        @traced("challenge")
         def challenge_check(self, chat_id, answer, ref, lang, prompt_id="", stop=None):
             """The reader's answer to a challenge: the correction shape, the reference and a score 0-100."""
             answer = str(answer or "").strip()[:1000]
@@ -13700,6 +14835,7 @@ def _(
                 self.store.update_message(root, meta={**meta, **values, "learn_h": {**(meta.get("learn_h") or {}), part: h}})
             return True
 
+        @traced("study", ids=True)
         def study(self, chat_id, root, stop=None):
             """Background work on one reply (keyed by its first message): its German lines broken down (kept per sentence
             and per line), their nouns ("nouns" in the meta) and new words (cards, when learn_vocab is on), and the hard
@@ -13854,7 +14990,7 @@ def _(
                         dropped += 1
                         continue
                     out.append({"word": w, "id": mean})
-            Reader.gate(self.store, "hard_word_dropped", dropped)
+            GATES.count("hard_word_dropped", dropped, self.store)  # counted like every gate (the pipeline)
             return out[:8]
 
     return LearnError, Learner
@@ -13867,10 +15003,15 @@ def _(
     GAME_CHUNKS,
     GAME_PATTERNS,
     GAME_TAGS,
+    GATES,
+    Gate,
+    GateHit,
+    GateStop,
     LLM,
     LLM_CLIENT,
     Lang,
     Reader,
+    SIGNALS,
     TXT,
     en_fix_keywords,
     hashlib,
@@ -14067,7 +15208,6 @@ def _(
             self._rarity_tries = {}   # card id -> failed rarity answers (given up after two)
             self._rarity_rev = None
             self._rng = random.Random()  # builder quests and Rebuild (tests seed it)
-            self._gate_tls = threading.local()  # .sink: {gate: count} that takes this thread's gates (the quality test)
             self._qt_lock = threading.Lock()
             self._qt = None           # the running quality test: {"stop": Event, "chat_id"}
             self.prompt.game_hooks.append(self._game_note)
@@ -14162,17 +15302,10 @@ def _(
         # ---------- the quality log ----------
 
         def _gate(self, key, n=1):
-            """Count a decision of a quality gate (shown on the page as the quality line). In the quality test's thread
-            the count goes to that test's own tally instead, never to the reader's line."""
-            sink = getattr(getattr(self, "_gate_tls", None), "sink", None)
-            if sink is not None:
-                if n:
-                    sink[key] = int(sink.get(key) or 0) + int(n)
-                return
-            try:
-                Reader.gate(self.store, key, n)
-            except Exception:
-                pass  # bookkeeping never stops the game
+            """Count a decision of a quality gate (shown on the page as the quality line), through the gate pipeline
+            (GATES.count). In the quality test's thread the count goes to that test's own tally instead (GATES.sink), never
+            to the reader's line."""
+            GATES.count(key, n, self.store)
 
         def _remember_bad(self, kind, text):
             """Something the reader marked as bad (a quest, a boss answer): meta learn_bad, the last 20."""
@@ -14215,6 +15348,7 @@ def _(
             if direction not in ("harder", "easier"):
                 raise ValueError(f"Unknown direction: {direction}")
             harder = direction == "harder"
+            SIGNALS.add("too_easy" if harder else "too_hard", "", self.reader(lang)["value"], chat_id, lang)
             self._gain(chat_id, lang, self.ADJUST if harder else -self.ADJUST, "too easy" if harder else "too hard",
                        earned=False, quiet=True)
             label = Lang.LABEL.get(lang, lang)
@@ -14687,25 +15821,32 @@ def _(
                 return [x for x in got["quests"] if isinstance(x, dict)][:5]
             return [got] if got.get("title") or got.get("goal") else []
 
-        def _quest_pick(self, chat_id, lang, band, cands, scene, names):
+        # the quest pick's gates, per candidate (no model call): not a repeat of a recent quest, about this scene
+        QUEST_GATES = (Gate("quest_similar", "quest", lambda it, ctx: any(ctx["similar"](it["text"], s) for s in ctx["seen"])),
+                       Gate("quest_off_scene", "quest", lambda it, ctx: not ctx["fit"](it["goal"], ctx["scene"], ctx["names"])))
+
+        def _quest_pick(self, chat_id, lang, band, cands, scene, names, counts=None):
             """The best of the model's quests that passes the checks (no model call): a title and a goal, not a repeat of
-            an active, recent, skipped or bad quest, about this scene; its phrases are real ones up to the reader's band
-            (more of them is better). Each rejection is counted. The quest's fields, or None."""
+            an active, recent, skipped or bad quest, about this scene (QUEST_GATES); its phrases are real ones up to the
+            reader's band (more of them is better). Each rejection is counted (into `counts`, {gate: n}, when given: the
+            gate pipeline counts them). The quest's fields, or None."""
             kit = {ch["id"]: ch for ch in GAME_CHUNKS.get(lang, [])}
             rb = Reader.order(band)
             q = self._quests(chat_id)
             seen = [f"{x.get('title', '')} {x.get('goal', '')}" for x in q["active"] + q["done"][-self.RECENT:]
                     + q["recent"][-self.RECENT:] if x.get("kind") != "builder"]
+            gctx = {"seen": seen, "scene": scene, "names": names, "similar": self._similar, "fit": self._scene_fit}
             best, best_score = None, None
             for cand in cands:
                 title, goal = self._clean(cand.get("title"), 60), self._clean(cand.get("goal"), 300)
                 if not title or not goal:
                     continue
-                if any(self._similar(f"{title} {goal}", s) for s in seen):
-                    self._gate("quest_similar")
-                    continue
-                if not self._scene_fit(goal, scene, names):
-                    self._gate("quest_off_scene")
+                stopped = next((g for g in self.QUEST_GATES if g({"text": f"{title} {goal}", "goal": goal}, gctx)), None)
+                if stopped:
+                    if counts is None:
+                        self._gate(stopped.name)
+                    else:
+                        counts[stopped.name] = int(counts.get(stopped.name) or 0) + 1
                     continue
                 raw = cand.get("hint_chunks") if isinstance(cand.get("hint_chunks"), list) else []
                 hints = [h for h in dict.fromkeys(str(x).strip() for x in raw)
@@ -14791,20 +15932,29 @@ def _(
             prompt = GAME_QUEST.format(lang=label, band=rd["band"], size=self.QUEST_SIZE.get(rd["band"], "a few sentences"),
                                        scene=scene or "(the story is just starting)", avoid=avoid,
                                        kit="\n".join(f"{ch['id']}: {ch['text']} = {ch['en']}" for ch in kit) or "-")
-            with LLM_CLIENT.lane(lane):
-                got = self._ask_json(c, prompt, 1400, stop, temperature=0.7)
-            if self.dead or stop.is_set():
-                return None
-            cands = self._quest_cands(got)
-            fields = self._quest_pick(chat_id, lang, rd["band"], cands, scene, Reader.names(c["cards"]))
             info = info if isinstance(info, dict) else {}
-            info.update(candidates=len(cands), picked=bool(fields), template=False)
-            if not fields:
+
+            def make(_why, _attempt):
+                with LLM_CLIENT.lane(lane):
+                    got = self._ask_json(c, prompt, 1400, stop, temperature=0.7)
+                if self.dead or stop.is_set():
+                    raise GateStop()
+                return got
+
+            def pick(got, _ctx):  # the gate: the best candidate that passes QUEST_GATES, their rejections counted
+                cands, counts = self._quest_cands(got), {}
+                fields = self._quest_pick(chat_id, lang, rd["band"], cands, scene, Reader.names(c["cards"]), counts)
+                info.update(candidates=len(cands), picked=bool(fields), template=False)
+                return GateHit(fail=not fields, n=0, out=fields, counts=counts)
+
+            def template(_ctx):
                 fields = self._quest_template(chat_id, lang, rd["band"])
-                if not fields:
-                    return None
-                info["template"] = True
-                self._gate("quest_template")
+                if fields:
+                    info["template"] = True
+                return fields
+            fields, _ = GATES.run("quest", make, [Gate("quest_pick", "quest", pick, counted=False)], fallback=template,
+                                  fallback_gate="quest_template", store=self.store, tpl="GAME_QUEST",
+                                  trace={"chat_id": chat_id})
             return fields
 
         def _pattern_pick(self, recent=()):
@@ -14888,6 +16038,12 @@ def _(
                 prev = cur
             return prev[-1]
 
+        # The builder judge's gates check the reader's own sentence, not a model output (kind "player"); they are counted
+        # like the model's. A sentence with the pattern is stopped by the first that fires; the typo gate only notes a fix.
+        BUILDER_GATES = (Gate("builder_short", "player", lambda u, ctx: len(u["words"]) < ctx["min"]),
+                         Gate("builder_copy", "player", lambda u, ctx: ctx["copy"](u)))
+        BUILDER_TYPO = Gate("builder_typo_fixed", "player", lambda res, ctx: bool(res.get("hit") and res.get("fixed")))
+
         @classmethod
         def builder_match(cls, text, pat, story=(), inserted=()):
             """The English builder judge for one pattern (no model): the first English sentence of a player message that
@@ -14898,19 +16054,21 @@ def _(
             ("builder_short", "builder_copy"), "fixed": the hit needed a typo fix}."""
             ex = set(Freq.tokens(en_fix_keywords(pat.get("example") or "")))
             lines = [Freq.tokens(s) for r in story or () for s in cls._story_sents(r)]
+
+            def copied(u):
+                words, ws = u["words"], u["set"]
+                return bool((ex and len(ws & ex) / len(ws | ex) >= cls.BUILDER_COPY) or
+                            any(cls._in_order(words, line) >= cls.BUILDER_STORY * len(words) for line in lines))
+            gctx = {"min": cls.BUILDER_WORDS, "copy": copied}
             gates = []
             for s in cls._builder_units(text, inserted):
                 fixed = en_fix_keywords(s)
                 if not re.search(pat["re"], fixed, re.I):
                     continue
                 words = Freq.tokens(fixed)
-                ws = set(words)
-                if len(words) < cls.BUILDER_WORDS:
-                    gates.append("builder_short")
-                    continue
-                if (ex and len(ws & ex) / len(ws | ex) >= cls.BUILDER_COPY) or \
-                        any(cls._in_order(words, line) >= cls.BUILDER_STORY * len(words) for line in lines):
-                    gates.append("builder_copy")
+                stopped = next((g for g in cls.BUILDER_GATES if g({"words": words, "set": set(words)}, gctx)), None)
+                if stopped:
+                    gates.append(stopped.name)
                     continue
                 return {"hit": s, "gates": gates, "fixed": not re.search(pat["re"], s, re.I)}
             return {"hit": None, "gates": gates, "fixed": False}
@@ -14947,9 +16105,12 @@ def _(
                     self._gate(g)
                 hit = res["hit"]
                 if not hit:
+                    if res["gates"]:  # the pattern was there, but every sentence with it was stopped
+                        GATES.tally("player", "failed", self.store)
                     continue
-                if res["fixed"]:
-                    self._gate("builder_typo_fixed")
+                if self.BUILDER_TYPO(res, {}):
+                    self._gate(self.BUILDER_TYPO.name)
+                GATES.tally("player", "retries" if res["gates"] else "first_try", self.store)
                 xp = float(quest.get("xp") or self.QUEST_XP)
                 coming = self._fix_coming(chat_id, typed, hit)
                 why = f'{quest["title"]}: you built it! "{self._clean(hit, 160)}"'
@@ -15104,25 +16265,38 @@ def _(
             example = quest.get("example") or ""
             msgs = self._own_english(chat_id)
             sents = [s for _, ss in msgs for s in ss]
+            claimed = lambda ok: SIGNALS.add_many("claim", self._quest_items(quest), int(ok), chat_id, "en")  # noqa: E731
             if not sents:
+                claimed(False)
                 return {"used": False, "quote": "", "quests": self.quests(chat_id),
                         "line": f'No English sentence of yours yet. Try one like this: "{example}"'}
             prompt = GAME_CLAIM.format(title=quest.get("title", ""), goal=quest.get("goal", ""), example=example,
                                        sentences="\n".join(f"- {s}" for s in sents[-12:]))
-            with LLM_CLIENT.lane(LLM.ASKED):  # the reader waits for it
-                got = self._ask_json(self._ctx(chat_id), prompt, 200, stop, temperature=0.1)
-            if self.dead or stop.is_set():
+            def make(_why, _attempt):
+                with LLM_CLIENT.lane(LLM.ASKED):  # the reader waits for it
+                    got = self._ask_json(self._ctx(chat_id), prompt, 200, stop, temperature=0.1)
+                if self.dead or stop.is_set():
+                    raise GateStop()
+                with self.store.lock:
+                    claims = self.store.meta_get("learn_claims") or {}
+                    if not isinstance(claims, dict) or claims.get("day") != day:
+                        claims = {"day": day, "n": 0}
+                    claims["n"] = int(claims.get("n") or 0) + 1
+                    self.store.meta_set("learn_claims", claims)
+                return got
+
+            def quoted(got, _ctx):  # the gate: used, and the quote is one of the reader's sentences (_quote_ok)
+                quote = self._clean(got.get("quote"), 300)
+                where = next(((uid, s) for uid, ss in msgs for s in ss if quote and self._quote_ok(quote, s, "en")), None)
+                if got.get("used") is not True or not where:
+                    return "not used, or the quote is not one of the reader's sentences"
+                return GateHit(fail=False, out=where)
+            where, rec = GATES.run("claim", make, [Gate("builder_claim_no", "claim", quoted)], store=self.store,
+                                   tpl="GAME_CLAIM", trace={"chat_id": chat_id})
+            if rec["cancelled"]:
                 return None
-            with self.store.lock:
-                claims = self.store.meta_get("learn_claims") or {}
-                if not isinstance(claims, dict) or claims.get("day") != day:
-                    claims = {"day": day, "n": 0}
-                claims["n"] = int(claims.get("n") or 0) + 1
-                self.store.meta_set("learn_claims", claims)
-            quote = self._clean(got.get("quote"), 300)
-            where = next(((uid, s) for uid, ss in msgs for s in ss if quote and self._quote_ok(quote, s, "en")), None)
-            if got.get("used") is not True or not where:
-                self._gate("builder_claim_no")
+            claimed(bool(where))
+            if not where:
                 return {"used": False, "quote": "", "quests": self.quests(chat_id),
                         "line": f'Not yet. Try a sentence like this one: "{example}"'}
             uid, sentence = where
@@ -15160,9 +16334,26 @@ def _(
             return quest
 
         def quest_skip(self, chat_id, qid):
-            """Drop an active quest, no penalty. The next one comes after a few turns. Returns quests()."""
-            self._drop_quest(chat_id, qid, "skip")
+            """Drop an active quest, no penalty. The next one comes after a few turns. Returns quests(). A signal: the
+            quest's items as quest_skip, or quest_giveup when the reader played GIVEUP_TURNS turns or more with it."""
+            quest = self._drop_quest(chat_id, qid, "skip")
+            try:
+                n = (self.store.one("SELECT COUNT(*) AS n FROM messages WHERE chat_id = ? AND role = 'user' AND id > ?",
+                                    (chat_id, int(quest.get("turn") or 0))) or {}).get("n") or 0
+            except Exception:
+                n = 0
+            SIGNALS.add_many("quest_giveup" if n >= self.GIVEUP_TURNS else "quest_skip", self._quest_items(quest), 1,
+                             chat_id, quest.get("lang") or "")
             return self.quests(chat_id)
+
+        GIVEUP_TURNS = 2  # a Skip after this many of the reader's turns with the quest is giving it up
+
+        @staticmethod
+        def _quest_items(quest):
+            """A quest's signal items: its pattern (an English builder quest) or its phrases (chunks), else ""."""
+            if quest.get("pattern"):
+                return [f"p:{quest['pattern']}"]
+            return [f"c:{x}" for x in quest.get("hint_chunks") or [] if isinstance(x, str) and x][:10] or [""]
 
         def quest_bad(self, chat_id, qid, stop=None):
             """The reader says a quest is bad (it makes no sense, does not fit): dropped like a skip, remembered (meta
@@ -15170,6 +16361,7 @@ def _(
             when cancelled}."""
             quest = self._drop_quest(chat_id, qid, "bad")
             self._gate("quest_bad")
+            SIGNALS.add_many("quest_bad", self._quest_items(quest), 1, chat_id, quest.get("lang") or "")
             self._remember_bad("quest", f"{quest.get('title', '')}: {quest.get('goal', '')}")
             if quest.get("kind") == "builder":
                 return {"quests": self.quests(chat_id), "quest": self.builder_new(chat_id)}
@@ -15212,18 +16404,25 @@ def _(
                                        scene=self._last_reply(chat_id, before=uid)[-1200:] or "-",
                                        quests="\n".join(f"- id {x['id']}: {x['goal']} Counts when: {x.get('check') or x['goal']}"
                                                         for x in active))
-            got = self._ask_json(self._ctx(chat_id), prompt, 500, stop, temperature=0.2)
-            if self.dead or stop.is_set():
+            def make(_why, _attempt):
+                got = self._ask_json(self._ctx(chat_id), prompt, 500, stop, temperature=0.2)
+                if self.dead or stop.is_set():
+                    raise GateStop()
+                return got
+
+            def quoted(got, ctx):  # the gate: a quest counts only when its quote is in the message (_quote_ok)
+                ids = {x["id"] for x in active}
+                done = [str(i) for i in (got.get("done") or []) if str(i) in ids] if isinstance(got.get("done"), list) else []
+                quotes = got.get("quote") if isinstance(got.get("quote"), dict) else {}
+                ctx["kept"] = [i for i in dict.fromkeys(done) if self._quote_ok(str(quotes.get(i) or ""), typed, lang)]
+                missing = len(dict.fromkeys(done)) - len(ctx["kept"])
+                return GateHit(fail=False, n=missing) if missing else None
+            jctx = {"kept": []}
+            got, rec = GATES.run("judge", make, [Gate("judge_no_quote", "judge", quoted)], ctx=jctx, store=self.store,
+                                 tpl="GAME_JUDGE", trace={"chat_id": chat_id, "mid": uid})
+            if rec["cancelled"]:
                 return None
-            ids = {x["id"] for x in active}
-            done = [str(i) for i in (got.get("done") or []) if str(i) in ids] if isinstance(got.get("done"), list) else []
-            quotes = got.get("quote") if isinstance(got.get("quote"), dict) else {}
-            kept = []
-            for i in dict.fromkeys(done):
-                if self._quote_ok(str(quotes.get(i) or ""), typed, lang):
-                    kept.append(i)
-                else:
-                    self._gate("judge_no_quote")
+            kept = jctx["kept"]
             why_raw = got.get("why") if isinstance(got.get("why"), dict) else {}
             why = {i: re.sub(r"\s+", " ", str(why_raw.get(i) or "")).strip()[:200] for i in kept}
             for i in kept:
@@ -15251,6 +16450,7 @@ def _(
             self._gain(chat_id, quest.get("lang") or self._game_lang(chat_id),
                        float(quest.get("xp") or self.QUEST_XP) if xp is None else float(xp), "quest")
             self._event(chat_id, {"type": "quest_done", "quest": quest, "why": why})
+            SIGNALS.add_many("quest_done", self._quest_items(quest), 1, chat_id, quest.get("lang") or "")
             self._badge(chat_id, "first_quest")
             if stats["quests"] >= 10:
                 self._badge(chat_id, "quests_10")
@@ -15363,10 +16563,25 @@ def _(
                 r["checked"] = True
                 data["open"][str(rid)] = r
                 self.store.meta_set("learn_rebuild", data)
+            if first:
+                SIGNALS.add_many("rebuild", self._rebuild_items(r["answer"], r["lang"]), int(right), chat_id, r["lang"])
             xp = 0.0
             if right and first and self._track_on(chat_id, r["lang"]):
                 xp = self._day_gain(chat_id, r["lang"], "rebuild", self.REBUILD_XP)
             return {"right": right, "answer": r["answer"], "xp": xp}
+
+        def _rebuild_items(self, text, lang):
+            """A Rebuild sentence's signal items: the English sentence patterns it uses, or the German phrases (chunks)
+            in it, else ""."""
+            try:
+                if lang == "en":
+                    items = [f"p:{x}" for x in self._patterns_used(text, "A0")]
+                else:
+                    low = self.norm(text)
+                    items = [f"c:{cid}" for cid, rx in self._chunk_patterns(lang) if rx.search(low)]
+            except Exception:
+                items = []
+            return items[:10] or [""]
 
         def talk(self, lang, score, chat_id=None):
             """Talk XP: a shadowing result of 60 or more gives +0.2 to the line's language when play in it counts in this
@@ -15419,23 +16634,31 @@ def _(
                 return False
             return bool(self.store.one("SELECT id FROM vocab WHERE kind = 'word' AND rarity = '' LIMIT 1"))
 
-        def _rarity_merge(self, term, lang, model):
+        # the rarity gate: the frequency list decided instead of the model (counted; it never fails)
+        RARITY_LIST = Gate("rarity_list", "rarity", lambda m, ctx: GateHit(fail=False, n=1) if m["out"] != m["model"] else None)
+
+        def _rarity_merge(self, term, lang, model, counts=None):
             """A card's rarity from the model's word and the frequency list: the model's "epic" (idioms, slang, particles:
             no list knows those) wins; else the list's "common" or "uncommon"; else the model's word; else "rare" when the
-            list is sure the word is beyond the 2000 most common; else "". A list decision is counted (rarity_list)."""
+            list is sure the word is beyond the 2000 most common; else "". A list decision is counted (gate rarity_list;
+            into `counts`, {gate: n}, when given: the gate pipeline counts them)."""
             model = model if model in self.RARITIES else ""
             if model == "epic":
                 return model
             listed, sure = Freq.rarity(term, lang)
             out = listed if listed in ("common", "uncommon") else model or ("rare" if sure else "")
-            if out != model:
-                self._gate("rarity_list")
+            hit = self.RARITY_LIST({"out": out, "model": model}, None)
+            if hit:
+                if counts is None:
+                    self._gate(self.RARITY_LIST.name, hit.n)
+                else:
+                    counts[self.RARITY_LIST.name] = int(counts.get(self.RARITY_LIST.name) or 0) + hit.n
             return out
 
         def fill_rarity(self, stop=None, limit=20):
             """Rarity for old word cards that have none (background, one request for up to `limit` cards of one language:
-            epic needs the model), merged with the frequency list (_rarity_merge). A card that still has none after two
-            tries is given up. Returns how many got one."""
+            epic needs the model), merged with the frequency list (_rarity_merge, a gate of the run). A card that still has
+            none after two tries is given up. Returns how many got one."""
             stop = stop or self.halt
             rows = [r for r in self.store.q("SELECT id, term, lang FROM vocab WHERE kind = 'word' AND rarity = '' "
                                             "ORDER BY id DESC LIMIT 200") if self._rarity_tries.get(r["id"], 0) < 2]
@@ -15443,17 +16666,30 @@ def _(
                 return 0
             lang = rows[0]["lang"] or "de"
             rows = [r for r in rows if (r["lang"] or "de") == lang][:limit]
-            got = self._ask_json(self._ctx(None), GAME_RARITY.format(lang=Lang.LABEL.get(lang, lang), lines="\n".join(
-                f"{k + 1}. {r['term']}" for k, r in enumerate(rows))), 150 + 25 * len(rows), stop, temperature=0.2)
-            if self.dead or stop.is_set():
+
+            def make(_why, _attempt):
+                got = self._ask_json(self._ctx(None), GAME_RARITY.format(lang=Lang.LABEL.get(lang, lang), lines="\n".join(
+                    f"{k + 1}. {r['term']}" for k, r in enumerate(rows))), 150 + 25 * len(rows), stop, temperature=0.2)
+                if self.dead or stop.is_set():
+                    raise GateStop()
+                return got
+
+            def merge(got, _ctx):  # the gate: each card's word merged with the list; the list's decisions counted
+                raw = got.get("items") if isinstance(got.get("items"), list) else []
+                items = [x for x in raw if isinstance(x, dict)]
+                out, counts = [], {}
+                for k, r in enumerate(rows):
+                    it = next((x for x in items if str(x.get("n")) == str(k + 1)), None)
+                    if it is None and len(items) == len(rows):
+                        it = items[k]
+                    out.append(self._rarity_merge(r["term"], lang, str((it or {}).get("rarity") or "").strip().lower(), counts))
+                return GateHit(fail=False, n=0, out=out, counts=counts)
+            rars, rec = GATES.run("rarity", make, [Gate("rarity_merge", "rarity", merge, counted=False)], store=self.store,
+                                  tpl="GAME_RARITY")
+            if rec["cancelled"]:
                 return 0
-            items = [x for x in (got.get("items") or []) if isinstance(x, dict)] if isinstance(got.get("items"), list) else []
             n = 0
-            for k, r in enumerate(rows):
-                it = next((x for x in items if str(x.get("n")) == str(k + 1)), None)
-                if it is None and len(items) == len(rows):
-                    it = items[k]
-                rar = self._rarity_merge(r["term"], lang, str((it or {}).get("rarity") or "").strip().lower())
+            for r, rar in zip(rows, rars):
                 if rar in self.RARITIES:
                     self.store.x("UPDATE vocab SET rarity = ? WHERE id = ? AND rarity = ''", (rar, r["id"]))
                     n += 1
@@ -15668,47 +16904,97 @@ def _(
                 out.append(a if a is not None and 0 <= a < 4 else None)
             return out
 
-        def _boss_verify(self, c, data, lang, stop, names=(), seen=None):
-            """The questions' checks. First without the model (the word-match gate, boss_match): a question whose right
-            option is the one that shares the most words with the message is answered by matching words, and is dropped.
-            Then two requests. With the voicemail but not the key (the blind solve): a question answered otherwise has a
-            wrong key or is unclear, and is dropped. Without the voicemail (the guess check): one answered right anyway is
-            guessable, used only to fill up. The questions to show (up to 3, in their order), or None when cancelled.
-            seen (a dict) gets how many each check took out: "match", "solve", "guess" (guessable)."""
-            seen = seen if isinstance(seen, dict) else {}
-            words = self._match_words(data["text"], names)
-            qs = [q for q in data["questions"] if self._boss_match(q, words, names) != q["answer"]]
-            seen["match"] = len(data["questions"]) - len(qs)
-            self._gate("boss_match", seen["match"])
-            if len(qs) < self.BOSS_SHOW:
-                return qs
-            solved = self._boss_answers(c, GAME_BOSS_SOLVE.format(lang=Lang.LABEL.get(lang, lang), text=data["text"],
-                                                                  questions=self._boss_qtext(qs)), len(qs), stop)
-            if solved is None:
-                return None
-            self._gate("boss_wrong_key", sum(1 for q, a in zip(qs, solved) if a is not None and a != q["answer"]))
-            kept = [q for q, a in zip(qs, solved) if a == q["answer"]]
-            seen["solve"] = len(qs) - len(kept)
-            if len(kept) < self.BOSS_SHOW:
-                return kept
-            guessed = self._boss_answers(c, GAME_BOSS_GUESS.format(questions=self._boss_qtext(kept)), len(kept), stop)
-            if guessed is None:
-                return None
-            easy = [a == q["answer"] for q, a in zip(kept, guessed)]
-            seen["guess"] = sum(easy)
-            self._gate("boss_guessable", sum(easy))
-            pick = sorted(range(len(kept)), key=lambda i: easy[i])[:self.BOSS_SHOW]  # stable: the hard ones first
-            return [kept[i] for i in sorted(pick)]
+        # Why a voicemail is written again after the question checks left fewer than BOSS_SHOW (the next try's rules).
+        BOSS_WHY_MATCH = "questions and options in other words than the message, so matching words does not find the answer"
+        BOSS_WHY_SOLVE = "questions the message answers clearly, each with exactly one right option"
+
+        def _boss_gates(self, c, lang, stop, names, trace, ctx):
+            """The boss's gates, in order (Gates.run): the parse (a usable voicemail, not counted), repeated options
+            (boss_options: those questions dropped), the checks that need no model (boss_level, _boss_level), then the
+            question checks. First without the model (the word-match gate, boss_match): a question whose right option is
+            the one that shares the most words with the message is answered by matching words, and is dropped. Then two
+            requests. With the voicemail but not the key (the blind solve, boss_wrong_key): a question answered otherwise
+            has a wrong key or is unclear, and is dropped. Without the voicemail (the guess check, boss_guessable): one
+            answered right anyway is guessable, used only to fill up; up to 3 are kept, in their order. Fewer than
+            BOSS_SHOW left after the match or the solve: the try fails with the rules for the next one. ctx["seen"] (reset
+            by each try) gets how many each question check took out: "match", "solve", "guess" (guessable); `trace` gets
+            the sums once the question checks are over."""
+            en = lang == "en"
+
+            def parse(got, _ctx):
+                data = self._boss_parse(got, "id" if en else "en")
+                return GateHit(fail=not data, n=0, out=data)
+
+            def options(data, _ctx):
+                dropped = data.pop("dropped", 0)
+                trace["options"] += dropped
+                return GateHit(fail=False, n=dropped) if dropped else None
+
+            def level(data, _ctx):
+                why = self._boss_level(data, lang, ctx["step"], names, ctx["structs"])
+                if why:
+                    trace["level"] += [w for w in why if w not in trace["level"]]
+                return why
+
+            def over(n):  # the question checks are over: their sums to `trace`; too few left fails the try
+                seen = ctx["seen"]
+                for k in ("match", "solve", "guess"):
+                    trace[k] += int(seen.get(k) or 0)
+                if len(ctx["qs"]) >= self.BOSS_SHOW:
+                    return GateHit(fail=False, n=n) if n else None
+                return GateHit(([self.BOSS_WHY_MATCH] if seen.get("match") else []) +
+                               ([self.BOSS_WHY_SOLVE] if seen.get("solve") or not seen.get("match") else []), n=n)
+
+            def match(data, _ctx):
+                words = self._match_words(data["text"], names)
+                ctx["qs"] = [q for q in data["questions"] if self._boss_match(q, words, names) != q["answer"]]
+                ctx["seen"]["match"] = n = len(data["questions"]) - len(ctx["qs"])
+                if len(ctx["qs"]) < self.BOSS_SHOW:
+                    return over(n)
+                return GateHit(fail=False, n=n) if n else None
+
+            def solve(data, _ctx):
+                qs = ctx["qs"]
+                with LLM_CLIENT.trace(by="solve"):
+                    solved = self._boss_answers(c, GAME_BOSS_SOLVE.format(lang=Lang.LABEL.get(lang, lang), text=data["text"],
+                                                                          questions=self._boss_qtext(qs)), len(qs), stop)
+                if solved is None:
+                    raise GateStop()
+                wrong = sum(1 for q, a in zip(qs, solved) if a is not None and a != q["answer"])
+                ctx["qs"] = [q for q, a in zip(qs, solved) if a == q["answer"]]
+                ctx["seen"]["solve"] = len(qs) - len(ctx["qs"])
+                if len(ctx["qs"]) < self.BOSS_SHOW:
+                    return over(wrong)
+                return GateHit(fail=False, n=wrong) if wrong else None
+
+            def guess(data, _ctx):
+                kept = ctx["qs"]
+                with LLM_CLIENT.trace(by="guess"):
+                    guessed = self._boss_answers(c, GAME_BOSS_GUESS.format(questions=self._boss_qtext(kept)), len(kept), stop)
+                if guessed is None:
+                    raise GateStop()
+                easy = [a == q["answer"] for q, a in zip(kept, guessed)]
+                ctx["seen"]["guess"] = sum(easy)
+                pick = sorted(range(len(kept)), key=lambda i: easy[i])[:self.BOSS_SHOW]  # stable: the hard ones first
+                ctx["qs"] = [kept[i] for i in sorted(pick)]
+                hit = over(sum(easy))
+                if hit is None or not hit.fail:
+                    data["questions"] = ctx["qs"]
+                return hit
+            return [Gate("boss_parse", "boss", parse, counted=False), Gate("boss_options", "boss", options),
+                    Gate("boss_level", "boss", level), Gate("boss_match", "boss", match),
+                    Gate("boss_wrong_key", "boss", solve), Gate("boss_guessable", "boss", guess)]
 
         def _boss_make(self, sid, c, lang, stop, lane=None, trace=None):
             """A voicemail for the boss of `lang` from story chat `sid`, made and checked but not stored: {"from", "text",
             "tr" (the translation), "tr_lang" ("en", or "id" for an English boss), "en" (not for English), "questions",
             "reply_prompt"}, and for an English boss "reply_pattern" and "reply_example" (the structure its reply asks
-            for). The model writes 5 questions; the voicemail must pass the checks that need no model (_boss_level), then
-            the word-match gate, a blind solve and a guess check (_boss_verify) keep 3 sound questions. Otherwise it is
-            written again with the reasons (two tries at most), then a friendly error (boss_failed). None when cancelled.
-            lane: the requests' priority (LLM.ASKED by default). trace (a dict) gets "tries", "level" (the level check's
-            reasons) and per check how many questions it took out over all tries: "options", "match", "solve", "guess"."""
+            for). The model writes 5 questions; the voicemail must pass the boss's gates (_boss_gates: the checks that
+            need no model, then the word-match gate, a blind solve and a guess check that keep 3 sound questions).
+            Otherwise it is written again with the reasons (two tries at most, Gates.run), then a friendly error
+            (boss_failed). None when cancelled. lane: the requests' priority (LLM.ASKED by default). trace (a dict) gets
+            "tries", "level" (the level check's reasons) and per check how many questions it took out over all tries:
+            "options", "match", "solve", "guess"."""
             trace = trace if isinstance(trace, dict) else {}
             for k in ("tries", "options", "match", "solve", "guess"):
                 trace.setdefault(k, 0)
@@ -15726,43 +17012,25 @@ def _(
                                     size=(self.BOSS_SIZE_EN if en else self.BOSS_SIZE).get(step, "sentences of 3-6 words"),
                                     scene=self._last_reply(sid)[-1200:] or "(the story is just starting)",
                                     tr="id" if en else "en", tr_lang="Indonesian" if en else "English", **extra)
-            data, why = None, []
+            ctx = {"seen": {}, "qs": [], "step": step, "structs": structs}
+
+            def make(why, attempt):
+                prompt = base if attempt == 1 else (base + "\nThe last try did not work. " + (
+                    "Keep to this: " + "; ".join(why) + ". " if why else "")
+                    + f"Exactly {self.BOSS_ASK} questions, 4 different options each.")
+                trace["tries"] = attempt
+                got = self._ask_json(c, prompt, 2000, stop, temperature=0.7)
+                if self.dead or stop.is_set():
+                    raise GateStop()
+                ctx["seen"], ctx["qs"] = {}, []
+                return got
             with LLM_CLIENT.lane(LLM.ASKED if lane is None else lane):
-                for attempt in range(self.BOSS_TRIES):
-                    prompt = base if not attempt else (base + "\nThe last try did not work. " + (
-                        "Keep to this: " + "; ".join(why) + ". " if why else "")
-                        + f"Exactly {self.BOSS_ASK} questions, 4 different options each.")
-                    trace["tries"] = attempt + 1
-                    got = self._ask_json(c, prompt, 2000, stop, temperature=0.7)
-                    if self.dead or stop.is_set():
-                        return None
-                    data, why = self._boss_parse(got, "id" if en else "en"), []
-                    if not data:
-                        continue
-                    dropped = data.pop("dropped", 0)
-                    trace["options"] += dropped
-                    self._gate("boss_options", dropped)
-                    why = self._boss_level(data, lang, step, names, structs)
-                    if why:
-                        trace["level"] += [w for w in why if w not in trace["level"]]
-                        self._gate("boss_level")
-                        continue
-                    seen = {}
-                    qs = self._boss_verify(c, data, lang, stop, names, seen)
-                    if qs is None:
-                        return None
-                    for k in ("match", "solve", "guess"):
-                        trace[k] += int(seen.get(k) or 0)
-                    if len(qs) >= self.BOSS_SHOW:
-                        data["questions"] = qs
-                        break
-                    why = (["questions and options in other words than the message, so matching words does not find the "
-                            "answer"] if seen.get("match") else []) + \
-                        (["questions the message answers clearly, each with exactly one right option"]
-                         if seen.get("solve") or not seen.get("match") else [])
-                else:
-                    self._gate("boss_failed")
-                    raise self.Error("The boss could not be made well this time. Try again in a minute.")
+                data, _ = GATES.run("boss", make, self._boss_gates(c, lang, stop, names, trace, ctx), tries=self.BOSS_TRIES,
+                                    ctx=ctx, fail_gate="boss_failed", store=self.store,
+                                    error=self.Error("The boss could not be made well this time. Try again in a minute."),
+                                    tpl="GAME_BOSS+EN" if en else "GAME_BOSS", trace={"chat_id": sid})
+            if data is None:
+                return None
             out = {"from": who, **data}
             pat = self._boss_reply_pattern(sid, step) if en else None
             if pat:
@@ -15930,6 +17198,11 @@ def _(
                    "band_after": self.reader(lang)["band"]}
             if pid:
                 res["reply_hit"] = bool(hit)
+            SIGNALS.add_many("boss_answer", [(f"b:{boss_id}", int(x)) for x in right], 1, cid, lang)
+            if pid:
+                SIGNALS.add("boss_reply", f"p:{pid}", int(bool(hit)), cid, lang)
+            elif reply:
+                SIGNALS.add("boss_reply", "", int(bool(fix and fix["ok"])), cid, lang)
             self._boss_done_set(boss_id, {**res, "lang": lang, "questions": qs, "answers": picked, "reply_pts": pts,
                                           "next_before": before["next_band"], "chat_id": cid, "disputed": [],
                                           "at": round(time.time(), 3)})
@@ -16087,17 +17360,17 @@ def _(
                     time.sleep(0.5)
                     continue
                 cancel = AnyEvent(e.bg_cancel, self.halt, *mine)
-                self._gate_tls.sink = sink = {}
                 t0 = time.time()
-                try:
-                    c = self.prompt.ctx(sid)
-                    row = (self._qt_boss if kind == "boss" else self._qt_quest)(sid, c, lang, cancel)
-                except Exception as ex:
-                    row = {"kind": kind, "lang": lang, "made": False,
-                           "error": str(ex) if isinstance(ex, self.Error) else f"{type(ex).__name__}: {str(ex)[:200]}"}
-                finally:
-                    self._gate_tls.sink = None
-                    e.end_bg()
+                # this thread's gate counts go to the test, never to the reader's line; its requests are marked as the test's
+                with GATES.sink() as sink, LLM_CLIENT.trace(chat_id=sid, test=True, turn=None, mid=None):
+                    try:
+                        c = self.prompt.ctx(sid)
+                        row = (self._qt_boss if kind == "boss" else self._qt_quest)(sid, c, lang, cancel)
+                    except Exception as ex:
+                        row = {"kind": kind, "lang": lang, "made": False,
+                               "error": str(ex) if isinstance(ex, self.Error) else f"{type(ex).__name__}: {str(ex)[:200]}"}
+                    finally:
+                        e.end_bg()
                 if cancel.is_set():
                     if self.dead or any(x.is_set() for x in mine):
                         return None
@@ -16256,6 +17529,7 @@ def _():
       download: '<path d="M12 4v11M7 10l5 5 5-5M5 20h14"/>', upload: '<path d="M12 20V9M7 14l5-5 5 5M5 4h14"/>',
       brain: '<path d="M9 4a3 3 0 0 0-3 3 3 3 0 0 0-2 5 3 3 0 0 0 3 5 3 3 0 0 0 5 1V5a3 3 0 0 0-3-1zM15 4a3 3 0 0 1 3 3 3 3 0 0 1 2 5 3 3 0 0 1-3 5 3 3 0 0 1-5 1"/>',
       tool: '<path d="M14 6a4 4 0 0 0 5 5l-9 9-3-3 9-9a4 4 0 0 0-2-2z"/>',
+      help: '<circle cx="12" cy="12" r="9"/><path d="M9.6 9.3a2.5 2.5 0 0 1 4.9.7c0 1.7-2.5 2.2-2.5 3.8M12 17v.5"/>',
       globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18"/>',
       card: '<rect x="4" y="3" width="16" height="18" rx="2"/><circle cx="12" cy="10" r="3"/><path d="M8 17a4 4 0 0 1 8 0"/>',
       bookmark: '<path d="M6 3h12v18l-6-4-6 4V3z"/>',
@@ -16503,8 +17777,8 @@ def _():
 def _():
     UI_APP_JS = r"""
     const MAX_FILE = 25 * 1024 * 1024;
-    const TAB_ICONS = { chat: "sliders", story: "book", cards: "card", memory: "bookmark", model: "cpu", learn: "learn" };
-    const TAB_NAMES = { chat: "Chat", story: "Story", cards: "Cards", memory: "Memory", model: "Model", learn: "Learn" };
+    const TAB_ICONS = { chat: "sliders", story: "book", cards: "card", memory: "bookmark", model: "cpu", learn: "learn", debug: "tool" };
+    const TAB_NAMES = { chat: "Chat", story: "Story", cards: "Cards", memory: "Memory", model: "Model", learn: "Learn", debug: "Debug" };
     const KIND_ICON = { chat: "chat", rp: "book", group: "users", studio: "sparkles" };
     // Values the server stores or compares (knowledge kinds, truth and sources, thread kinds and statuses, proposal and
     // fact status, fame, reply length, lore kinds) stay as they are; only the text on screen is English. An unknown value
@@ -16626,7 +17900,9 @@ def _():
         req: {}, modalQueue: [], dictGen: 0, guards: new Map(),
         // game mode: its panel for the open chat, the word collection and its filter, the daily five, the boss, and per
         // chat the text inserted into the draft (phrase chips, writing help): it goes with the message as not typed
-        game: null, coll: null, collF: "all", collN: 120, daily: null, boss: null, bossOpen: false, ins: new Map() };
+        game: null, coll: null, collF: "all", collN: 120, daily: null, boss: null, bossOpen: false, ins: new Map(),
+        // the trace (Debug tab) and the "Why?" view of replies (id -> {open, wait, error, lines, requests, n})
+        trace: null, traceKind: "", traceWait: false, why: new Map(), sigWait: 0, sigText: "" };
       const rootActive = () => el.getRootNode().activeElement || document.activeElement;
       const els = new Map();
       const fol = follower(scroll, (on) => { $(".qr-jump").hidden = on; });
@@ -17106,7 +18382,9 @@ def _():
         const ba = (act, ic, title) => b(act, ic, title, it.answer_id || it.id);
         if (it.kind === "user") return `<div class="qr-actions">${sw}${it.has_note ? b("note-view", "eye", "System note for this turn") : ""}${b("copy", "copy", "Copy")}${b("edit", "edit", "Edit (creates a branch)")}${b("pin", "pin", it.pinned ? "Unpin" : "Pin")}${b("branch", "branch", "Branch from here")}${b("delete", "trash", "Delete")}</div>`;
         const drama = storyChat() && !it.ooc ? `<button class="qr-icon qr-xs qr-drama ${state.playing === it.root ? "on" : ""}" data-act="drama" data-id="${it.id}" title="Audio drama: read this reply aloud" aria-label="Audio drama: read this reply aloud" aria-pressed="${state.playing === it.root}">${icon("headphones")}</button>` : "";
-        return `<div class="qr-actions">${sw}${drama}${trBtn(it)}${b("copy", "copy", "Copy")}${b("reroll", "refresh", "Regenerate")}${b("continue", "forward", "Continue")}${ba("edit", "edit", "Edit")}${ba("pin", "pin", it.pinned ? "Unpin" : "Pin")}${ba("chapter", "bookmark", "Mark chapter")}${ba("fact-check", "flag", "Fact-check")}${ba("continuity", "users", "Check continuity")}${b("branch", "branch", "Branch from here")}${b("delete", "trash", "Delete")}</div>`;
+        const wo = !!(state.why.get(it.id) || {}).open;
+        const why = `<button type="button" class="qr-xs qr-whybtn ${wo ? "on" : ""}" data-act="why" data-id="${it.id}" title="Why? What the model did for this reply" aria-label="Why? What the model did for this reply" aria-expanded="${wo}">${icon("help")}Why?</button>`;
+        return `<div class="qr-actions">${sw}${drama}${trBtn(it)}${why}${b("copy", "copy", "Copy")}${b("reroll", "refresh", "Regenerate")}${b("continue", "forward", "Continue")}${ba("edit", "edit", "Edit")}${ba("pin", "pin", it.pinned ? "Unpin" : "Pin")}${ba("chapter", "bookmark", "Mark chapter")}${ba("fact-check", "flag", "Fact-check")}${ba("continuity", "users", "Check continuity")}${b("branch", "branch", "Branch from here")}${b("delete", "trash", "Delete")}</div>`;
       }
       function statsLine(st) {
         if (!st) return "";
@@ -17224,7 +18502,39 @@ def _():
           ${it.partial ? `<div class="qr-partial">${icon("warn")}Reply cut off. <button class="qr-btn qr-sm" data-act="continue" data-id="${it.id}">Continue</button></div>` : ""}
           ${it.error ? `<div class="qr-error">${esc(it.error)}</div>` : ""}
           ${flags ? `<div class="qr-flags">${flags}<button class="qr-btn qr-sm" data-act="reroll" data-id="${it.id}">${icon("refresh")}Regenerate</button></div>` : ""}
-          ${facts}${choices}${statsLine(it.stats)}${actionsBar(it)}</div>`;
+          ${facts}${choices}${statsLine(it.stats)}${actionsBar(it)}${whyHTML(it)}</div>`;
+      }
+      // ---- "Why?": what the model did for a reply (its trace), in plain words; the raw records in a details block ----
+      function whyHTML(it) {
+        const w = state.why.get(it.id);
+        if (!w || !w.open) return "";
+        const lines = Array.isArray(w.lines) ? w.lines : [], reqs = Array.isArray(w.requests) ? w.requests : [];
+        const body = w.error ? `<p class="qr-error">${esc(w.error)}</p>` : w.wait ? `<p class="qr-muted">Loading…</p>`
+          : `<ul class="qr-why-list">${lines.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>
+            ${reqs.length ? `<details class="qr-why-raw" data-key="why-raw-${it.id}" ${state.open.has(`why-raw-${it.id}`) ? "open" : ""}><summary>Raw records (${fmtN(reqs.length)})</summary><pre>${esc(JSON.stringify(reqs, null, 1))}</pre></details>` : ""}`;
+        return `<div class="qr-why" role="region" aria-label="Why this reply" data-why="${it.id}">
+          <div class="qr-why-h"><b>Why this reply</b><button type="button" class="qr-icon qr-xs" data-act="why" data-id="${it.id}" title="Close" aria-label="Close the Why view">${icon("x")}</button></div>
+          ${body}</div>`;
+      }
+      const whySig = (it) => { const w = state.why.get(it.id); return w && w.open ? `W${w.n}` : ""; };
+      function toggleWhy(it) {
+        const w = state.why.get(it.id) || { open: false, n: 0 };
+        w.open = !w.open;
+        w.n = (w.n || 0) + 1;
+        if (w.open && !w.lines && (!w.wait || Date.now() - (w.at || 0) > 15000)) {  // asked once; again after a lost answer
+          w.wait = true; w.error = ""; w.at = Date.now();
+          send("trace_why", { mid: it.id, ids: (it.ids || []).length ? it.ids : [it.id] });
+        }
+        state.why.set(it.id, w);
+        redrawWhy(it.id);
+      }
+      // the reply again with its Why view; the focus stays on the control that had it (or its twin after the redraw)
+      function redrawWhy(id) {
+        const f = rootActive(), d = f && list.contains(f) && f.tagName === "SUMMARY" ? f.closest("details[data-key]") : null;
+        const sel = d ? `details[data-key="${CSS.escape(d.dataset.key)}"] > summary`
+          : f && list.contains(f) && f.dataset && f.dataset.act ? `[data-act="${CSS.escape(f.dataset.act)}"][data-id="${id}"]` : "";
+        renderHistory();
+        if (sel && !f.isConnected) { const n = list.querySelector(sel) || list.querySelector(`[data-act="why"][data-id="${id}"]`); if (n) n.focus({ preventScroll: true }); }
       }
       function renderHistory() {
         const h = hist;
@@ -17252,7 +18562,7 @@ def _():
           let js = sigOf.get(it);
           if (js === undefined) { js = JSON.stringify(it); sigOf.set(it, js); }
           const sig = js + (state.learn ? "L" : "") + (state.avSig || "") + (it.root === state.lastBot ? "Z" : "")
-            + (state.trOpen.has(it.root) ? "T" : "") + state.lsig;
+            + (state.trOpen.has(it.root) ? "T" : "") + state.lsig + whySig(it);
           let node = els.get(key);
           if (!node || node._sig !== sig) {
             const tmp = document.createElement("div");
@@ -17478,12 +18788,13 @@ def _():
         if (state.tab === "cards" || state.tab === "story") send("library");
         if (state.tab === "memory") send("memory", { q: "" });
         if (state.tab === "learn") { send("vocab"); send("skills"); askGame(); state.coll = null; state.collWait = false; }
+        if (state.tab === "debug") askTrace();
         renderDrawer();
       }
       function renderDrawer() {
         if (drawer.hidden) return;
         $(".qr-tabs").innerHTML = Object.keys(TAB_NAMES).map((t) => `<button class="qr-tabbtn ${t === state.tab ? "on" : ""}" data-act="tab" data-tab="${t}">${icon(TAB_ICONS[t])}${TAB_NAMES[t]}</button>`).join("");
-        const fn = { chat: tabChat, story: tabStory, cards: tabCards, memory: tabMemory, model: tabModel, learn: tabLearn }[state.tab];
+        const fn = { chat: tabChat, story: tabStory, cards: tabCards, memory: tabMemory, model: tabModel, learn: tabLearn, debug: tabDebug }[state.tab];
         if (state.tab === "cards" && state.cardView && state.formDirty === state.cardView && dbody.querySelector(".qr-card-form")) return;
         // typed and not saved yet stays (the manual system prompt, the author's note, the story book)
         redraw(dbody, fn, state.tab === "story" || state.tab === "learn" || state.tab === "chat");
@@ -17643,6 +18954,7 @@ def _():
       function speak(segs, { onSeg, onEnd } = {}) {
         const ss = synth();
         if (!ss) { toast("This browser cannot read aloud.", "warn"); return false; }
+        listenSig(segs);
         const my = ++ttsRun, prev = ttsEnd;
         ttsEnd = onEnd || null;
         if (prev) prev(false);
@@ -17693,6 +19005,67 @@ def _():
           const t = trOf(q);
           if (t) t.classList.remove("lf-hide");
         });
+      }
+      // ---- learning signals: what the reader looks up and listens to (hover, listen, relisten, shadow) ----
+      // Batched: one command every SIG_MS (or at SIG_MAX), and at once when the page is hidden or left. Data for the
+      // reader's profile only: the notebook checks every one and never gives points for them. Words only, never a line.
+      const SIG_MS = 10000, SIG_MAX = 200, SIG_AGAIN = 30000;
+      const sig = { q: [], t: 0, seen: new Map(), heard: new Map(), tip: null, hover: 0 };
+      const sigWords = (text, n = 20) => [...new Set((String(text ?? "").toLowerCase().match(/[\p{L}\p{N}_]+/gu) || [])
+        .filter((w) => w.length <= 40 && !/^\d+$/.test(w)))].slice(0, n);
+      function signal(kind, lang, item, value = 1) {
+        sig.q.push({ kind, lang, item, value, at: Math.round(Date.now() / 10) / 100, chat: get("chat").id || null });
+        if (sig.q.length >= SIG_MAX) sigFlush();
+        else if (!sig.t) sig.t = setTimeout(() => sigFlush(), SIG_MS);
+      }
+      function sigFlush(now = false) {
+        clearTimeout(sig.t); sig.t = 0;
+        if (!sig.q.length) return;
+        while (sig.q.length) send("signals", { batch: sig.q.splice(0, SIG_MAX) });
+        if (now) { clearTimeout(flushTimer); flush(); }  // the page is going: no timer may run any more
+      }
+      // the same look-up again within SIG_AGAIN counts once
+      function sigOnce(key) {
+        const t = Date.now(), last = sig.seen.get(key);
+        if (last && t - last < SIG_AGAIN) return false;
+        if (sig.seen.size > 500) sig.seen.clear();
+        sig.seen.set(key, t);
+        return true;
+      }
+      // a hard word's meaning (pointer rest, tap, Enter): that word; a German line's meaning (pointer rest, tap): its words,
+      // a weaker signal (0.5)
+      function hoverSig(n) {
+        if (!n || !n.isConnected || !inChat(n)) return;
+        if (n.classList.contains("qr-hard")) {
+          const w = sigWords(n.textContent, 1)[0];
+          if (w && sigOnce("h:" + w)) signal("hover", "en", `w:en:${w}`);
+        } else if (n.classList.contains("qq")) {
+          const t = lineText(n);
+          if (t && sigOnce("l:" + t)) sigWords(t).forEach((w) => signal("hover", "de", `w:de:${w}`, 0.5));
+        }
+      }
+      // a line read aloud, with its words: listen the first time, relisten after (German lines, or one English line)
+      function listenSig(segs) {
+        let n = 0;
+        for (const s of segs) {
+          if (!(s.lang === "de" || (s.lang === "en" && segs.length === 1))) continue;
+          const k = normLine(s.text);
+          if (!k) continue;
+          const times = sig.heard.get(k) || 0;
+          if (sig.heard.size > 2000) sig.heard.clear();
+          sig.heard.set(k, times + 1);
+          for (const w of sigWords(k)) { if (n++ >= 60) return; signal(times ? "relisten" : "listen", s.lang, `w:${s.lang}:${w}`); }
+        }
+      }
+      // a shadowing result: the score (0..1) and each word of the line, said (1) or missed (0)
+      function shadowSig(lang, r) {
+        const words = new Map();
+        for (const o of r.ops || []) {
+          if (o.op === "extra") continue;
+          for (const w of sigWords(o.text, 5)) words.set(w, Math.min(words.has(w) ? words.get(w) : 1, o.op === "same" ? 1 : 0));
+        }
+        signal("shadow", lang, "", Math.max(0, Math.min(1, (Number(r.score) || 0) / 100)));
+        [...words].slice(0, 40).forEach(([w, v]) => signal("shadow", lang, `w:${lang}:${w}`, v));
       }
       function sayLine(q) {
         const text = lineText(q);
@@ -17935,7 +19308,7 @@ def _():
           if (state.lc && state.lc.q === q) {
             if (state.lc.pinned && !fromKey) closeCard();
             else { state.lc.pinned = true; if (fromKey) focusCard(); }
-          } else openCard(q, true, fromKey);
+          } else { openCard(q, true, fromKey); hoverSig(q); }
           return;
         }
         if (state.learn) send("learn", { text: q.textContent.replace(/^["“„«]|["”“»]$/g, "") });
@@ -18196,6 +19569,7 @@ def _():
         const out = box.querySelector(".qr-sh-out"), status = box.querySelector(".qr-sh-status");
         if (!said) { status.textContent = "I heard nothing. Try again."; return; }
         const r = compareWords(ref, said);
+        shadowSig(lang, r);
         status.textContent = "";
         out.innerHTML = `<div class="qr-score ${r.score >= 80 ? "ok" : r.score >= 50 ? "mid" : "low"}"><b>${r.score}</b><span>/100</span></div>
           <div class="qr-sh-words" lang="${lang}">${r.ops.map((o) => `<span class="sh-${o.op}">${esc(o.text)}</span>`).join(" ")}</div>
@@ -18918,6 +20292,96 @@ def _():
           <section><h4>Changes made by the model</h4>${(a.log || []).map((l) => `<div class="qr-memrow ${l.undone ? "undone" : ""}"><span class="qr-badge">${esc(l.action)}</span>
             <span>#${l.memory_id} ${esc((l.after || l.before || "").slice(0, 160))}</span>${l.undone ? '<span class="qr-muted">undone</span>' : `<button class="qr-btn qr-sm" data-act="mem-undo" data-id="${l.id}">Undo</button>`}</div>`).join("") || '<div class="qr-muted">None yet.</div>'}</section>`;
       }
+      // ---- the Debug tab: the trace of the model requests (what each was for, time, tokens, what the checks caught) ----
+      const LANE_NAMES = { 0: "story", 1: "asked", 5: "background" };
+      const KIND_NAMES = { story: "Story reply", chat: "Chat reply", state: "State check", choices: "Choices", fact: "Fact check",
+        continuity: "Continuity check", speaker: "Next speaker", quest: "Quest", judge: "Quest judge", claim: "Quest check",
+        boss: "Boss", rarity: "Word rarity", correction: "Correction", translate: "Translation", word_order: "Word order",
+        study: "Study", help_write: "Writing help", switch: "Sentence work", meanings: "Meanings", challenge: "Challenge", other: "Other" };
+      const kindName = (k) => KIND_NAMES[k] || String(k || "other").replace(/_/g, " ");
+      const secs = (ms) => `${((Number(ms) || 0) / 1000).toFixed(1)} s`;
+      const clock = (at) => new Date((Number(at) || 0) * 1000).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+      function askTrace() { state.traceWait = true; ask("trace", "trace", { kind: state.traceKind || null }); }
+      function traceReqHTML(r) {
+        const bits = [kindName(r.kind) + (r.by ? ` (${r.by})` : ""), `${LANE_NAMES[r.lane] ?? `lane ${r.lane ?? "?"}`} lane`, secs(r.ms)];
+        if (r.prompt_tokens != null || r.output_tokens != null) bits.push(`${fmtN(r.prompt_tokens)} in, ${fmtN(r.output_tokens)} out`);
+        if ((Number(r.try) || 1) > 1) bits.push(`try ${r.try}`);
+        if (r.test) bits.push("quality test");
+        const gates = Array.isArray(r.gates) ? r.gates : [], checked = Array.isArray(r.checked) ? r.checked : [];
+        const caught = gates.length ? ` · <span class="qr-tr-caught">caught: ${esc(gates.join(", "))}</span>` : checked.length ? " · checked, nothing caught" : "";
+        return `<li class="${r.ok === false ? "bad" : ""}">${esc(bits.join(" · "))}${caught}${r.fallback ? " · <b>fallback</b>" : ""}${r.error ? ` · <span class="qr-error">${esc(r.error)}</span>` : ""}</li>`;
+      }
+      // the kind filter's options (every kind recorded, and the one chosen even before the trace came)
+      function traceKindOpts() {
+        const t = state.trace, kinds = [...(t && Array.isArray(t.kinds) ? t.kinds : [])];
+        if (state.traceKind && !kinds.includes(state.traceKind)) kinds.push(state.traceKind);
+        return `<option value="">All</option>${kinds.map((k) => `<option value="${esc(k)}" ${k === state.traceKind ? "selected" : ""}>${esc(kindName(k))}</option>`).join("")}`;
+      }
+      function tabDebug() {
+        return `<section class="qr-trace"><h4>Trace</h4>
+          <div class="qr-help">Every model request: what it was for, how long it took, its tokens, and what the checks caught. Never the text. It stays on this computer.</div>
+          <div class="qr-row qr-wrap qr-tr-bar"><label class="qr-tr-kind">Kind <select class="qr-trace-kind">${traceKindOpts()}</select></label><button type="button" class="qr-btn qr-sm" data-act="trace-refresh">Refresh</button><button type="button" class="qr-btn qr-sm" data-act="trace-copy">Copy</button></div>
+          <div class="qr-tr-body">${traceBody()}</div></section>
+          <section class="qr-sigs">${signalsHTML()}</section>`;
+      }
+      // the learning signals: how many are kept, per kind, and Copy (JSON lines; shown to select when copying fails)
+      const SIG_NAMES = { hover: "look-ups", listen: "listens", relisten: "listens again", shadow: "shadowing", answer_ms: "answer times",
+        quest_skip: "quests skipped", quest_giveup: "quests given up", quest_bad: "bad quests", too_hard: "too hard", too_easy: "too easy",
+        claim: "I did use it", quest_done: "quests done", correction: "corrections", rebuild: "rebuilds", card: "card grades",
+        boss_answer: "boss answers", boss_reply: "boss replies" };
+      function signalsHTML() {
+        const s = state.trace && !state.trace.error && state.trace.signals && typeof state.trace.signals === "object" ? state.trace.signals : null;
+        const kinds = s && s.kinds && typeof s.kinds === "object" ? Object.entries(s.kinds) : [];
+        const count = !s ? "" : s.total ? `${fmtN(s.total)} kept: ${kinds.map(([k, n]) => `${esc(SIG_NAMES[k] || String(k).replace(/_/g, " "))} ${fmtN(n)}`).join(", ")}.` : "None yet.";
+        return `<h4>Learning signals</h4>
+          <div class="qr-help">What you look up, listen to and get right, word by word, so the game can learn what you know. Only words and scores, never your messages. It stays on this computer.</div>
+          ${count ? `<p class="qr-sig-n">${count}</p>` : ""}
+          <div class="qr-row qr-wrap"><button type="button" class="qr-btn qr-sm" data-act="signals-copy" aria-busy="${!!state.sigWait}">${state.sigWait ? "Getting the signals…" : "Copy signals"}</button></div>
+          ${state.sigText ? `<label class="qr-sig-text">Could not copy here. Select the lines and press Ctrl+C.<textarea readonly rows="6">${esc(state.sigText)}</textarea></label>` : ""}`;
+      }
+      function renderSignals() {
+        if (drawer.hidden || state.tab !== "debug") return;
+        const box = dbody.querySelector(".qr-sigs");
+        if (!box) return;
+        const k = focusKey(rootActive());
+        redraw(box, signalsHTML);
+        refocus(k, box);
+      }
+      // a new trace: only the part under the bar is drawn again (the filter and the buttons keep focus), the open turns stay
+      function renderTrace() {
+        if (drawer.hidden || state.tab !== "debug") return;
+        const body = dbody.querySelector(".qr-tr-body"), sel = dbody.querySelector(".qr-trace-kind");
+        if (!body || !sel) { keepFocus(renderDrawer); return; }
+        const k = focusKey(rootActive());
+        redraw(body, traceBody);
+        renderSignals();
+        const opts = traceKindOpts();
+        if (sel._opts !== opts) { sel.innerHTML = opts; sel._opts = opts; }
+        sel.value = state.traceKind || "";
+        refocus(k, body);
+      }
+      function traceBody() {
+        const t = state.trace, wait = state.traceWait ? `<p class="qr-muted">Loading…</p>` : "";
+        if (!t || (wait && (t.kind || "") !== (state.traceKind || ""))) return wait || `<p class="qr-muted">Nothing yet.</p>`;  // another kind is on its way
+        if (t.error) return `<p class="qr-error">${esc(t.error)}</p>`;
+        const sum = Object.entries(t.summary && typeof t.summary === "object" ? t.summary : {});
+        const sumHTML = sum.length ? `<p><b>Per kind</b></p><ul class="qr-tr-sum">${sum.map(([k, s]) => `<li><b>${esc(kindName(k))}</b>: ${fmtN(s.runs)} ${s.runs === 1 ? "run" : "runs"}`
+          + (s.pass_rate != null ? `, ${Math.round(s.pass_rate * 100)}% passed first time` : "") + (s.avg_ms != null ? `, ${secs(s.avg_ms)} on average` : "")
+          + (s.avg_output != null ? `, ${fmtN(s.avg_output)} tokens out` : "") + (s.fallbacks ? `, ${fmtN(s.fallbacks)} ${s.fallbacks === 1 ? "fallback" : "fallbacks"}` : "")
+          + (s.errors ? `, ${fmtN(s.errors)} ${s.errors === 1 ? "error" : "errors"}` : "") + "</li>").join("")}</ul>` : "";
+        const turns = Array.isArray(t.turns) ? t.turns : [];
+        const turnHTML = (g) => {
+          const k = `tr-${g.turn}`, rs = Array.isArray(g.requests) ? g.requests : [];
+          const ms = rs.reduce((a, r) => a + (Number(r.ms) || 0), 0), tries = Math.max(1, ...rs.map((r) => Number(r.try) || 1));
+          const caught = rs.some((r) => Array.isArray(r.gates) && r.gates.length);
+          return `<details class="qr-tr-turn" data-key="${esc(k)}" ${state.open.has(k) ? "open" : ""}><summary>${icon("right", "qr-sum-i")}<span>${esc(clock(g.at))} · ${fmtN(rs.length)} ${rs.length === 1 ? "request" : "requests"} · ${secs(ms)}${tries > 1 ? ` · ${tries} tries` : ""}${caught ? " · caught" : ""}</span></summary>
+            <ul class="qr-tr-reqs">${rs.map(traceReqHTML).join("")}</ul></details>`;
+        };
+        const other = Array.isArray(t.other) ? t.other : [];
+        return `${sumHTML}<p><b>Last turns</b> <span class="qr-muted">(newest first)</span></p>${turns.length ? turns.map(turnHTML).join("") : `<p class="qr-muted">No turns yet.</p>`}
+          ${other.length ? `<details class="qr-tr-turn" data-key="tr-other" ${state.open.has("tr-other") ? "open" : ""}><summary>${icon("right", "qr-sum-i")}<span>Other requests, outside a turn (${fmtN(other.length)})</span></summary>
+            <ul class="qr-tr-reqs">${other.map(traceReqHTML).join("")}</ul></details>` : ""}`;
+      }
       function tabModel() {
         const boot = get("boot"), s = get("server");
         const sel = state.modelSel || s.preset || (boot.presets[0] || {}).name;
@@ -19027,7 +20491,7 @@ def _():
         if (!t.classList) return;
         if (t.classList.contains("cz")) { if (e.key === "Enter") { e.preventDefault(); checkCloze(t); } return; }
         if ((e.key === "Enter" || e.key === " ") && t.classList.contains("qq") && inChat(t)) { e.preventDefault(); lineClick(t, true); return; }
-        if ((e.key === "Enter" || e.key === " ") && t.classList.contains("qr-hard")) { e.preventDefault(); tipFix(t); t.classList.toggle("on"); }
+        if ((e.key === "Enter" || e.key === " ") && t.classList.contains("qr-hard")) { e.preventDefault(); tipFix(t); t.classList.toggle("on"); if (t.classList.contains("on")) hoverSig(t); }
       });
       listen("input", (e) => { const t = e.target; if (t.classList && t.classList.contains("cz")) state.cloze.set(t.dataset.k, { v: t.value }); });
       listen("focusin", (e) => { const t = e.target; if (t.matches && t.matches(".qq[data-tr], .qr-hard")) tipFix(t); });
@@ -19046,6 +20510,18 @@ def _():
         clearTimeout(lcTimer);
         lcTimer = setTimeout(() => { if (q.isConnected) openCard(q, false); }, 280);
       });
+      // a signal when the pointer rests on a hard word or a German line (moving inside it does not start again)
+      listen("pointerover", (e) => {
+        if (!hoverPtr(e) || !e.target.closest) return;
+        const tip = e.target.closest(".qq, .qr-hard");
+        if (tip === sig.tip) return;
+        clearTimeout(sig.hover);
+        sig.tip = tip;
+        if (tip) sig.hover = setTimeout(() => { if (sig.tip === tip) hoverSig(tip); }, 500);
+      });
+      listen("pointerleave", () => { clearTimeout(sig.hover); sig.tip = null; });
+      document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") sigFlush(true); }, { signal: ac.signal });
+      window.addEventListener("pagehide", () => sigFlush(true), { signal: ac.signal });
       listen("pointerout", (e) => {
         if (!hoverPtr(e) || !e.target.closest) return;
         const from = e.target.closest(".qq, .qr-lc");
@@ -19170,6 +20646,7 @@ def _():
       dbody.addEventListener("change", (e) => {
         const t = e.target;
         if (t.classList.contains("qr-know-holder")) send("knowledge", { holder: t.value });
+        if (t.classList.contains("qr-trace-kind")) { state.traceKind = t.value; askTrace(); renderTrace(); }
         if (t.classList.contains("qr-ctx-sel")) state.modelCtx = Number(t.value);
         else if (t.classList.contains("qr-mtp")) state.modelMtp = t.checked;
         else if (t.classList.contains("qr-emb")) state.modelEmb = t.checked;
@@ -19237,7 +20714,7 @@ def _():
         if (state.lc && !e.target.closest(".qr-lc") && q !== state.lc.q) closeCard();
         const hard = e.target.closest(".qr-hard");
         el.querySelectorAll(".qr-hard.on").forEach((h) => { if (h !== hard) h.classList.remove("on"); });
-        if (hard && !btn) { tipFix(hard); hard.classList.toggle("on"); return; }
+        if (hard && !btn) { tipFix(hard); hard.classList.toggle("on"); if (hard.classList.contains("on")) hoverSig(hard); return; }
         if (!btn && chatRow) { send("select", { chat_id: Number(chatRow.dataset.chat) }); el.classList.remove("side-open"); return; }
         if (e.target.closest("input.cz, .cz-ans")) return;
         if (!btn && q && inChat(q)) { lineClick(q, false); return; }
@@ -19316,6 +20793,15 @@ def _():
             const it = hist.items.find((x) => x.root === id);
             if (state.trOpen.has(id) && it && !it.tr_id) askTr(id, true);
             break; }
+          case "why": { const it = hist.items.find((x) => x.kind === "bot" && x.id === id); if (it) toggleWhy(it); break; }
+          case "trace-refresh": askTrace(); break;
+          case "signals-copy":  // once at a time; again after 30 s when the answer got lost
+            if (state.sigWait && Date.now() - state.sigWait < 30000) break;
+            state.sigText = ""; state.sigWait = Date.now(); ask("signals_dump", "signals_dump"); renderSignals(); break;
+          case "trace-copy": { const t = state.trace;
+            if (!t || t.error) { toast("Nothing to copy yet.", "warn"); break; }
+            copyText(JSON.stringify({ kind: t.kind || "", summary: t.summary || {}, by_kind: t.by_kind || {}, turns: t.turns || [], other: t.other || [] }, null, 1))
+              .then((ok) => (ok ? toast("Trace copied (JSON).") : toast("Could not copy here. Select the text and press Ctrl+C.", "warn"))); break; }
           case "wordorder": {
             const k = normLine(btn.dataset.text);
             if (state.wo.has(k)) { openModal("Word order", woHTML(state.wo.get(k))); break; }
@@ -19626,6 +21112,35 @@ def _():
         // an answer to an older request than the latest of its kind is dropped
         if (a.req != null && Object.prototype.hasOwnProperty.call(state.req, a.kind) && a.req !== state.req[a.kind]) return;
         const failed = !!(d && typeof d === "object" && !Array.isArray(d) && d.error);
+        if (a.kind === "trace") {
+          state.traceWait = false;
+          state.trace = d && typeof d === "object" && !Array.isArray(d) ? d : { error: "No trace came back. Try again." };
+          renderTrace();
+          return;
+        }
+        if (a.kind === "signals_dump") {
+          state.sigWait = 0;
+          const text = failed ? "" : String((d && d.text) || "");
+          if (failed) toast(String(d.error), "warn");
+          else if (!text) toast("No signals yet.");
+          else {
+            const n = Number(d.n) || text.split("\n").filter(Boolean).length;
+            copyText(text).then((ok) => { if (ok) toast(`Signals copied (${fmtN(n)} lines, JSON).`); else { state.sigText = text; renderSignals(); } });
+          }
+          renderSignals();
+          return;
+        }
+        if (a.kind === "trace_why") {
+          const id = Number(d && d.mid), w = state.why.get(id);
+          if (!w) return;
+          w.wait = false;
+          w.error = failed ? String(d.error) : "";
+          w.lines = failed ? null : (Array.isArray(d.lines) ? d.lines.map(String) : []);
+          w.requests = failed ? [] : (Array.isArray(d.requests) ? d.requests : []);
+          w.n = (w.n || 0) + 1;
+          if (w.open) redrawWhy(id);
+          return;
+        }
         if (a.kind === "fame") { showLate("Fame suggestions", () => fameModal(d.rows || [], true)); return; }
         if (a.kind === "proposals") {
           state.props = d;
@@ -20050,6 +21565,7 @@ def _():
       onChat(); renderBusy(); renderLive(); renderPanels(); renderBackup(); renderStatusLine(); renderXfer();
       replayKept(); syncConn();
       const cleanup = () => {
+        sigFlush(true); clearTimeout(sig.hover);  // the signals not sent yet go now
         for (const [ev, fn] of Object.entries(handlers)) model.off(ev, fn);
         model.off("change:ack", onAck);
         clearInterval(timer); themeObs.disconnect(); ac.abort(); ro1.disconnect(); ro2.disconnect();
@@ -20354,7 +21870,7 @@ def _(UI_APP_JS, UI_BASE_JS, UI_PURIFY_JS):
     .qr-drawer { position:absolute; top:0; right:0; bottom:0; width:min(460px, 100%); background:var(--panel); border-left:1px solid var(--line);
       display:flex; flex-direction:column; z-index:6; box-shadow:-8px 0 24px rgba(0,0,0,.25); }
     .qr-drawer-head { display:flex; align-items:center; gap:6px; padding:8px 10px; border-bottom:1px solid var(--line); }
-    .qr-tabs { display:grid; grid-template-columns:repeat(6, 1fr); gap:2px; flex:1; }
+    .qr-tabs { display:grid; grid-template-columns:repeat(7, minmax(0, 1fr)); gap:2px; flex:1; }
     .qr-tabs .qr-tabbtn { flex-direction:column; gap:2px; font-size:11.5px; padding:5px 2px; }
     .qr-drawer-body { flex:1; overflow-y:auto; overscroll-behavior:contain; padding:4px 16px 24px; }
     .qr-drawer-body section { border-bottom:1px solid var(--line); padding-bottom:12px; }
@@ -20576,6 +22092,31 @@ def _(UI_APP_JS, UI_BASE_JS, UI_PURIFY_JS):
     .qr-gquality > summary::-webkit-details-marker { display:none; }
     .qr-gq-list { margin:4px 0 8px; padding-left:18px; }
     .qr-gq-list li { padding:2px 0; overflow-wrap:anywhere; }
+    .qr-whybtn { display:inline-flex; align-items:center; gap:3px; height:26px; padding:0 7px; border-radius:7px; border:0; background:transparent; color:var(--muted); font-size:12px; }
+    .qr-whybtn .qi { width:14px; height:14px; }
+    .qr-whybtn:hover, .qr-whybtn.on { background:var(--raise); color:var(--text); }
+    .qr-why { margin-top:6px; padding:8px 10px; border:1px solid var(--line); border-radius:10px; background:var(--raise); font-size:13px; max-width:100%; min-width:0; }
+    .qr-why-h { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:4px; }
+    .qr-why-list { margin:2px 0 4px; padding-left:18px; }
+    .qr-why-list li { padding:1px 0; overflow-wrap:anywhere; }
+    .qr-why-raw summary { cursor:pointer; color:var(--muted); font-size:12px; }
+    .qr-why-raw pre, .qr-trace pre { white-space:pre-wrap; overflow-wrap:anywhere; overflow:auto; max-height:260px; font-size:11.5px; margin:4px 0 0; }
+    .qr-trace { font-size:13px; }
+    .qr-tr-bar { gap:6px; margin:6px 0; }
+    .qr-tr-kind { display:inline-flex; align-items:center; gap:6px; }
+    .qr-tr-kind select { max-width:180px; }
+    .qr-tr-sum, .qr-tr-reqs { margin:4px 0 8px; padding-left:18px; }
+    .qr-tr-sum li, .qr-tr-reqs li { padding:2px 0; overflow-wrap:anywhere; }
+    .qr-tr-reqs li.bad { color:var(--danger); }
+    .qr-tr-reqs .qr-error { display:inline; margin:0; font-size:inherit; }
+    .qr-tr-turn { margin:2px 0; }
+    .qr-tr-turn > summary { cursor:pointer; list-style:none; display:flex; align-items:center; gap:6px; padding:3px 0; overflow-wrap:anywhere; }
+    .qr-tr-turn > summary::-webkit-details-marker { display:none; }
+    .qr-tr-caught { color:var(--warn); }
+    .qr-sigs { margin-top:14px; font-size:13px; }
+    .qr-sig-n { margin:4px 0; overflow-wrap:anywhere; }
+    .qr-sig-text { display:flex; flex-direction:column; gap:4px; margin-top:6px; color:var(--muted); font-size:12.5px; }
+    .qr-sig-text textarea { width:100%; box-sizing:border-box; font-size:11.5px; font-family:var(--mono, monospace); }
     .qr-qt { margin-top:10px; padding-top:8px; border-top:1px solid var(--line); }
     .qr-qt-ctl { gap:8px; align-items:center; margin:6px 0; }
     .qr-qt-prog { font-weight:600; }
@@ -20782,6 +22323,7 @@ def _(
     EMBEDDERS,
     Engine,
     EngineView,
+    GATES,
     KNOW,
     LLM,
     LLM_CLIENT,
@@ -20791,6 +22333,7 @@ def _(
     PRESETS,
     PROMPT,
     SERVERS,
+    SIGNALS,
     STORE,
     STORIES,
     STT,
@@ -20799,6 +22342,7 @@ def _(
     Sys,
     THREADS,
     TOOLS,
+    TRACE,
     TXT,
     Threads,
     Translator,
@@ -20816,6 +22360,7 @@ def _(
     sys,
     threading,
     time,
+    trace_lines,
 ):
     import anywidget as _aw
     import queue as _queue
@@ -21422,7 +22967,10 @@ def _(
                    "quest_claim": ("quest_claim", {"qid": "qid"}),
                    "boss_dispute": ("boss_result", {"id": "id", "qi": "qi"}),
                    "rebuild_next": ("rebuild", {"lang": "lang"}), "rebuild_check": ("rebuild_result", {"id": "id"}),
-                   "quality_test": ("quality_test", {"rounds": "rounds"}), "quality_test_stop": ("quality_test", {})}
+                   "quality_test": ("quality_test", {"rounds": "rounds"}), "quality_test_stop": ("quality_test", {}),
+                   # the trace (Debug tab, "Why?")
+                   "trace": ("trace", {"kind": "kind"}), "trace_why": ("trace_why", {"mid": "mid"}),
+                   "signals": ("signals", {}), "signals_dump": ("signals_dump", {})}
 
         def _answer_failure(self, action, payload, error, req=None):
             """A command the page waits on failed before it could answer (bad or missing fields): answer with the error."""
@@ -21670,6 +23218,50 @@ def _(
 
         def c_side_logs(self, kind=None):
             self._aux("side_logs", STORE.side_logs(self._cur(), kind, 30), self._req, self._cur())
+
+        def c_trace(self, kind=None, turns=20):
+            """The Debug tab's Trace (TraceLog.view, plus the gate runs per kind: Gates.by_kind): aux trace {turns, other,
+            summary, kinds, by_kind, kind}, or {error, kind}."""
+            req, cid = self._req, self._cur()
+            try:
+                data = TRACE.view(kind or None, max(1, min(int(turns or 20), 100)))
+                data.update(by_kind=GATES.by_kind(), kind=kind or None, signals=SIGNALS.counts())
+            except Exception as e:
+                data = {"error": f"The trace could not be read ({type(e).__name__}).", "kind": kind or None}
+            self._aux("trace", data, req, cid)
+
+        def c_trace_why(self, mid, ids=None):
+            """The "Why?" view of a reply: aux trace_why {mid, lines (plain words, trace_lines), requests (its trace rows)},
+            or {error, mid}. ids: every message id of the reply (a reply made of several messages)."""
+            req, cid = self._req, self._cur()
+            try:
+                mids = [int(mid)] + [int(x) for x in (ids if isinstance(ids, list) else [])[:50]]
+                rows = TRACE.why(mids)
+                data = {"mid": int(mid), "lines": trace_lines(rows, mids), "requests": rows}
+            except Exception as e:
+                data = {"error": f"The trace could not be read ({type(e).__name__}).", "mid": mid}
+            self._aux("trace_why", data, req, cid)
+
+        def c_signals(self, batch=None):
+            """The page's learning signals (hover, listen, relisten, shadow), batched: validated and stored (SignalLog.page:
+            known kinds, items checked and capped, at most 200 a batch). Answers aux signals {stored}, or {error}. Signals
+            are data for the reader's profile: never trusted for XP."""
+            req, cid = self._req, self._cur()
+            try:
+                data = {"stored": SIGNALS.page(batch, cid)}
+            except ValueError as e:  # a malformed batch: answered, no toast (the reader did nothing wrong)
+                data = {"error": str(e)}
+            self._aux("signals", data, req, cid)
+
+        def c_signals_dump(self):
+            """Every signal kept, as JSON lines (the Debug tab's Copy signals): aux signals_dump {text, n}, or {error}."""
+            req, cid = self._req, self._cur()
+            try:
+                text = SIGNALS.dump()
+                data = {"text": text, "n": text.count("\n")}
+            except Exception as e:
+                data = {"error": f"The signals could not be read ({type(e).__name__})."}
+            self._aux("signals_dump", data, req, cid)
 
         def c_prompt_view(self):
             self._aux("prompt", self.engine.prompt_view(self._cur()), self._req, self._cur())

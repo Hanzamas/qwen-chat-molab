@@ -963,3 +963,16 @@ Alasan: meter pembaca naik 7-10 poin sehari (A0 → B1 dalam seminggu), padahal 
       that, …): sekarang 0,996 / 0,989; set penyetelan tetap 1,00. Set ini sekarang juga sudah "terlihat", jadi
       angka jujur berikutnya butuh kalimat baru (dari "I did use it" di pemakaian asli).
 - [ ] Belum: jalankan Quality test di Molab dengan Qwen asli dan setel ambang/prompt dari hasilnya.
+
+### Harness tahap 1: jalur cek bersama, jejak, sinyal belajar (selesai; belum dites di Molab/browser asli)
+
+- [x] Satu jalur cek (`Gate`, `Gates.run`, sel `19b_gates.py`): boss, quest, penilai, klaim, koreksi, rarity, dan cek
+      balasan cerita (bahasa, panjang, prosa mesin) lewat jalur yang sama, perilaku tetap. Per jenis dihitung: lolos
+      percobaan pertama / perlu ulang / fallback / gagal (`learn_stats["by_kind"]`). Compaction tidak disentuh.
+- [x] Jejak tiap request model (sel `18b_trace.py`, tabel `trace`): jenis, lane, lama, waktu token pertama, jumlah
+      token, percobaan, cek yang gagal dan alasannya, fallback, error. Tanpa teks prompt/balasan, tanpa key/token;
+      200 giliran terakhir. Tombol "Why?" di tiap balasan dan tab Debug (filter jenis, ringkasan, Copy).
+- [x] Sinyal belajar (tabel `signals`, 20 000 baris terakhir): hover, listen/relisten, skor shadowing, lama
+      menjawab, skip/give up/too hard/too easy, klaim, quest selesai, hasil koreksi per kata, rebuild, nilai kartu,
+      jawaban boss. Bahan untuk profil pembaca di tahap 2. Tidak ada request model baru.
+- [ ] Belum: jejak dan sinyal di bawah beban asli di Molab; clipboard di browser asli.
