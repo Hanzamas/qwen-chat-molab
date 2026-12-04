@@ -403,7 +403,11 @@ class ServerManager:
             env = {**os.environ, "VLLM_ALLOW_LONG_MAX_MODEL_LEN": "1", "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
                    # FlashInfer JIT looks for ninja and nvcc on PATH; molab does not export the CUDA bin dir.
                    "PATH": f"{CFG.VLLM_BIN.parent}:/usr/local/cuda/bin:{os.environ.get('PATH', '')}",
-                   "CUDA_HOME": os.environ.get("CUDA_HOME", "/usr/local/cuda")}
+                   "CUDA_HOME": os.environ.get("CUDA_HOME", "/usr/local/cuda"),
+                   # DeepGEMM (FP8 GEMMs) compiles its kernels at run time against the CUDA 13 CCCL headers; molab's
+                   # /usr/local/cuda has none ("cccl/cuda/std/utility: No such file"), so vLLM uses its other FP8
+                   # kernels (CUTLASS/Triton) instead.
+                   "VLLM_USE_DEEP_GEMM": "0", "VLLM_MOE_USE_DEEP_GEMM": "0"}
         else:
             cmd = self._llama_cmd(p, files, ctx, mtp)
             env = self._llama_env()
