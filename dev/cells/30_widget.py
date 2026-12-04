@@ -603,7 +603,10 @@ class ChatApp:
                "quest_claim": ("quest_claim", {"qid": "qid"}),
                "boss_dispute": ("boss_result", {"id": "id", "qi": "qi"}),
                "rebuild_next": ("rebuild", {"lang": "lang"}), "rebuild_check": ("rebuild_result", {"id": "id"}),
-               "quality_test": ("quality_test", {"rounds": "rounds"}), "quality_test_stop": ("quality_test", {})}
+               "quality_test": ("quality_test", {"rounds": "rounds"}), "quality_test_stop": ("quality_test", {}),
+               # the trace (Debug tab, "Why?")
+               "trace": ("trace", {"kind": "kind"}), "trace_why": ("trace_why", {"mid": "mid"}),
+               "signals": ("signals", {}), "signals_dump": ("signals_dump", {})}
 
     def _answer_failure(self, action, payload, error, req=None):
         """A command the page waits on failed before it could answer (bad or missing fields): answer with the error."""
@@ -851,6 +854,50 @@ class ChatApp:
 
     def c_side_logs(self, kind=None):
         self._aux("side_logs", STORE.side_logs(self._cur(), kind, 30), self._req, self._cur())
+
+    def c_trace(self, kind=None, turns=20):
+        """The Debug tab's Trace (TraceLog.view, plus the gate runs per kind: Gates.by_kind): aux trace {turns, other,
+        summary, kinds, by_kind, kind}, or {error, kind}."""
+        req, cid = self._req, self._cur()
+        try:
+            data = TRACE.view(kind or None, max(1, min(int(turns or 20), 100)))
+            data.update(by_kind=GATES.by_kind(), kind=kind or None, signals=SIGNALS.counts())
+        except Exception as e:
+            data = {"error": f"The trace could not be read ({type(e).__name__}).", "kind": kind or None}
+        self._aux("trace", data, req, cid)
+
+    def c_trace_why(self, mid, ids=None):
+        """The "Why?" view of a reply: aux trace_why {mid, lines (plain words, trace_lines), requests (its trace rows)},
+        or {error, mid}. ids: every message id of the reply (a reply made of several messages)."""
+        req, cid = self._req, self._cur()
+        try:
+            mids = [int(mid)] + [int(x) for x in (ids if isinstance(ids, list) else [])[:50]]
+            rows = TRACE.why(mids)
+            data = {"mid": int(mid), "lines": trace_lines(rows, mids), "requests": rows}
+        except Exception as e:
+            data = {"error": f"The trace could not be read ({type(e).__name__}).", "mid": mid}
+        self._aux("trace_why", data, req, cid)
+
+    def c_signals(self, batch=None):
+        """The page's learning signals (hover, listen, relisten, shadow), batched: validated and stored (SignalLog.page:
+        known kinds, items checked and capped, at most 200 a batch). Answers aux signals {stored}, or {error}. Signals
+        are data for the reader's profile: never trusted for XP."""
+        req, cid = self._req, self._cur()
+        try:
+            data = {"stored": SIGNALS.page(batch, cid)}
+        except ValueError as e:  # a malformed batch: answered, no toast (the reader did nothing wrong)
+            data = {"error": str(e)}
+        self._aux("signals", data, req, cid)
+
+    def c_signals_dump(self):
+        """Every signal kept, as JSON lines (the Debug tab's Copy signals): aux signals_dump {text, n}, or {error}."""
+        req, cid = self._req, self._cur()
+        try:
+            text = SIGNALS.dump()
+            data = {"text": text, "n": text.count("\n")}
+        except Exception as e:
+            data = {"error": f"The signals could not be read ({type(e).__name__})."}
+        self._aux("signals_dump", data, req, cid)
 
     def c_prompt_view(self):
         self._aux("prompt", self.engine.prompt_view(self._cur()), self._req, self._cur())

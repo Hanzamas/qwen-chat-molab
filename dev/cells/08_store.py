@@ -209,6 +209,22 @@ CREATE TRIGGER IF NOT EXISTS knowledge_au AFTER UPDATE OF text ON knowledge BEGI
     INSERT INTO knowledge_fts(knowledge_fts, rowid, text) VALUES ('delete', old.id, old.text);
     INSERT INTO knowledge_fts(rowid, text) VALUES (new.id, new.text);
 END;
+CREATE TABLE IF NOT EXISTS trace (
+    id INTEGER PRIMARY KEY, rid TEXT NOT NULL, at REAL NOT NULL, chat_id INTEGER, mid INTEGER, turn TEXT, run TEXT,
+    kind TEXT NOT NULL DEFAULT 'other', lane INTEGER, ms INTEGER, ttft_ms INTEGER, prompt_tokens INTEGER,
+    output_tokens INTEGER, finish TEXT, attempt INTEGER NOT NULL DEFAULT 1, gates TEXT NOT NULL DEFAULT '[]',
+    reasons TEXT NOT NULL DEFAULT '[]', checked TEXT NOT NULL DEFAULT '[]', ok INTEGER, fallback INTEGER NOT NULL DEFAULT 0,
+    error TEXT NOT NULL DEFAULT '', extra TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS trace_rid ON trace (rid);
+CREATE INDEX IF NOT EXISTS trace_mid ON trace (mid);
+CREATE INDEX IF NOT EXISTS trace_turn ON trace (turn);
+CREATE TABLE IF NOT EXISTS signals (
+    id INTEGER PRIMARY KEY, at REAL NOT NULL, chat_id INTEGER, lang TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL,
+    item TEXT NOT NULL DEFAULT '', value REAL NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS signals_kind_item ON signals (kind, item);
+CREATE INDEX IF NOT EXISTS signals_item ON signals (item);
 """
 
 

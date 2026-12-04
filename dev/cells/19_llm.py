@@ -18,6 +18,36 @@ class _Lane:
         return False
 
 
+class _TraceFrame:
+    """One frame of LLM.trace(): its fields, and the requests recorded inside it (inner frames' too)."""
+
+    def __init__(self, llm, fields):
+        self.llm, self.fields, self.made = llm, fields, []
+
+    def __enter__(self):
+        self.llm._trace_stack().append(self)
+        return self
+
+    def __exit__(self, *exc):
+        stack = self.llm._trace_stack()
+        if self in stack:
+            stack.remove(self)
+        return False
+
+    def set(self, **fields):
+        """Change this frame's fields (the reply's message id once it is known): requests from now on carry them."""
+        self.fields.update(LLM._trace_fields(fields))
+
+    @property
+    def rids(self):
+        return [r for r, _, _ in self.made]
+
+    def ids(self, kinds=None, try_=None):
+        """The trace ids of the requests made inside this frame, of these kinds and this try (None: any)."""
+        kinds = (kinds,) if isinstance(kinds, str) else kinds
+        return [r for r, k, t in self.made if (kinds is None or k in kinds) and (try_ is None or t == try_)]
+
+
 class LLM:
     """OpenAI-compatible client for the running server (vLLM, or llama.cpp behind the proxy)."""
 
@@ -25,10 +55,13 @@ class LLM:
     # what the reader is waiting for (word order, writing help, an asked translation), and background work.
     STORY, ASKED, BACKGROUND = 0, 1, 5
 
-    def __init__(self, servers):
+    TRACE_FIELDS = ("kind", "chat_id", "mid", "try", "turn", "run", "by", "test", "tpl")
+
+    def __init__(self, servers, tracer=None):
         self.servers = servers
         self._ctx_cache = {}
         self._local = threading.local()
+        self.tracer = tracer  # TRACE: every request is recorded there (never its text)
 
     def lane(self, n):
         """with LLM_CLIENT.lane(LLM.BACKGROUND): requests made by this thread inside the block carry priority n."""
@@ -37,6 +70,74 @@ class LLM:
     def priority(self):
         """The priority of requests made by the current thread (STORY unless a lane says otherwise)."""
         return getattr(self._local, "p", self.STORY)
+
+    # ---------- the trace ----------
+
+    @classmethod
+    def _trace_fields(cls, fields):
+        return {("try" if k == "try_" else k): v for k, v in fields.items() if ("try" if k == "try_" else k)
+                in cls.TRACE_FIELDS}
+
+    def trace(self, **fields):
+        """with LLM_CLIENT.trace(kind="quest", chat_id=..., mid=...): requests this thread makes inside the block are
+        recorded in the trace with these fields (kind, chat_id, mid, try_ (the attempt), turn, run, by, test, tpl). Frames
+        nest like lane(): an inner one's fields win, a None clears one. A request outside any kind is kind "other". The
+        frame (.set(**fields), .rids, .ids(kinds, try_))."""
+        return _TraceFrame(self, self._trace_fields(fields))
+
+    def _trace_stack(self):
+        stack = getattr(self._local, "trace", None)
+        if stack is None:
+            stack = self._local.trace = []
+        return stack
+
+    def trace_now(self):
+        """The fields this thread's requests carry now ({} outside any trace frame)."""
+        out = {}
+        for fr in self._trace_stack():
+            out.update(fr.fields)
+        return out
+
+    def trace_frame(self):
+        """This thread's innermost trace frame, or None."""
+        stack = self._trace_stack()
+        return stack[-1] if stack else None
+
+    @staticmethod
+    def _short_error(err):
+        """An error in a few words for the trace, the API key and tokens taken out."""
+        text = re.sub(r"\s+", " ", f"{type(err).__name__}: {err}")
+        key = str(getattr(CFG, "API_KEY", "") or "")
+        if key:
+            text = text.replace(key, "[key]")
+        text = re.sub(r"(?i)bearer\s+\S+", "Bearer [key]", text)
+        return re.sub(r"\bhf_[A-Za-z0-9]{8,}", "[token]", text).strip()[:200]
+
+    def _record(self, t0, acc, err):
+        """One request into the trace: what it was for (the trace frames), its lane, time, first token, tokens, finish
+        and error. Never its text. Never raises."""
+        tracer = self.tracer
+        if tracer is None:
+            return
+        try:
+            f = self.trace_now()
+            acc = acc if isinstance(acc, dict) else {}
+            usage = acc.get("usage") if isinstance(acc.get("usage"), dict) else {}
+            first = acc.get("t_think") or acc.get("t_answer")
+            kind, attempt = f.get("kind") or "other", int(f.get("try") or 1)
+            rid = tracer.add({"at": t0, "chat_id": f.get("chat_id"), "mid": f.get("mid"), "turn": f.get("turn"),
+                              "run": f.get("run"), "kind": kind, "lane": self.priority(),
+                              "ms": round((time.time() - t0) * 1000),
+                              "ttft_ms": round((first - t0) * 1000) if first else None,
+                              "prompt_tokens": usage.get("prompt_tokens"), "output_tokens": usage.get("completion_tokens"),
+                              "finish": acc.get("finish") or ("error" if err is not None else None), "try": attempt,
+                              "error": self._short_error(err) if err is not None else "",
+                              "extra": {k: f[k] for k in ("by", "test", "tpl") if f.get(k)}})
+            if rid:
+                for fr in self._trace_stack():
+                    fr.made.append((rid, kind, attempt))
+        except Exception:
+            pass
 
     def scheduled(self):
         """The server schedules by priority: vLLM started with --scheduling-policy priority. Only then may a request
@@ -97,7 +198,19 @@ class LLM:
 
     def chat(self, messages, tools=None, kwargs=None, sampling=None, max_tokens=None, on_delta=None, stop=None,
              tool_choice=None, timeout=7200):
-        """Streamed chat completion. Returns {content, reasoning, calls, usage, finish, t_think, t_answer}."""
+        """Streamed chat completion. Returns {content, reasoning, calls, usage, finish, t_think, t_answer}. Every call is
+        recorded in the trace (see trace())."""
+        t0, acc, err = time.time(), None, None
+        try:
+            acc = self._chat(messages, tools, kwargs, sampling, max_tokens, on_delta, stop, tool_choice, timeout)
+            return acc
+        except BaseException as e:
+            err = e
+            raise
+        finally:
+            self._record(t0, acc, err)
+
+    def _chat(self, messages, tools, kwargs, sampling, max_tokens, on_delta, stop, tool_choice, timeout):
         cur = self.servers.current()
         body = {"model": CFG.SERVED_NAME, "messages": messages, "stream": True, "stream_options": {"include_usage": True},
                 **(sampling or {}), "chat_template_kwargs": kwargs or {}}
@@ -207,4 +320,4 @@ class LLM:
                          tool_choice="none" if tools else None, timeout=timeout, stop=stop, on_delta=on_delta)
 
 
-LLM_CLIENT = LLM(SERVERS)
+LLM_CLIENT = LLM(SERVERS, TRACE)

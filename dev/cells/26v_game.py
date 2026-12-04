@@ -183,7 +183,6 @@ class GameMixin:
         self._rarity_tries = {}   # card id -> failed rarity answers (given up after two)
         self._rarity_rev = None
         self._rng = random.Random()  # builder quests and Rebuild (tests seed it)
-        self._gate_tls = threading.local()  # .sink: {gate: count} that takes this thread's gates (the quality test)
         self._qt_lock = threading.Lock()
         self._qt = None           # the running quality test: {"stop": Event, "chat_id"}
         self.prompt.game_hooks.append(self._game_note)
@@ -278,17 +277,10 @@ class GameMixin:
     # ---------- the quality log ----------
 
     def _gate(self, key, n=1):
-        """Count a decision of a quality gate (shown on the page as the quality line). In the quality test's thread
-        the count goes to that test's own tally instead, never to the reader's line."""
-        sink = getattr(getattr(self, "_gate_tls", None), "sink", None)
-        if sink is not None:
-            if n:
-                sink[key] = int(sink.get(key) or 0) + int(n)
-            return
-        try:
-            Reader.gate(self.store, key, n)
-        except Exception:
-            pass  # bookkeeping never stops the game
+        """Count a decision of a quality gate (shown on the page as the quality line), through the gate pipeline
+        (GATES.count). In the quality test's thread the count goes to that test's own tally instead (GATES.sink), never
+        to the reader's line."""
+        GATES.count(key, n, self.store)
 
     def _remember_bad(self, kind, text):
         """Something the reader marked as bad (a quest, a boss answer): meta learn_bad, the last 20."""
@@ -331,6 +323,7 @@ class GameMixin:
         if direction not in ("harder", "easier"):
             raise ValueError(f"Unknown direction: {direction}")
         harder = direction == "harder"
+        SIGNALS.add("too_easy" if harder else "too_hard", "", self.reader(lang)["value"], chat_id, lang)
         self._gain(chat_id, lang, self.ADJUST if harder else -self.ADJUST, "too easy" if harder else "too hard",
                    earned=False, quiet=True)
         label = Lang.LABEL.get(lang, lang)
@@ -803,25 +796,32 @@ class GameMixin:
             return [x for x in got["quests"] if isinstance(x, dict)][:5]
         return [got] if got.get("title") or got.get("goal") else []
 
-    def _quest_pick(self, chat_id, lang, band, cands, scene, names):
+    # the quest pick's gates, per candidate (no model call): not a repeat of a recent quest, about this scene
+    QUEST_GATES = (Gate("quest_similar", "quest", lambda it, ctx: any(ctx["similar"](it["text"], s) for s in ctx["seen"])),
+                   Gate("quest_off_scene", "quest", lambda it, ctx: not ctx["fit"](it["goal"], ctx["scene"], ctx["names"])))
+
+    def _quest_pick(self, chat_id, lang, band, cands, scene, names, counts=None):
         """The best of the model's quests that passes the checks (no model call): a title and a goal, not a repeat of
-        an active, recent, skipped or bad quest, about this scene; its phrases are real ones up to the reader's band
-        (more of them is better). Each rejection is counted. The quest's fields, or None."""
+        an active, recent, skipped or bad quest, about this scene (QUEST_GATES); its phrases are real ones up to the
+        reader's band (more of them is better). Each rejection is counted (into `counts`, {gate: n}, when given: the
+        gate pipeline counts them). The quest's fields, or None."""
         kit = {ch["id"]: ch for ch in GAME_CHUNKS.get(lang, [])}
         rb = Reader.order(band)
         q = self._quests(chat_id)
         seen = [f"{x.get('title', '')} {x.get('goal', '')}" for x in q["active"] + q["done"][-self.RECENT:]
                 + q["recent"][-self.RECENT:] if x.get("kind") != "builder"]
+        gctx = {"seen": seen, "scene": scene, "names": names, "similar": self._similar, "fit": self._scene_fit}
         best, best_score = None, None
         for cand in cands:
             title, goal = self._clean(cand.get("title"), 60), self._clean(cand.get("goal"), 300)
             if not title or not goal:
                 continue
-            if any(self._similar(f"{title} {goal}", s) for s in seen):
-                self._gate("quest_similar")
-                continue
-            if not self._scene_fit(goal, scene, names):
-                self._gate("quest_off_scene")
+            stopped = next((g for g in self.QUEST_GATES if g({"text": f"{title} {goal}", "goal": goal}, gctx)), None)
+            if stopped:
+                if counts is None:
+                    self._gate(stopped.name)
+                else:
+                    counts[stopped.name] = int(counts.get(stopped.name) or 0) + 1
                 continue
             raw = cand.get("hint_chunks") if isinstance(cand.get("hint_chunks"), list) else []
             hints = [h for h in dict.fromkeys(str(x).strip() for x in raw)
@@ -907,20 +907,29 @@ class GameMixin:
         prompt = GAME_QUEST.format(lang=label, band=rd["band"], size=self.QUEST_SIZE.get(rd["band"], "a few sentences"),
                                    scene=scene or "(the story is just starting)", avoid=avoid,
                                    kit="\n".join(f"{ch['id']}: {ch['text']} = {ch['en']}" for ch in kit) or "-")
-        with LLM_CLIENT.lane(lane):
-            got = self._ask_json(c, prompt, 1400, stop, temperature=0.7)
-        if self.dead or stop.is_set():
-            return None
-        cands = self._quest_cands(got)
-        fields = self._quest_pick(chat_id, lang, rd["band"], cands, scene, Reader.names(c["cards"]))
         info = info if isinstance(info, dict) else {}
-        info.update(candidates=len(cands), picked=bool(fields), template=False)
-        if not fields:
+
+        def make(_why, _attempt):
+            with LLM_CLIENT.lane(lane):
+                got = self._ask_json(c, prompt, 1400, stop, temperature=0.7)
+            if self.dead or stop.is_set():
+                raise GateStop()
+            return got
+
+        def pick(got, _ctx):  # the gate: the best candidate that passes QUEST_GATES, their rejections counted
+            cands, counts = self._quest_cands(got), {}
+            fields = self._quest_pick(chat_id, lang, rd["band"], cands, scene, Reader.names(c["cards"]), counts)
+            info.update(candidates=len(cands), picked=bool(fields), template=False)
+            return GateHit(fail=not fields, n=0, out=fields, counts=counts)
+
+        def template(_ctx):
             fields = self._quest_template(chat_id, lang, rd["band"])
-            if not fields:
-                return None
-            info["template"] = True
-            self._gate("quest_template")
+            if fields:
+                info["template"] = True
+            return fields
+        fields, _ = GATES.run("quest", make, [Gate("quest_pick", "quest", pick, counted=False)], fallback=template,
+                              fallback_gate="quest_template", store=self.store, tpl="GAME_QUEST",
+                              trace={"chat_id": chat_id})
         return fields
 
     def _pattern_pick(self, recent=()):
@@ -1004,6 +1013,12 @@ class GameMixin:
             prev = cur
         return prev[-1]
 
+    # The builder judge's gates check the reader's own sentence, not a model output (kind "player"); they are counted
+    # like the model's. A sentence with the pattern is stopped by the first that fires; the typo gate only notes a fix.
+    BUILDER_GATES = (Gate("builder_short", "player", lambda u, ctx: len(u["words"]) < ctx["min"]),
+                     Gate("builder_copy", "player", lambda u, ctx: ctx["copy"](u)))
+    BUILDER_TYPO = Gate("builder_typo_fixed", "player", lambda res, ctx: bool(res.get("hit") and res.get("fixed")))
+
     @classmethod
     def builder_match(cls, text, pat, story=(), inserted=()):
         """The English builder judge for one pattern (no model): the first English sentence of a player message that
@@ -1014,19 +1029,21 @@ class GameMixin:
         ("builder_short", "builder_copy"), "fixed": the hit needed a typo fix}."""
         ex = set(Freq.tokens(en_fix_keywords(pat.get("example") or "")))
         lines = [Freq.tokens(s) for r in story or () for s in cls._story_sents(r)]
+
+        def copied(u):
+            words, ws = u["words"], u["set"]
+            return bool((ex and len(ws & ex) / len(ws | ex) >= cls.BUILDER_COPY) or
+                        any(cls._in_order(words, line) >= cls.BUILDER_STORY * len(words) for line in lines))
+        gctx = {"min": cls.BUILDER_WORDS, "copy": copied}
         gates = []
         for s in cls._builder_units(text, inserted):
             fixed = en_fix_keywords(s)
             if not re.search(pat["re"], fixed, re.I):
                 continue
             words = Freq.tokens(fixed)
-            ws = set(words)
-            if len(words) < cls.BUILDER_WORDS:
-                gates.append("builder_short")
-                continue
-            if (ex and len(ws & ex) / len(ws | ex) >= cls.BUILDER_COPY) or \
-                    any(cls._in_order(words, line) >= cls.BUILDER_STORY * len(words) for line in lines):
-                gates.append("builder_copy")
+            stopped = next((g for g in cls.BUILDER_GATES if g({"words": words, "set": set(words)}, gctx)), None)
+            if stopped:
+                gates.append(stopped.name)
                 continue
             return {"hit": s, "gates": gates, "fixed": not re.search(pat["re"], s, re.I)}
         return {"hit": None, "gates": gates, "fixed": False}
@@ -1063,9 +1080,12 @@ class GameMixin:
                 self._gate(g)
             hit = res["hit"]
             if not hit:
+                if res["gates"]:  # the pattern was there, but every sentence with it was stopped
+                    GATES.tally("player", "failed", self.store)
                 continue
-            if res["fixed"]:
-                self._gate("builder_typo_fixed")
+            if self.BUILDER_TYPO(res, {}):
+                self._gate(self.BUILDER_TYPO.name)
+            GATES.tally("player", "retries" if res["gates"] else "first_try", self.store)
             xp = float(quest.get("xp") or self.QUEST_XP)
             coming = self._fix_coming(chat_id, typed, hit)
             why = f'{quest["title"]}: you built it! "{self._clean(hit, 160)}"'
@@ -1220,25 +1240,38 @@ class GameMixin:
         example = quest.get("example") or ""
         msgs = self._own_english(chat_id)
         sents = [s for _, ss in msgs for s in ss]
+        claimed = lambda ok: SIGNALS.add_many("claim", self._quest_items(quest), int(ok), chat_id, "en")  # noqa: E731
         if not sents:
+            claimed(False)
             return {"used": False, "quote": "", "quests": self.quests(chat_id),
                     "line": f'No English sentence of yours yet. Try one like this: "{example}"'}
         prompt = GAME_CLAIM.format(title=quest.get("title", ""), goal=quest.get("goal", ""), example=example,
                                    sentences="\n".join(f"- {s}" for s in sents[-12:]))
-        with LLM_CLIENT.lane(LLM.ASKED):  # the reader waits for it
-            got = self._ask_json(self._ctx(chat_id), prompt, 200, stop, temperature=0.1)
-        if self.dead or stop.is_set():
+        def make(_why, _attempt):
+            with LLM_CLIENT.lane(LLM.ASKED):  # the reader waits for it
+                got = self._ask_json(self._ctx(chat_id), prompt, 200, stop, temperature=0.1)
+            if self.dead or stop.is_set():
+                raise GateStop()
+            with self.store.lock:
+                claims = self.store.meta_get("learn_claims") or {}
+                if not isinstance(claims, dict) or claims.get("day") != day:
+                    claims = {"day": day, "n": 0}
+                claims["n"] = int(claims.get("n") or 0) + 1
+                self.store.meta_set("learn_claims", claims)
+            return got
+
+        def quoted(got, _ctx):  # the gate: used, and the quote is one of the reader's sentences (_quote_ok)
+            quote = self._clean(got.get("quote"), 300)
+            where = next(((uid, s) for uid, ss in msgs for s in ss if quote and self._quote_ok(quote, s, "en")), None)
+            if got.get("used") is not True or not where:
+                return "not used, or the quote is not one of the reader's sentences"
+            return GateHit(fail=False, out=where)
+        where, rec = GATES.run("claim", make, [Gate("builder_claim_no", "claim", quoted)], store=self.store,
+                               tpl="GAME_CLAIM", trace={"chat_id": chat_id})
+        if rec["cancelled"]:
             return None
-        with self.store.lock:
-            claims = self.store.meta_get("learn_claims") or {}
-            if not isinstance(claims, dict) or claims.get("day") != day:
-                claims = {"day": day, "n": 0}
-            claims["n"] = int(claims.get("n") or 0) + 1
-            self.store.meta_set("learn_claims", claims)
-        quote = self._clean(got.get("quote"), 300)
-        where = next(((uid, s) for uid, ss in msgs for s in ss if quote and self._quote_ok(quote, s, "en")), None)
-        if got.get("used") is not True or not where:
-            self._gate("builder_claim_no")
+        claimed(bool(where))
+        if not where:
             return {"used": False, "quote": "", "quests": self.quests(chat_id),
                     "line": f'Not yet. Try a sentence like this one: "{example}"'}
         uid, sentence = where
@@ -1276,9 +1309,26 @@ class GameMixin:
         return quest
 
     def quest_skip(self, chat_id, qid):
-        """Drop an active quest, no penalty. The next one comes after a few turns. Returns quests()."""
-        self._drop_quest(chat_id, qid, "skip")
+        """Drop an active quest, no penalty. The next one comes after a few turns. Returns quests(). A signal: the
+        quest's items as quest_skip, or quest_giveup when the reader played GIVEUP_TURNS turns or more with it."""
+        quest = self._drop_quest(chat_id, qid, "skip")
+        try:
+            n = (self.store.one("SELECT COUNT(*) AS n FROM messages WHERE chat_id = ? AND role = 'user' AND id > ?",
+                                (chat_id, int(quest.get("turn") or 0))) or {}).get("n") or 0
+        except Exception:
+            n = 0
+        SIGNALS.add_many("quest_giveup" if n >= self.GIVEUP_TURNS else "quest_skip", self._quest_items(quest), 1,
+                         chat_id, quest.get("lang") or "")
         return self.quests(chat_id)
+
+    GIVEUP_TURNS = 2  # a Skip after this many of the reader's turns with the quest is giving it up
+
+    @staticmethod
+    def _quest_items(quest):
+        """A quest's signal items: its pattern (an English builder quest) or its phrases (chunks), else ""."""
+        if quest.get("pattern"):
+            return [f"p:{quest['pattern']}"]
+        return [f"c:{x}" for x in quest.get("hint_chunks") or [] if isinstance(x, str) and x][:10] or [""]
 
     def quest_bad(self, chat_id, qid, stop=None):
         """The reader says a quest is bad (it makes no sense, does not fit): dropped like a skip, remembered (meta
@@ -1286,6 +1336,7 @@ class GameMixin:
         when cancelled}."""
         quest = self._drop_quest(chat_id, qid, "bad")
         self._gate("quest_bad")
+        SIGNALS.add_many("quest_bad", self._quest_items(quest), 1, chat_id, quest.get("lang") or "")
         self._remember_bad("quest", f"{quest.get('title', '')}: {quest.get('goal', '')}")
         if quest.get("kind") == "builder":
             return {"quests": self.quests(chat_id), "quest": self.builder_new(chat_id)}
@@ -1328,18 +1379,25 @@ class GameMixin:
                                    scene=self._last_reply(chat_id, before=uid)[-1200:] or "-",
                                    quests="\n".join(f"- id {x['id']}: {x['goal']} Counts when: {x.get('check') or x['goal']}"
                                                     for x in active))
-        got = self._ask_json(self._ctx(chat_id), prompt, 500, stop, temperature=0.2)
-        if self.dead or stop.is_set():
+        def make(_why, _attempt):
+            got = self._ask_json(self._ctx(chat_id), prompt, 500, stop, temperature=0.2)
+            if self.dead or stop.is_set():
+                raise GateStop()
+            return got
+
+        def quoted(got, ctx):  # the gate: a quest counts only when its quote is in the message (_quote_ok)
+            ids = {x["id"] for x in active}
+            done = [str(i) for i in (got.get("done") or []) if str(i) in ids] if isinstance(got.get("done"), list) else []
+            quotes = got.get("quote") if isinstance(got.get("quote"), dict) else {}
+            ctx["kept"] = [i for i in dict.fromkeys(done) if self._quote_ok(str(quotes.get(i) or ""), typed, lang)]
+            missing = len(dict.fromkeys(done)) - len(ctx["kept"])
+            return GateHit(fail=False, n=missing) if missing else None
+        jctx = {"kept": []}
+        got, rec = GATES.run("judge", make, [Gate("judge_no_quote", "judge", quoted)], ctx=jctx, store=self.store,
+                             tpl="GAME_JUDGE", trace={"chat_id": chat_id, "mid": uid})
+        if rec["cancelled"]:
             return None
-        ids = {x["id"] for x in active}
-        done = [str(i) for i in (got.get("done") or []) if str(i) in ids] if isinstance(got.get("done"), list) else []
-        quotes = got.get("quote") if isinstance(got.get("quote"), dict) else {}
-        kept = []
-        for i in dict.fromkeys(done):
-            if self._quote_ok(str(quotes.get(i) or ""), typed, lang):
-                kept.append(i)
-            else:
-                self._gate("judge_no_quote")
+        kept = jctx["kept"]
         why_raw = got.get("why") if isinstance(got.get("why"), dict) else {}
         why = {i: re.sub(r"\s+", " ", str(why_raw.get(i) or "")).strip()[:200] for i in kept}
         for i in kept:
@@ -1367,6 +1425,7 @@ class GameMixin:
         self._gain(chat_id, quest.get("lang") or self._game_lang(chat_id),
                    float(quest.get("xp") or self.QUEST_XP) if xp is None else float(xp), "quest")
         self._event(chat_id, {"type": "quest_done", "quest": quest, "why": why})
+        SIGNALS.add_many("quest_done", self._quest_items(quest), 1, chat_id, quest.get("lang") or "")
         self._badge(chat_id, "first_quest")
         if stats["quests"] >= 10:
             self._badge(chat_id, "quests_10")
@@ -1479,10 +1538,25 @@ class GameMixin:
             r["checked"] = True
             data["open"][str(rid)] = r
             self.store.meta_set("learn_rebuild", data)
+        if first:
+            SIGNALS.add_many("rebuild", self._rebuild_items(r["answer"], r["lang"]), int(right), chat_id, r["lang"])
         xp = 0.0
         if right and first and self._track_on(chat_id, r["lang"]):
             xp = self._day_gain(chat_id, r["lang"], "rebuild", self.REBUILD_XP)
         return {"right": right, "answer": r["answer"], "xp": xp}
+
+    def _rebuild_items(self, text, lang):
+        """A Rebuild sentence's signal items: the English sentence patterns it uses, or the German phrases (chunks)
+        in it, else ""."""
+        try:
+            if lang == "en":
+                items = [f"p:{x}" for x in self._patterns_used(text, "A0")]
+            else:
+                low = self.norm(text)
+                items = [f"c:{cid}" for cid, rx in self._chunk_patterns(lang) if rx.search(low)]
+        except Exception:
+            items = []
+        return items[:10] or [""]
 
     def talk(self, lang, score, chat_id=None):
         """Talk XP: a shadowing result of 60 or more gives +0.2 to the line's language when play in it counts in this
@@ -1535,23 +1609,31 @@ class GameMixin:
             return False
         return bool(self.store.one("SELECT id FROM vocab WHERE kind = 'word' AND rarity = '' LIMIT 1"))
 
-    def _rarity_merge(self, term, lang, model):
+    # the rarity gate: the frequency list decided instead of the model (counted; it never fails)
+    RARITY_LIST = Gate("rarity_list", "rarity", lambda m, ctx: GateHit(fail=False, n=1) if m["out"] != m["model"] else None)
+
+    def _rarity_merge(self, term, lang, model, counts=None):
         """A card's rarity from the model's word and the frequency list: the model's "epic" (idioms, slang, particles:
         no list knows those) wins; else the list's "common" or "uncommon"; else the model's word; else "rare" when the
-        list is sure the word is beyond the 2000 most common; else "". A list decision is counted (rarity_list)."""
+        list is sure the word is beyond the 2000 most common; else "". A list decision is counted (gate rarity_list;
+        into `counts`, {gate: n}, when given: the gate pipeline counts them)."""
         model = model if model in self.RARITIES else ""
         if model == "epic":
             return model
         listed, sure = Freq.rarity(term, lang)
         out = listed if listed in ("common", "uncommon") else model or ("rare" if sure else "")
-        if out != model:
-            self._gate("rarity_list")
+        hit = self.RARITY_LIST({"out": out, "model": model}, None)
+        if hit:
+            if counts is None:
+                self._gate(self.RARITY_LIST.name, hit.n)
+            else:
+                counts[self.RARITY_LIST.name] = int(counts.get(self.RARITY_LIST.name) or 0) + hit.n
         return out
 
     def fill_rarity(self, stop=None, limit=20):
         """Rarity for old word cards that have none (background, one request for up to `limit` cards of one language:
-        epic needs the model), merged with the frequency list (_rarity_merge). A card that still has none after two
-        tries is given up. Returns how many got one."""
+        epic needs the model), merged with the frequency list (_rarity_merge, a gate of the run). A card that still has
+        none after two tries is given up. Returns how many got one."""
         stop = stop or self.halt
         rows = [r for r in self.store.q("SELECT id, term, lang FROM vocab WHERE kind = 'word' AND rarity = '' "
                                         "ORDER BY id DESC LIMIT 200") if self._rarity_tries.get(r["id"], 0) < 2]
@@ -1559,17 +1641,30 @@ class GameMixin:
             return 0
         lang = rows[0]["lang"] or "de"
         rows = [r for r in rows if (r["lang"] or "de") == lang][:limit]
-        got = self._ask_json(self._ctx(None), GAME_RARITY.format(lang=Lang.LABEL.get(lang, lang), lines="\n".join(
-            f"{k + 1}. {r['term']}" for k, r in enumerate(rows))), 150 + 25 * len(rows), stop, temperature=0.2)
-        if self.dead or stop.is_set():
+
+        def make(_why, _attempt):
+            got = self._ask_json(self._ctx(None), GAME_RARITY.format(lang=Lang.LABEL.get(lang, lang), lines="\n".join(
+                f"{k + 1}. {r['term']}" for k, r in enumerate(rows))), 150 + 25 * len(rows), stop, temperature=0.2)
+            if self.dead or stop.is_set():
+                raise GateStop()
+            return got
+
+        def merge(got, _ctx):  # the gate: each card's word merged with the list; the list's decisions counted
+            raw = got.get("items") if isinstance(got.get("items"), list) else []
+            items = [x for x in raw if isinstance(x, dict)]
+            out, counts = [], {}
+            for k, r in enumerate(rows):
+                it = next((x for x in items if str(x.get("n")) == str(k + 1)), None)
+                if it is None and len(items) == len(rows):
+                    it = items[k]
+                out.append(self._rarity_merge(r["term"], lang, str((it or {}).get("rarity") or "").strip().lower(), counts))
+            return GateHit(fail=False, n=0, out=out, counts=counts)
+        rars, rec = GATES.run("rarity", make, [Gate("rarity_merge", "rarity", merge, counted=False)], store=self.store,
+                              tpl="GAME_RARITY")
+        if rec["cancelled"]:
             return 0
-        items = [x for x in (got.get("items") or []) if isinstance(x, dict)] if isinstance(got.get("items"), list) else []
         n = 0
-        for k, r in enumerate(rows):
-            it = next((x for x in items if str(x.get("n")) == str(k + 1)), None)
-            if it is None and len(items) == len(rows):
-                it = items[k]
-            rar = self._rarity_merge(r["term"], lang, str((it or {}).get("rarity") or "").strip().lower())
+        for r, rar in zip(rows, rars):
             if rar in self.RARITIES:
                 self.store.x("UPDATE vocab SET rarity = ? WHERE id = ? AND rarity = ''", (rar, r["id"]))
                 n += 1
@@ -1784,47 +1879,97 @@ class GameMixin:
             out.append(a if a is not None and 0 <= a < 4 else None)
         return out
 
-    def _boss_verify(self, c, data, lang, stop, names=(), seen=None):
-        """The questions' checks. First without the model (the word-match gate, boss_match): a question whose right
-        option is the one that shares the most words with the message is answered by matching words, and is dropped.
-        Then two requests. With the voicemail but not the key (the blind solve): a question answered otherwise has a
-        wrong key or is unclear, and is dropped. Without the voicemail (the guess check): one answered right anyway is
-        guessable, used only to fill up. The questions to show (up to 3, in their order), or None when cancelled.
-        seen (a dict) gets how many each check took out: "match", "solve", "guess" (guessable)."""
-        seen = seen if isinstance(seen, dict) else {}
-        words = self._match_words(data["text"], names)
-        qs = [q for q in data["questions"] if self._boss_match(q, words, names) != q["answer"]]
-        seen["match"] = len(data["questions"]) - len(qs)
-        self._gate("boss_match", seen["match"])
-        if len(qs) < self.BOSS_SHOW:
-            return qs
-        solved = self._boss_answers(c, GAME_BOSS_SOLVE.format(lang=Lang.LABEL.get(lang, lang), text=data["text"],
-                                                              questions=self._boss_qtext(qs)), len(qs), stop)
-        if solved is None:
-            return None
-        self._gate("boss_wrong_key", sum(1 for q, a in zip(qs, solved) if a is not None and a != q["answer"]))
-        kept = [q for q, a in zip(qs, solved) if a == q["answer"]]
-        seen["solve"] = len(qs) - len(kept)
-        if len(kept) < self.BOSS_SHOW:
-            return kept
-        guessed = self._boss_answers(c, GAME_BOSS_GUESS.format(questions=self._boss_qtext(kept)), len(kept), stop)
-        if guessed is None:
-            return None
-        easy = [a == q["answer"] for q, a in zip(kept, guessed)]
-        seen["guess"] = sum(easy)
-        self._gate("boss_guessable", sum(easy))
-        pick = sorted(range(len(kept)), key=lambda i: easy[i])[:self.BOSS_SHOW]  # stable: the hard ones first
-        return [kept[i] for i in sorted(pick)]
+    # Why a voicemail is written again after the question checks left fewer than BOSS_SHOW (the next try's rules).
+    BOSS_WHY_MATCH = "questions and options in other words than the message, so matching words does not find the answer"
+    BOSS_WHY_SOLVE = "questions the message answers clearly, each with exactly one right option"
+
+    def _boss_gates(self, c, lang, stop, names, trace, ctx):
+        """The boss's gates, in order (Gates.run): the parse (a usable voicemail, not counted), repeated options
+        (boss_options: those questions dropped), the checks that need no model (boss_level, _boss_level), then the
+        question checks. First without the model (the word-match gate, boss_match): a question whose right option is
+        the one that shares the most words with the message is answered by matching words, and is dropped. Then two
+        requests. With the voicemail but not the key (the blind solve, boss_wrong_key): a question answered otherwise
+        has a wrong key or is unclear, and is dropped. Without the voicemail (the guess check, boss_guessable): one
+        answered right anyway is guessable, used only to fill up; up to 3 are kept, in their order. Fewer than
+        BOSS_SHOW left after the match or the solve: the try fails with the rules for the next one. ctx["seen"] (reset
+        by each try) gets how many each question check took out: "match", "solve", "guess" (guessable); `trace` gets
+        the sums once the question checks are over."""
+        en = lang == "en"
+
+        def parse(got, _ctx):
+            data = self._boss_parse(got, "id" if en else "en")
+            return GateHit(fail=not data, n=0, out=data)
+
+        def options(data, _ctx):
+            dropped = data.pop("dropped", 0)
+            trace["options"] += dropped
+            return GateHit(fail=False, n=dropped) if dropped else None
+
+        def level(data, _ctx):
+            why = self._boss_level(data, lang, ctx["step"], names, ctx["structs"])
+            if why:
+                trace["level"] += [w for w in why if w not in trace["level"]]
+            return why
+
+        def over(n):  # the question checks are over: their sums to `trace`; too few left fails the try
+            seen = ctx["seen"]
+            for k in ("match", "solve", "guess"):
+                trace[k] += int(seen.get(k) or 0)
+            if len(ctx["qs"]) >= self.BOSS_SHOW:
+                return GateHit(fail=False, n=n) if n else None
+            return GateHit(([self.BOSS_WHY_MATCH] if seen.get("match") else []) +
+                           ([self.BOSS_WHY_SOLVE] if seen.get("solve") or not seen.get("match") else []), n=n)
+
+        def match(data, _ctx):
+            words = self._match_words(data["text"], names)
+            ctx["qs"] = [q for q in data["questions"] if self._boss_match(q, words, names) != q["answer"]]
+            ctx["seen"]["match"] = n = len(data["questions"]) - len(ctx["qs"])
+            if len(ctx["qs"]) < self.BOSS_SHOW:
+                return over(n)
+            return GateHit(fail=False, n=n) if n else None
+
+        def solve(data, _ctx):
+            qs = ctx["qs"]
+            with LLM_CLIENT.trace(by="solve"):
+                solved = self._boss_answers(c, GAME_BOSS_SOLVE.format(lang=Lang.LABEL.get(lang, lang), text=data["text"],
+                                                                      questions=self._boss_qtext(qs)), len(qs), stop)
+            if solved is None:
+                raise GateStop()
+            wrong = sum(1 for q, a in zip(qs, solved) if a is not None and a != q["answer"])
+            ctx["qs"] = [q for q, a in zip(qs, solved) if a == q["answer"]]
+            ctx["seen"]["solve"] = len(qs) - len(ctx["qs"])
+            if len(ctx["qs"]) < self.BOSS_SHOW:
+                return over(wrong)
+            return GateHit(fail=False, n=wrong) if wrong else None
+
+        def guess(data, _ctx):
+            kept = ctx["qs"]
+            with LLM_CLIENT.trace(by="guess"):
+                guessed = self._boss_answers(c, GAME_BOSS_GUESS.format(questions=self._boss_qtext(kept)), len(kept), stop)
+            if guessed is None:
+                raise GateStop()
+            easy = [a == q["answer"] for q, a in zip(kept, guessed)]
+            ctx["seen"]["guess"] = sum(easy)
+            pick = sorted(range(len(kept)), key=lambda i: easy[i])[:self.BOSS_SHOW]  # stable: the hard ones first
+            ctx["qs"] = [kept[i] for i in sorted(pick)]
+            hit = over(sum(easy))
+            if hit is None or not hit.fail:
+                data["questions"] = ctx["qs"]
+            return hit
+        return [Gate("boss_parse", "boss", parse, counted=False), Gate("boss_options", "boss", options),
+                Gate("boss_level", "boss", level), Gate("boss_match", "boss", match),
+                Gate("boss_wrong_key", "boss", solve), Gate("boss_guessable", "boss", guess)]
 
     def _boss_make(self, sid, c, lang, stop, lane=None, trace=None):
         """A voicemail for the boss of `lang` from story chat `sid`, made and checked but not stored: {"from", "text",
         "tr" (the translation), "tr_lang" ("en", or "id" for an English boss), "en" (not for English), "questions",
         "reply_prompt"}, and for an English boss "reply_pattern" and "reply_example" (the structure its reply asks
-        for). The model writes 5 questions; the voicemail must pass the checks that need no model (_boss_level), then
-        the word-match gate, a blind solve and a guess check (_boss_verify) keep 3 sound questions. Otherwise it is
-        written again with the reasons (two tries at most), then a friendly error (boss_failed). None when cancelled.
-        lane: the requests' priority (LLM.ASKED by default). trace (a dict) gets "tries", "level" (the level check's
-        reasons) and per check how many questions it took out over all tries: "options", "match", "solve", "guess"."""
+        for). The model writes 5 questions; the voicemail must pass the boss's gates (_boss_gates: the checks that
+        need no model, then the word-match gate, a blind solve and a guess check that keep 3 sound questions).
+        Otherwise it is written again with the reasons (two tries at most, Gates.run), then a friendly error
+        (boss_failed). None when cancelled. lane: the requests' priority (LLM.ASKED by default). trace (a dict) gets
+        "tries", "level" (the level check's reasons) and per check how many questions it took out over all tries:
+        "options", "match", "solve", "guess"."""
         trace = trace if isinstance(trace, dict) else {}
         for k in ("tries", "options", "match", "solve", "guess"):
             trace.setdefault(k, 0)
@@ -1842,43 +1987,25 @@ class GameMixin:
                                 size=(self.BOSS_SIZE_EN if en else self.BOSS_SIZE).get(step, "sentences of 3-6 words"),
                                 scene=self._last_reply(sid)[-1200:] or "(the story is just starting)",
                                 tr="id" if en else "en", tr_lang="Indonesian" if en else "English", **extra)
-        data, why = None, []
+        ctx = {"seen": {}, "qs": [], "step": step, "structs": structs}
+
+        def make(why, attempt):
+            prompt = base if attempt == 1 else (base + "\nThe last try did not work. " + (
+                "Keep to this: " + "; ".join(why) + ". " if why else "")
+                + f"Exactly {self.BOSS_ASK} questions, 4 different options each.")
+            trace["tries"] = attempt
+            got = self._ask_json(c, prompt, 2000, stop, temperature=0.7)
+            if self.dead or stop.is_set():
+                raise GateStop()
+            ctx["seen"], ctx["qs"] = {}, []
+            return got
         with LLM_CLIENT.lane(LLM.ASKED if lane is None else lane):
-            for attempt in range(self.BOSS_TRIES):
-                prompt = base if not attempt else (base + "\nThe last try did not work. " + (
-                    "Keep to this: " + "; ".join(why) + ". " if why else "")
-                    + f"Exactly {self.BOSS_ASK} questions, 4 different options each.")
-                trace["tries"] = attempt + 1
-                got = self._ask_json(c, prompt, 2000, stop, temperature=0.7)
-                if self.dead or stop.is_set():
-                    return None
-                data, why = self._boss_parse(got, "id" if en else "en"), []
-                if not data:
-                    continue
-                dropped = data.pop("dropped", 0)
-                trace["options"] += dropped
-                self._gate("boss_options", dropped)
-                why = self._boss_level(data, lang, step, names, structs)
-                if why:
-                    trace["level"] += [w for w in why if w not in trace["level"]]
-                    self._gate("boss_level")
-                    continue
-                seen = {}
-                qs = self._boss_verify(c, data, lang, stop, names, seen)
-                if qs is None:
-                    return None
-                for k in ("match", "solve", "guess"):
-                    trace[k] += int(seen.get(k) or 0)
-                if len(qs) >= self.BOSS_SHOW:
-                    data["questions"] = qs
-                    break
-                why = (["questions and options in other words than the message, so matching words does not find the "
-                        "answer"] if seen.get("match") else []) + \
-                    (["questions the message answers clearly, each with exactly one right option"]
-                     if seen.get("solve") or not seen.get("match") else [])
-            else:
-                self._gate("boss_failed")
-                raise self.Error("The boss could not be made well this time. Try again in a minute.")
+            data, _ = GATES.run("boss", make, self._boss_gates(c, lang, stop, names, trace, ctx), tries=self.BOSS_TRIES,
+                                ctx=ctx, fail_gate="boss_failed", store=self.store,
+                                error=self.Error("The boss could not be made well this time. Try again in a minute."),
+                                tpl="GAME_BOSS+EN" if en else "GAME_BOSS", trace={"chat_id": sid})
+        if data is None:
+            return None
         out = {"from": who, **data}
         pat = self._boss_reply_pattern(sid, step) if en else None
         if pat:
@@ -2046,6 +2173,11 @@ class GameMixin:
                "band_after": self.reader(lang)["band"]}
         if pid:
             res["reply_hit"] = bool(hit)
+        SIGNALS.add_many("boss_answer", [(f"b:{boss_id}", int(x)) for x in right], 1, cid, lang)
+        if pid:
+            SIGNALS.add("boss_reply", f"p:{pid}", int(bool(hit)), cid, lang)
+        elif reply:
+            SIGNALS.add("boss_reply", "", int(bool(fix and fix["ok"])), cid, lang)
         self._boss_done_set(boss_id, {**res, "lang": lang, "questions": qs, "answers": picked, "reply_pts": pts,
                                       "next_before": before["next_band"], "chat_id": cid, "disputed": [],
                                       "at": round(time.time(), 3)})
@@ -2203,17 +2335,17 @@ class GameMixin:
                 time.sleep(0.5)
                 continue
             cancel = AnyEvent(e.bg_cancel, self.halt, *mine)
-            self._gate_tls.sink = sink = {}
             t0 = time.time()
-            try:
-                c = self.prompt.ctx(sid)
-                row = (self._qt_boss if kind == "boss" else self._qt_quest)(sid, c, lang, cancel)
-            except Exception as ex:
-                row = {"kind": kind, "lang": lang, "made": False,
-                       "error": str(ex) if isinstance(ex, self.Error) else f"{type(ex).__name__}: {str(ex)[:200]}"}
-            finally:
-                self._gate_tls.sink = None
-                e.end_bg()
+            # this thread's gate counts go to the test, never to the reader's line; its requests are marked as the test's
+            with GATES.sink() as sink, LLM_CLIENT.trace(chat_id=sid, test=True, turn=None, mid=None):
+                try:
+                    c = self.prompt.ctx(sid)
+                    row = (self._qt_boss if kind == "boss" else self._qt_quest)(sid, c, lang, cancel)
+                except Exception as ex:
+                    row = {"kind": kind, "lang": lang, "made": False,
+                           "error": str(ex) if isinstance(ex, self.Error) else f"{type(ex).__name__}: {str(ex)[:200]}"}
+                finally:
+                    e.end_bg()
             if cancel.is_set():
                 if self.dead or any(x.is_set() for x in mine):
                     return None
