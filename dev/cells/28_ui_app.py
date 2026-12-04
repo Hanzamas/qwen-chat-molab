@@ -125,7 +125,7 @@ function render({ model, el }) {
     // chat the text inserted into the draft (phrase chips, writing help): it goes with the message as not typed
     game: null, coll: null, collF: "all", collN: 120, daily: null, boss: null, bossOpen: false, ins: new Map(),
     // the trace (Debug tab) and the "Why?" view of replies (id -> {open, wait, error, lines, requests, n})
-    trace: null, traceKind: "", traceWait: false, why: new Map() };
+    trace: null, traceKind: "", traceWait: false, why: new Map(), sigWait: 0, sigText: "" };
   const rootActive = () => el.getRootNode().activeElement || document.activeElement;
   const els = new Map();
   const fol = follower(scroll, (on) => { $(".qr-jump").hidden = on; });
@@ -1177,6 +1177,7 @@ function render({ model, el }) {
   function speak(segs, { onSeg, onEnd } = {}) {
     const ss = synth();
     if (!ss) { toast("This browser cannot read aloud.", "warn"); return false; }
+    listenSig(segs);
     const my = ++ttsRun, prev = ttsEnd;
     ttsEnd = onEnd || null;
     if (prev) prev(false);
@@ -1227,6 +1228,67 @@ function render({ model, el }) {
       const t = trOf(q);
       if (t) t.classList.remove("lf-hide");
     });
+  }
+  // ---- learning signals: what the reader looks up and listens to (hover, listen, relisten, shadow) ----
+  // Batched: one command every SIG_MS (or at SIG_MAX), and at once when the page is hidden or left. Data for the
+  // reader's profile only: the notebook checks every one and never gives points for them. Words only, never a line.
+  const SIG_MS = 10000, SIG_MAX = 200, SIG_AGAIN = 30000;
+  const sig = { q: [], t: 0, seen: new Map(), heard: new Map(), tip: null, hover: 0 };
+  const sigWords = (text, n = 20) => [...new Set((String(text ?? "").toLowerCase().match(/[\p{L}\p{N}_]+/gu) || [])
+    .filter((w) => w.length <= 40 && !/^\d+$/.test(w)))].slice(0, n);
+  function signal(kind, lang, item, value = 1) {
+    sig.q.push({ kind, lang, item, value, at: Math.round(Date.now() / 10) / 100, chat: get("chat").id || null });
+    if (sig.q.length >= SIG_MAX) sigFlush();
+    else if (!sig.t) sig.t = setTimeout(() => sigFlush(), SIG_MS);
+  }
+  function sigFlush(now = false) {
+    clearTimeout(sig.t); sig.t = 0;
+    if (!sig.q.length) return;
+    while (sig.q.length) send("signals", { batch: sig.q.splice(0, SIG_MAX) });
+    if (now) { clearTimeout(flushTimer); flush(); }  // the page is going: no timer may run any more
+  }
+  // the same look-up again within SIG_AGAIN counts once
+  function sigOnce(key) {
+    const t = Date.now(), last = sig.seen.get(key);
+    if (last && t - last < SIG_AGAIN) return false;
+    if (sig.seen.size > 500) sig.seen.clear();
+    sig.seen.set(key, t);
+    return true;
+  }
+  // a hard word's meaning (pointer rest, tap, Enter): that word; a German line's meaning (pointer rest, tap): its words,
+  // a weaker signal (0.5)
+  function hoverSig(n) {
+    if (!n || !n.isConnected || !inChat(n)) return;
+    if (n.classList.contains("qr-hard")) {
+      const w = sigWords(n.textContent, 1)[0];
+      if (w && sigOnce("h:" + w)) signal("hover", "en", `w:en:${w}`);
+    } else if (n.classList.contains("qq")) {
+      const t = lineText(n);
+      if (t && sigOnce("l:" + t)) sigWords(t).forEach((w) => signal("hover", "de", `w:de:${w}`, 0.5));
+    }
+  }
+  // a line read aloud, with its words: listen the first time, relisten after (German lines, or one English line)
+  function listenSig(segs) {
+    let n = 0;
+    for (const s of segs) {
+      if (!(s.lang === "de" || (s.lang === "en" && segs.length === 1))) continue;
+      const k = normLine(s.text);
+      if (!k) continue;
+      const times = sig.heard.get(k) || 0;
+      if (sig.heard.size > 2000) sig.heard.clear();
+      sig.heard.set(k, times + 1);
+      for (const w of sigWords(k)) { if (n++ >= 60) return; signal(times ? "relisten" : "listen", s.lang, `w:${s.lang}:${w}`); }
+    }
+  }
+  // a shadowing result: the score (0..1) and each word of the line, said (1) or missed (0)
+  function shadowSig(lang, r) {
+    const words = new Map();
+    for (const o of r.ops || []) {
+      if (o.op === "extra") continue;
+      for (const w of sigWords(o.text, 5)) words.set(w, Math.min(words.has(w) ? words.get(w) : 1, o.op === "same" ? 1 : 0));
+    }
+    signal("shadow", lang, "", Math.max(0, Math.min(1, (Number(r.score) || 0) / 100)));
+    [...words].slice(0, 40).forEach(([w, v]) => signal("shadow", lang, `w:${lang}:${w}`, v));
   }
   function sayLine(q) {
     const text = lineText(q);
@@ -1469,7 +1531,7 @@ function render({ model, el }) {
       if (state.lc && state.lc.q === q) {
         if (state.lc.pinned && !fromKey) closeCard();
         else { state.lc.pinned = true; if (fromKey) focusCard(); }
-      } else openCard(q, true, fromKey);
+      } else { openCard(q, true, fromKey); hoverSig(q); }
       return;
     }
     if (state.learn) send("learn", { text: q.textContent.replace(/^["“„«]|["”“»]$/g, "") });
@@ -1730,6 +1792,7 @@ function render({ model, el }) {
     const out = box.querySelector(".qr-sh-out"), status = box.querySelector(".qr-sh-status");
     if (!said) { status.textContent = "I heard nothing. Try again."; return; }
     const r = compareWords(ref, said);
+    shadowSig(lang, r);
     status.textContent = "";
     out.innerHTML = `<div class="qr-score ${r.score >= 80 ? "ok" : r.score >= 50 ? "mid" : "low"}"><b>${r.score}</b><span>/100</span></div>
       <div class="qr-sh-words" lang="${lang}">${r.ops.map((o) => `<span class="sh-${o.op}">${esc(o.text)}</span>`).join(" ")}</div>
@@ -2481,7 +2544,31 @@ function render({ model, el }) {
     return `<section class="qr-trace"><h4>Trace</h4>
       <div class="qr-help">Every model request: what it was for, how long it took, its tokens, and what the checks caught. Never the text. It stays on this computer.</div>
       <div class="qr-row qr-wrap qr-tr-bar"><label class="qr-tr-kind">Kind <select class="qr-trace-kind">${traceKindOpts()}</select></label><button type="button" class="qr-btn qr-sm" data-act="trace-refresh">Refresh</button><button type="button" class="qr-btn qr-sm" data-act="trace-copy">Copy</button></div>
-      <div class="qr-tr-body">${traceBody()}</div></section>`;
+      <div class="qr-tr-body">${traceBody()}</div></section>
+      <section class="qr-sigs">${signalsHTML()}</section>`;
+  }
+  // the learning signals: how many are kept, per kind, and Copy (JSON lines; shown to select when copying fails)
+  const SIG_NAMES = { hover: "look-ups", listen: "listens", relisten: "listens again", shadow: "shadowing", answer_ms: "answer times",
+    quest_skip: "quests skipped", quest_giveup: "quests given up", quest_bad: "bad quests", too_hard: "too hard", too_easy: "too easy",
+    claim: "I did use it", quest_done: "quests done", correction: "corrections", rebuild: "rebuilds", card: "card grades",
+    boss_answer: "boss answers", boss_reply: "boss replies" };
+  function signalsHTML() {
+    const s = state.trace && !state.trace.error && state.trace.signals && typeof state.trace.signals === "object" ? state.trace.signals : null;
+    const kinds = s && s.kinds && typeof s.kinds === "object" ? Object.entries(s.kinds) : [];
+    const count = !s ? "" : s.total ? `${fmtN(s.total)} kept: ${kinds.map(([k, n]) => `${esc(SIG_NAMES[k] || String(k).replace(/_/g, " "))} ${fmtN(n)}`).join(", ")}.` : "None yet.";
+    return `<h4>Learning signals</h4>
+      <div class="qr-help">What you look up, listen to and get right, word by word, so the game can learn what you know. Only words and scores, never your messages. It stays on this computer.</div>
+      ${count ? `<p class="qr-sig-n">${count}</p>` : ""}
+      <div class="qr-row qr-wrap"><button type="button" class="qr-btn qr-sm" data-act="signals-copy" aria-busy="${!!state.sigWait}">${state.sigWait ? "Getting the signals…" : "Copy signals"}</button></div>
+      ${state.sigText ? `<label class="qr-sig-text">Could not copy here. Select the lines and press Ctrl+C.<textarea readonly rows="6">${esc(state.sigText)}</textarea></label>` : ""}`;
+  }
+  function renderSignals() {
+    if (drawer.hidden || state.tab !== "debug") return;
+    const box = dbody.querySelector(".qr-sigs");
+    if (!box) return;
+    const k = focusKey(rootActive());
+    redraw(box, signalsHTML);
+    refocus(k, box);
   }
   // a new trace: only the part under the bar is drawn again (the filter and the buttons keep focus), the open turns stay
   function renderTrace() {
@@ -2490,6 +2577,7 @@ function render({ model, el }) {
     if (!body || !sel) { keepFocus(renderDrawer); return; }
     const k = focusKey(rootActive());
     redraw(body, traceBody);
+    renderSignals();
     const opts = traceKindOpts();
     if (sel._opts !== opts) { sel.innerHTML = opts; sel._opts = opts; }
     sel.value = state.traceKind || "";
@@ -2626,7 +2714,7 @@ function render({ model, el }) {
     if (!t.classList) return;
     if (t.classList.contains("cz")) { if (e.key === "Enter") { e.preventDefault(); checkCloze(t); } return; }
     if ((e.key === "Enter" || e.key === " ") && t.classList.contains("qq") && inChat(t)) { e.preventDefault(); lineClick(t, true); return; }
-    if ((e.key === "Enter" || e.key === " ") && t.classList.contains("qr-hard")) { e.preventDefault(); tipFix(t); t.classList.toggle("on"); }
+    if ((e.key === "Enter" || e.key === " ") && t.classList.contains("qr-hard")) { e.preventDefault(); tipFix(t); t.classList.toggle("on"); if (t.classList.contains("on")) hoverSig(t); }
   });
   listen("input", (e) => { const t = e.target; if (t.classList && t.classList.contains("cz")) state.cloze.set(t.dataset.k, { v: t.value }); });
   listen("focusin", (e) => { const t = e.target; if (t.matches && t.matches(".qq[data-tr], .qr-hard")) tipFix(t); });
@@ -2645,6 +2733,18 @@ function render({ model, el }) {
     clearTimeout(lcTimer);
     lcTimer = setTimeout(() => { if (q.isConnected) openCard(q, false); }, 280);
   });
+  // a signal when the pointer rests on a hard word or a German line (moving inside it does not start again)
+  listen("pointerover", (e) => {
+    if (!hoverPtr(e) || !e.target.closest) return;
+    const tip = e.target.closest(".qq, .qr-hard");
+    if (tip === sig.tip) return;
+    clearTimeout(sig.hover);
+    sig.tip = tip;
+    if (tip) sig.hover = setTimeout(() => { if (sig.tip === tip) hoverSig(tip); }, 500);
+  });
+  listen("pointerleave", () => { clearTimeout(sig.hover); sig.tip = null; });
+  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") sigFlush(true); }, { signal: ac.signal });
+  window.addEventListener("pagehide", () => sigFlush(true), { signal: ac.signal });
   listen("pointerout", (e) => {
     if (!hoverPtr(e) || !e.target.closest) return;
     const from = e.target.closest(".qq, .qr-lc");
@@ -2837,7 +2937,7 @@ function render({ model, el }) {
     if (state.lc && !e.target.closest(".qr-lc") && q !== state.lc.q) closeCard();
     const hard = e.target.closest(".qr-hard");
     el.querySelectorAll(".qr-hard.on").forEach((h) => { if (h !== hard) h.classList.remove("on"); });
-    if (hard && !btn) { tipFix(hard); hard.classList.toggle("on"); return; }
+    if (hard && !btn) { tipFix(hard); hard.classList.toggle("on"); if (hard.classList.contains("on")) hoverSig(hard); return; }
     if (!btn && chatRow) { send("select", { chat_id: Number(chatRow.dataset.chat) }); el.classList.remove("side-open"); return; }
     if (e.target.closest("input.cz, .cz-ans")) return;
     if (!btn && q && inChat(q)) { lineClick(q, false); return; }
@@ -2918,6 +3018,9 @@ function render({ model, el }) {
         break; }
       case "why": { const it = hist.items.find((x) => x.kind === "bot" && x.id === id); if (it) toggleWhy(it); break; }
       case "trace-refresh": askTrace(); break;
+      case "signals-copy":  // once at a time; again after 30 s when the answer got lost
+        if (state.sigWait && Date.now() - state.sigWait < 30000) break;
+        state.sigText = ""; state.sigWait = Date.now(); ask("signals_dump", "signals_dump"); renderSignals(); break;
       case "trace-copy": { const t = state.trace;
         if (!t || t.error) { toast("Nothing to copy yet.", "warn"); break; }
         copyText(JSON.stringify({ kind: t.kind || "", summary: t.summary || {}, by_kind: t.by_kind || {}, turns: t.turns || [], other: t.other || [] }, null, 1))
@@ -3236,6 +3339,18 @@ function render({ model, el }) {
       state.traceWait = false;
       state.trace = d && typeof d === "object" && !Array.isArray(d) ? d : { error: "No trace came back. Try again." };
       renderTrace();
+      return;
+    }
+    if (a.kind === "signals_dump") {
+      state.sigWait = 0;
+      const text = failed ? "" : String((d && d.text) || "");
+      if (failed) toast(String(d.error), "warn");
+      else if (!text) toast("No signals yet.");
+      else {
+        const n = Number(d.n) || text.split("\n").filter(Boolean).length;
+        copyText(text).then((ok) => { if (ok) toast(`Signals copied (${fmtN(n)} lines, JSON).`); else { state.sigText = text; renderSignals(); } });
+      }
+      renderSignals();
       return;
     }
     if (a.kind === "trace_why") {
@@ -3673,6 +3788,7 @@ function render({ model, el }) {
   onChat(); renderBusy(); renderLive(); renderPanels(); renderBackup(); renderStatusLine(); renderXfer();
   replayKept(); syncConn();
   const cleanup = () => {
+    sigFlush(true); clearTimeout(sig.hover);  // the signals not sent yet go now
     for (const [ev, fn] of Object.entries(handlers)) model.off(ev, fn);
     model.off("change:ack", onAck);
     clearInterval(timer); themeObs.disconnect(); ac.abort(); ro1.disconnect(); ro2.disconnect();

@@ -526,6 +526,10 @@ UI_CSS = r"""
 .qr-tr-turn > summary { cursor:pointer; list-style:none; display:flex; align-items:center; gap:6px; padding:3px 0; overflow-wrap:anywhere; }
 .qr-tr-turn > summary::-webkit-details-marker { display:none; }
 .qr-tr-caught { color:var(--warn); }
+.qr-sigs { margin-top:14px; font-size:13px; }
+.qr-sig-n { margin:4px 0; overflow-wrap:anywhere; }
+.qr-sig-text { display:flex; flex-direction:column; gap:4px; margin-top:6px; color:var(--muted); font-size:12.5px; }
+.qr-sig-text textarea { width:100%; box-sizing:border-box; font-size:11.5px; font-family:var(--mono, monospace); }
 .qr-qt { margin-top:10px; padding-top:8px; border-top:1px solid var(--line); }
 .qr-qt-ctl { gap:8px; align-items:center; margin:6px 0; }
 .qr-qt-prog { font-weight:600; }

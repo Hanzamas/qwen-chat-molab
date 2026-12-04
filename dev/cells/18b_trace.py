@@ -278,3 +278,162 @@ class TraceLog:
 
 
 TRACE = TraceLog(STORE)
+
+
+class SignalLog:
+    """Learning signals: data for the reader's profile (Phase 2), recorded from day one. One row per thing the reader
+    did: {at, chat_id, lang, kind, item, value}. Items: "w:<lang>:<word>" (a word, lowercase), "p:<pattern id>",
+    "g:<lang>:<grammar type>", "c:<chunk id>", "m:<message id>" (answer_ms: the reader's message), "b:<boss id>" (a
+    boss's questions), "v:<card id>" (a card that is no single word), or "" (the language as a whole). Never a message
+    or a sentence: only items and values. The last KEEP rows stay (pruned on write). Writes go through the trace's queue
+    (StoreQueue): they never wait, and a failure is ignored. Nothing here is ever trusted for XP."""
+
+    KINDS = ("hover", "listen", "relisten", "shadow", "answer_ms", "quest_skip", "quest_giveup", "quest_bad", "too_hard",
+             "too_easy", "claim", "quest_done", "correction", "rebuild", "card", "boss_answer", "boss_reply")
+    PAGE_KINDS = ("hover", "listen", "relisten", "shadow")  # the page's own (c_signals); values 0..1
+    KEEP, PRUNE_EVERY = 20000, 200
+    BATCH_MAX = 200    # page signals per command at most
+    WORDS_MAX = 40     # word items of one text at most
+    ITEM = re.compile(r"w:[a-z]{2}:\w{1,40}|p:[\w.-]{1,60}|g:[a-z]{2}:[\w-]{1,40}|c:[\w.-]{1,60}|m:\d{1,12}"
+                      r"|b:[\w-]{1,40}|v:\d{1,12}|")
+
+    def __init__(self, store, writer=None):
+        self.store = store
+        self.writer = writer or StoreQueue(store)
+        self._n = 0
+        self._lock = threading.Lock()
+
+    @classmethod
+    def item(cls, item):
+        """The item as stored ("w:" and "g:" items lowercase), or None when it is no item."""
+        item = str(item if item is not None else "").strip()
+        if item[:2] in ("w:", "g:"):
+            item = item.lower()
+            if item[:2] == "w:" and item[5:].isdigit():
+                return None
+        return item if cls.ITEM.fullmatch(item) else None
+
+    @classmethod
+    def words(cls, lang, text, n=None):
+        """The word items of a text ("w:<lang>:<word>", each once, in order; at most n, WORDS_MAX by default)."""
+        out, n = [], n or cls.WORDS_MAX
+        if not re.fullmatch(r"[a-z]{2}", str(lang or "")):
+            return out
+        for w in TXT.words(text):
+            it = cls.item(f"w:{lang}:{w}")
+            if it and it not in out:
+                out.append(it)
+                if len(out) >= n:
+                    break
+        return out
+
+    def _row(self, kind, item, value, chat_id, lang, at=None):
+        """One row, validated: (at, chat_id, lang, kind, item, value), or None."""
+        if kind not in self.KINDS:
+            return None
+        item = self.item(item)
+        if item is None:
+            return None
+        try:
+            value = float(1.0 if value is None else value)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(value):
+            return None
+        lang = str(lang or "").strip().lower()
+        lang = lang if re.fullmatch(r"[a-z]{2}", lang) else ""
+        try:
+            chat_id = None if chat_id is None or isinstance(chat_id, bool) else int(chat_id)
+        except (TypeError, ValueError):
+            chat_id = None
+        now = time.time()
+        try:
+            at = float(at) if at is not None else now
+        except (TypeError, ValueError):
+            at = now
+        if not (now - 86400 <= at <= now + 60):  # a page clock far off: the time it arrived
+            at = now
+        return (round(at, 3), chat_id, lang, kind, item, max(-1e12, min(1e12, value)))
+
+    def _put(self, rows):
+        rows = [r for r in rows if r]
+        if not rows:
+            return 0
+        with self._lock:
+            before = self._n
+            self._n += len(rows)
+            every = max(1, int(self.PRUNE_EVERY))
+            prune = before // every != self._n // every
+        keep = max(1, int(self.KEEP))
+
+        def op(conn):
+            conn.executemany("INSERT INTO signals (at, chat_id, lang, kind, item, value) VALUES (?, ?, ?, ?, ?, ?)", rows)
+            if prune:
+                conn.execute("DELETE FROM signals WHERE id <= (SELECT id FROM signals ORDER BY id DESC LIMIT 1 OFFSET ?)",
+                             (keep,))
+        return len(rows) if self.writer.put(op) else 0
+
+    def add(self, kind, item="", value=1.0, chat_id=None, lang=""):
+        """Record one signal. True when it was queued. Never raises."""
+        try:
+            return self._put([self._row(kind, item, value, chat_id, lang)]) == 1
+        except Exception:
+            return False
+
+    def add_many(self, kind, items, value=1.0, chat_id=None, lang=""):
+        """Record one signal per item (the same value), or per (item, value) pair. How many were queued. Never raises."""
+        try:
+            rows = []
+            for x in list(items or ())[:self.BATCH_MAX]:
+                it, v = x if isinstance(x, (tuple, list)) else (x, value)
+                rows.append(self._row(kind, it, v, chat_id, lang))
+            return self._put(rows)
+        except Exception:
+            return 0
+
+    def page(self, batch, chat_id=None):
+        """The page's signals (the widget command signals): a list of {kind (PAGE_KINDS), item, lang, value (0..1),
+        at, chat}. Only the first BATCH_MAX count; anything malformed is skipped. How many were stored. A batch that is
+        no list is an error."""
+        if not isinstance(batch, list):
+            raise ValueError("signals: the batch must be a list")
+        rows = []
+        for x in batch[:self.BATCH_MAX]:
+            if not isinstance(x, dict) or x.get("kind") not in self.PAGE_KINDS:
+                continue
+            try:
+                value = min(1.0, max(0.0, float(1.0 if x.get("value") is None else x.get("value"))))
+            except (TypeError, ValueError):
+                continue
+            cid = x.get("chat")
+            rows.append(self._row(x["kind"], str(x.get("item") or "")[:80], value,
+                                  cid if isinstance(cid, int) and not isinstance(cid, bool) else chat_id,
+                                  str(x.get("lang") or "")[:5], x.get("at")))
+        try:
+            return self._put(rows)
+        except Exception:
+            return 0
+
+    def flush(self, timeout=5.0):
+        return self.writer.flush(timeout)
+
+    def rows(self, where="1", args=(), limit=None):
+        """Rows, oldest first: {"id", "at", "chat_id", "lang", "kind", "item", "value"}."""
+        sql = f"SELECT * FROM signals WHERE {where} ORDER BY id" + (f" LIMIT {int(limit)}" if limit else "")
+        return self.store.q(sql, args)
+
+    def counts(self):
+        """{"total", "kinds": {kind: rows}} (after the queued writes, waiting a second at most)."""
+        self.flush(1.0)
+        kinds = {r["kind"]: r["n"] for r in self.store.q("SELECT kind, COUNT(*) AS n FROM signals GROUP BY kind "
+                                                         "ORDER BY kind")}
+        return {"total": sum(kinds.values()), "kinds": kinds}
+
+    def dump(self):
+        """Every row kept as JSON lines, oldest first ({at, chat_id, lang, kind, item, value})."""
+        self.flush(2.0)
+        return "".join(json.dumps({k: r[k] for k in ("at", "chat_id", "lang", "kind", "item", "value")},
+                                  ensure_ascii=False) + "\n" for r in self.rows())
+
+
+SIGNALS = SignalLog(STORE, TRACE.writer)

@@ -605,7 +605,8 @@ class ChatApp:
                "rebuild_next": ("rebuild", {"lang": "lang"}), "rebuild_check": ("rebuild_result", {"id": "id"}),
                "quality_test": ("quality_test", {"rounds": "rounds"}), "quality_test_stop": ("quality_test", {}),
                # the trace (Debug tab, "Why?")
-               "trace": ("trace", {"kind": "kind"}), "trace_why": ("trace_why", {"mid": "mid"})}
+               "trace": ("trace", {"kind": "kind"}), "trace_why": ("trace_why", {"mid": "mid"}),
+               "signals": ("signals", {}), "signals_dump": ("signals_dump", {})}
 
     def _answer_failure(self, action, payload, error, req=None):
         """A command the page waits on failed before it could answer (bad or missing fields): answer with the error."""
@@ -860,7 +861,7 @@ class ChatApp:
         req, cid = self._req, self._cur()
         try:
             data = TRACE.view(kind or None, max(1, min(int(turns or 20), 100)))
-            data.update(by_kind=GATES.by_kind(), kind=kind or None)
+            data.update(by_kind=GATES.by_kind(), kind=kind or None, signals=SIGNALS.counts())
         except Exception as e:
             data = {"error": f"The trace could not be read ({type(e).__name__}).", "kind": kind or None}
         self._aux("trace", data, req, cid)
@@ -876,6 +877,27 @@ class ChatApp:
         except Exception as e:
             data = {"error": f"The trace could not be read ({type(e).__name__}).", "mid": mid}
         self._aux("trace_why", data, req, cid)
+
+    def c_signals(self, batch=None):
+        """The page's learning signals (hover, listen, relisten, shadow), batched: validated and stored (SignalLog.page:
+        known kinds, items checked and capped, at most 200 a batch). Answers aux signals {stored}, or {error}. Signals
+        are data for the reader's profile: never trusted for XP."""
+        req, cid = self._req, self._cur()
+        try:
+            data = {"stored": SIGNALS.page(batch, cid)}
+        except ValueError as e:  # a malformed batch: answered, no toast (the reader did nothing wrong)
+            data = {"error": str(e)}
+        self._aux("signals", data, req, cid)
+
+    def c_signals_dump(self):
+        """Every signal kept, as JSON lines (the Debug tab's Copy signals): aux signals_dump {text, n}, or {error}."""
+        req, cid = self._req, self._cur()
+        try:
+            text = SIGNALS.dump()
+            data = {"text": text, "n": text.count("\n")}
+        except Exception as e:
+            data = {"error": f"The signals could not be read ({type(e).__name__})."}
+        self._aux("signals_dump", data, req, cid)
 
     def c_prompt_view(self):
         self._aux("prompt", self.engine.prompt_view(self._cur()), self._req, self._cur())

@@ -139,6 +139,7 @@ class Engine(EngineView):
         self.dead = False
         self.importing = False
         self.player_hooks = []  # fn(chat_id, message_id, typed text) after each player message in a story
+        self._reply_end = {}    # story chat id -> when its last reply was written (the answer_ms signal)
         # Re-running a cell makes a new Engine; the old one's idle loop and hooks must not keep working on the
         # same database next to it. The registry lives in sys.modules, which survives cell re-runs.
         reg = sys.modules.setdefault("_qchat_runtime", SimpleNamespace(engines=[]))
@@ -428,6 +429,9 @@ class Engine(EngineView):
         if parsed["kind"] == "ooc" and m and (self.store.chat(chat_id) or {}).get("kind") in ("rp", "group"):
             return self.slash(chat_id, "studio", m.group(1).strip())
         ins = [re.sub(r"\s+", " ", str(x)).strip()[:500] for x in (inserted or []) if isinstance(x, str) and x.strip()][:20]
+        end = self._reply_end.pop(chat_id, None)  # the reader answers the last reply: how long they took (a signal)
+        if end is not None and parsed["kind"] != "ooc":
+            parsed["answer_ms"] = max(0, round((time.time() - end) * 1000))
         return self.run(self._send, chat_id, parsed, files or [], ins, queue_text=text)
 
     def slash(self, chat_id, cmd, arg):
@@ -470,6 +474,8 @@ class Engine(EngineView):
         if mention and chat["kind"] == "group":
             self.store.chat_settings(chat_id, speaker=mention.group(1))
         uid = self.store.add_message(chat_id, chat["head_id"], "user", full, meta=meta, ooc=parsed["kind"] == "ooc", media=media)
+        if parsed.get("answer_ms") is not None and chat["kind"] in ("rp", "group"):
+            self._signal(lambda: SIGNALS.add("answer_ms", f"m:{uid}", parsed["answer_ms"], chat_id, TXT.lang_of(text)))
         self.emit("history", chat_id)
         extra = []
         if chat["kind"] in ("rp", "group") and parsed["kind"] != "ooc":
@@ -534,6 +540,8 @@ class Engine(EngineView):
         nested = bool(cur.get("turn")) and cur.get("chat_id") == chat_id
         turn = cur["turn"] if nested else "t" + secrets.token_hex(5)
         attempt = int(cur.get("try") or 1) + 1 if nested else 1
+        if not nested:
+            self._reply_end.pop(chat_id, None)  # a new reply is on its way: the reader no longer answers the last one
         if not hasattr(self.llm, "trace"):
             return self._turn_body(chat_id, *args, **kw)
         with self.llm.trace(kind=None, chat_id=chat_id, mid=None, turn=turn, try_=attempt, run=None, by=None):
@@ -847,6 +855,8 @@ class Engine(EngineView):
                 meta["focus"] = focus  # a strict-mode rewrite of this turn keeps the @Name it centred on
             self.store.update_message(final_id, meta=meta)
         self._trace_turn(mid=final_id)
+        if not error and c["kind"] in ("rp", "group"):
+            self._reply_end[chat_id] = time.time()
         if not error and not self.stop.is_set() and c["kind"] in ("rp", "group") and not turn["ooc"]:
             try:
                 self._after_turn(chat_id, final_id, c, used_info)
@@ -2296,7 +2306,22 @@ class Engine(EngineView):
                 interval = 1.0 if reps == 1 else 3.0 if reps == 2 else v["interval"] * ease
             self.store.x("UPDATE vocab SET ease = ?, interval = ?, reps = ?, due = ? WHERE id = ?",
                          (ease, interval, reps, now + interval * 86400 + (600 if grade == 0 else 0), vid))
+        self._signal(lambda: self._card_signal(v, grade))
         return True
+
+    def _card_signal(self, v, grade):
+        """A card review as a signal: a word card by its word, any other card by its id."""
+        lang, words = str(v.get("lang") or ""), TXT.words(v.get("term") or "")
+        one = v.get("kind") == "word" and len(words) == 1 and SignalLog.item(f"w:{lang}:{words[0]}")
+        SIGNALS.add("card", one or f"v:{v['id']}", grade, self.active_chat or None, lang)
+
+    @staticmethod
+    def _signal(fn):
+        """Record a learning signal; whatever goes wrong there never reaches the turn."""
+        try:
+            fn()
+        except Exception:
+            pass
 
     def recall_test(self, chat_id, n=5):
         self.run(self._recall_test, chat_id, n)

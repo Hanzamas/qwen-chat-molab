@@ -323,6 +323,7 @@ class GameMixin:
         if direction not in ("harder", "easier"):
             raise ValueError(f"Unknown direction: {direction}")
         harder = direction == "harder"
+        SIGNALS.add("too_easy" if harder else "too_hard", "", self.reader(lang)["value"], chat_id, lang)
         self._gain(chat_id, lang, self.ADJUST if harder else -self.ADJUST, "too easy" if harder else "too hard",
                    earned=False, quiet=True)
         label = Lang.LABEL.get(lang, lang)
@@ -1239,7 +1240,9 @@ class GameMixin:
         example = quest.get("example") or ""
         msgs = self._own_english(chat_id)
         sents = [s for _, ss in msgs for s in ss]
+        claimed = lambda ok: SIGNALS.add_many("claim", self._quest_items(quest), int(ok), chat_id, "en")  # noqa: E731
         if not sents:
+            claimed(False)
             return {"used": False, "quote": "", "quests": self.quests(chat_id),
                     "line": f'No English sentence of yours yet. Try one like this: "{example}"'}
         prompt = GAME_CLAIM.format(title=quest.get("title", ""), goal=quest.get("goal", ""), example=example,
@@ -1267,6 +1270,7 @@ class GameMixin:
                                tpl="GAME_CLAIM", trace={"chat_id": chat_id})
         if rec["cancelled"]:
             return None
+        claimed(bool(where))
         if not where:
             return {"used": False, "quote": "", "quests": self.quests(chat_id),
                     "line": f'Not yet. Try a sentence like this one: "{example}"'}
@@ -1305,9 +1309,26 @@ class GameMixin:
         return quest
 
     def quest_skip(self, chat_id, qid):
-        """Drop an active quest, no penalty. The next one comes after a few turns. Returns quests()."""
-        self._drop_quest(chat_id, qid, "skip")
+        """Drop an active quest, no penalty. The next one comes after a few turns. Returns quests(). A signal: the
+        quest's items as quest_skip, or quest_giveup when the reader played GIVEUP_TURNS turns or more with it."""
+        quest = self._drop_quest(chat_id, qid, "skip")
+        try:
+            n = (self.store.one("SELECT COUNT(*) AS n FROM messages WHERE chat_id = ? AND role = 'user' AND id > ?",
+                                (chat_id, int(quest.get("turn") or 0))) or {}).get("n") or 0
+        except Exception:
+            n = 0
+        SIGNALS.add_many("quest_giveup" if n >= self.GIVEUP_TURNS else "quest_skip", self._quest_items(quest), 1,
+                         chat_id, quest.get("lang") or "")
         return self.quests(chat_id)
+
+    GIVEUP_TURNS = 2  # a Skip after this many of the reader's turns with the quest is giving it up
+
+    @staticmethod
+    def _quest_items(quest):
+        """A quest's signal items: its pattern (an English builder quest) or its phrases (chunks), else ""."""
+        if quest.get("pattern"):
+            return [f"p:{quest['pattern']}"]
+        return [f"c:{x}" for x in quest.get("hint_chunks") or [] if isinstance(x, str) and x][:10] or [""]
 
     def quest_bad(self, chat_id, qid, stop=None):
         """The reader says a quest is bad (it makes no sense, does not fit): dropped like a skip, remembered (meta
@@ -1315,6 +1336,7 @@ class GameMixin:
         when cancelled}."""
         quest = self._drop_quest(chat_id, qid, "bad")
         self._gate("quest_bad")
+        SIGNALS.add_many("quest_bad", self._quest_items(quest), 1, chat_id, quest.get("lang") or "")
         self._remember_bad("quest", f"{quest.get('title', '')}: {quest.get('goal', '')}")
         if quest.get("kind") == "builder":
             return {"quests": self.quests(chat_id), "quest": self.builder_new(chat_id)}
@@ -1403,6 +1425,7 @@ class GameMixin:
         self._gain(chat_id, quest.get("lang") or self._game_lang(chat_id),
                    float(quest.get("xp") or self.QUEST_XP) if xp is None else float(xp), "quest")
         self._event(chat_id, {"type": "quest_done", "quest": quest, "why": why})
+        SIGNALS.add_many("quest_done", self._quest_items(quest), 1, chat_id, quest.get("lang") or "")
         self._badge(chat_id, "first_quest")
         if stats["quests"] >= 10:
             self._badge(chat_id, "quests_10")
@@ -1515,10 +1538,25 @@ class GameMixin:
             r["checked"] = True
             data["open"][str(rid)] = r
             self.store.meta_set("learn_rebuild", data)
+        if first:
+            SIGNALS.add_many("rebuild", self._rebuild_items(r["answer"], r["lang"]), int(right), chat_id, r["lang"])
         xp = 0.0
         if right and first and self._track_on(chat_id, r["lang"]):
             xp = self._day_gain(chat_id, r["lang"], "rebuild", self.REBUILD_XP)
         return {"right": right, "answer": r["answer"], "xp": xp}
+
+    def _rebuild_items(self, text, lang):
+        """A Rebuild sentence's signal items: the English sentence patterns it uses, or the German phrases (chunks)
+        in it, else ""."""
+        try:
+            if lang == "en":
+                items = [f"p:{x}" for x in self._patterns_used(text, "A0")]
+            else:
+                low = self.norm(text)
+                items = [f"c:{cid}" for cid, rx in self._chunk_patterns(lang) if rx.search(low)]
+        except Exception:
+            items = []
+        return items[:10] or [""]
 
     def talk(self, lang, score, chat_id=None):
         """Talk XP: a shadowing result of 60 or more gives +0.2 to the line's language when play in it counts in this
@@ -2135,6 +2173,11 @@ class GameMixin:
                "band_after": self.reader(lang)["band"]}
         if pid:
             res["reply_hit"] = bool(hit)
+        SIGNALS.add_many("boss_answer", [(f"b:{boss_id}", int(x)) for x in right], 1, cid, lang)
+        if pid:
+            SIGNALS.add("boss_reply", f"p:{pid}", int(bool(hit)), cid, lang)
+        elif reply:
+            SIGNALS.add("boss_reply", "", int(bool(fix and fix["ok"])), cid, lang)
         self._boss_done_set(boss_id, {**res, "lang": lang, "questions": qs, "answers": picked, "reply_pts": pts,
                                       "next_before": before["next_band"], "chat_id": cid, "disputed": [],
                                       "at": round(time.time(), 3)})

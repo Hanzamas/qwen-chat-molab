@@ -513,6 +513,7 @@ class Learner(GameMixin):
                 return None  # deleted, or the id is another message now (a database was loaded)
             meta = {k: v for k, v in (m.get("meta") or {}).items() if k != "correction_error"}
             self.store.update_message(uid, meta={**meta, "correction": data})
+        self._correction_signals(chat_id, lang, langs, data, (m.get("meta") or {}).get("inserted") or [])
         self.skill_add(lang, "write", 2 if data["ok"] else 1, chat_id)
         if not data["ok"]:
             self.engine.vocab_add(original[:500], data["corrected"], "; ".join(data["why"]), data["natural"], lang, "mistake")
@@ -532,6 +533,34 @@ class Learner(GameMixin):
             pass
         self.engine.emit("history", chat_id)
         return data
+
+    def _correction_signals(self, chat_id, lang, langs, data, inserted=()):
+        """A correction as signals. The words of the reader's own sentences in each language of the message
+        (lang_sentences: inserted text and translations out): 1 for a word the fix kept, 0 for one it changed (at most
+        SignalLog.WORDS_MAX a language). And per language (item ""): 1 when the message was right, or when only another
+        language's words changed; else 0. Never raises."""
+        try:
+            ok = bool(data.get("ok"))
+            kept, per = {}, {}
+            for w in TXT.words(data.get("corrected") or ""):
+                kept[w] = kept.get(w, 0) + 1
+            for code in dict.fromkeys([lang] + list(langs or [])):
+                words = per[code] = {}
+                for s in self.lang_sentences(data.get("original") or "", code, inserted):
+                    for w in TXT.words(s):
+                        it = SignalLog.item(f"w:{code}:{w}")
+                        if not it:
+                            continue
+                        good = bool(ok or kept.get(w))
+                        if kept.get(w):
+                            kept[w] -= 1
+                        words[it] = min(words.get(it, 1), int(good))
+            changed = {code for code, words in per.items() if 0 in words.values()}
+            for code, words in per.items():
+                SIGNALS.add("correction", "", int(ok or bool(changed and code not in changed)), chat_id, code)
+                SIGNALS.add_many("correction", list(words.items())[:SignalLog.WORDS_MAX], 1, chat_id, code)
+        except Exception:
+            pass
 
     def _correct_prompt(self, chat_id, lang, langs, text, c):
         names = " and ".join(Lang.LABEL.get(x, x) for x in langs)
@@ -966,5 +995,5 @@ class Learner(GameMixin):
                     dropped += 1
                     continue
                 out.append({"word": w, "id": mean})
-        Reader.gate(self.store, "hard_word_dropped", dropped)
+        GATES.count("hard_word_dropped", dropped, self.store)  # counted like every gate (the pipeline)
         return out[:8]

@@ -219,6 +219,12 @@ CREATE TABLE IF NOT EXISTS trace (
 CREATE INDEX IF NOT EXISTS trace_rid ON trace (rid);
 CREATE INDEX IF NOT EXISTS trace_mid ON trace (mid);
 CREATE INDEX IF NOT EXISTS trace_turn ON trace (turn);
+CREATE TABLE IF NOT EXISTS signals (
+    id INTEGER PRIMARY KEY, at REAL NOT NULL, chat_id INTEGER, lang TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL,
+    item TEXT NOT NULL DEFAULT '', value REAL NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS signals_kind_item ON signals (kind, item);
+CREATE INDEX IF NOT EXISTS signals_item ON signals (item);
 """
 
 
