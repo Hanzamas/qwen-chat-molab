@@ -23,8 +23,10 @@ PRECISION, RECALL = 0.98, 0.95  # the floors the test asserts are lower (0.95, 0
 
 
 def load():
-    ns = {"__name__": "eval_patterns"}
-    for name in ("01_imports.py", "12_text.py", "12c_freq_data.py", "12c_freq.py", "12d_kit.py", "26v_game.py"):
+    # the gate cell defines Gate (the game cell's class attributes use it); its store, model and trace stay None here
+    ns = {"__name__": "eval_patterns", "STORE": None, "LLM_CLIENT": None, "TRACE": None, "BANDIT": None}
+    for name in ("01_imports.py", "12_text.py", "12c_freq_data.py", "12c_freq.py", "12d_kit.py", "19b_gates.py",
+                 "26v_game.py"):
         exec(compile((CELLS / name).read_text(encoding="utf-8"), name, "exec"), ns)
     return ns
 

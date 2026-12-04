@@ -494,3 +494,30 @@ def test_widget_bench_answers_reports_progress_and_copies(app, engine, nb, fake,
     app._run_command({"action": "tuning_reset", "req": 48})
     tun = _for(auxes, "game", 48)["data"]["tuning"]
     assert tun["knobs"] == [] and tun["log"][0]["why"] == "reset"
+
+
+# ---------- pattern suggestions (dev/suggest_patterns.py): proposals only ----------
+
+def test_suggest_patterns_proposes_and_tests_but_changes_nothing():
+    import hashlib
+    import sys
+    from pathlib import Path
+    root = Path(__file__).resolve().parent.parent
+    sys.path.insert(0, str(root / "dev"))
+    import suggest_patterns as sp
+    kit = root / "dev" / "cells" / "12d_kit.py"
+    before = hashlib.sha256(kit.read_bytes()).hexdigest()
+    misses = sp.read_misses(['{"pattern": "en_no_matter", "sentence": "No matter of the rain, we will go to the beach."}\n',
+                             "not json\n", '{"pattern": "because", "sentence": "I stayed home cause it was raining."}\n',
+                             '{"sentence": "no pattern"}\n'])
+    assert [m["pattern"] for m in misses] == ["en_no_matter", "en_because"]
+    res = sp.suggest(misses)
+    nm = res["en_no_matter"]
+    assert nm["now"] == [] and nm["proposals"] and nm["proposals"][0]["safe"]
+    best = nm["proposals"][0]
+    assert best["caught"] == [misses[0]["sentence"]] and best["regex"].endswith(f"|(?:{best['addition']})")
+    assert best["tuning"]["precision"] >= 0.98 and best["held_out"]["precision"] >= 0.98
+    assert all(not p["safe"] for p in nm["proposals"] if p["tuning"]["precision"] < 0.98)  # a wide one is never safe
+    assert res["en_because"]["now"] == [misses[1]["sentence"]] and res["en_because"]["proposals"] == []
+    assert "Nothing was changed" in sp.report(res)
+    assert hashlib.sha256(kit.read_bytes()).hexdigest() == before  # a human applies a proposal
