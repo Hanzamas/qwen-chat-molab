@@ -540,7 +540,7 @@ def test_badges_and_game_state(engine, nb, fake, learner, monkeypatch):
     state = learner.game_state(chat)
     assert set(state) == {"chat_id", "on", "lang", "reader", "quests", "chunks", "boss", "badges", "daily", "collection",
                           "quality", "bad", "readers", "bosses", "en_on", "quality_test", "misses", "plan",
-                          "prompts", "tuning"}
+                          "bench", "prompts", "tuning"}
     assert state["on"] and state["lang"] == "de" and state["reader"]["band"] == "A0" and len(state["chunks"]) == 6
     assert state["collection"] == {"total": 50, "mastered": 0} and state["daily"] == {"done_today": False, "due": 5}
     assert state["boss"]["ready"] is False and state["quests"]["active"] == []

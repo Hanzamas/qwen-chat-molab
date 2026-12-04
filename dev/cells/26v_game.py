@@ -2381,6 +2381,8 @@ class GameMixin:
         with self._qt_lock:
             if self._qt is not None:
                 raise self.Error("A quality test is running already. Wait for it, or press Stop.")
+            if getattr(self, "_bench", None) is not None:
+                raise self.Error("The bench is running. Wait for it, or press Stop.")
             self._qt = run = {"stop": threading.Event(), "chat_id": sid}
         self.store.meta_set(self.QT_KEY, {"at": round(time.time(), 1), "n": n, "langs": langs, "chat_id": sid,
                                           "running": True, "stopped": False, "done": 0, "total": len(items), "rows": [],
@@ -2438,9 +2440,11 @@ class GameMixin:
             run["stop"].set()
         return self.quality_test_state()
 
-    def _qt_item(self, sid, kind, lang, halt, stop=None):
+    def _qt_item(self, sid, kind, lang, halt, stop=None, make=None, pin=None, test=True):
         """One boss or quest round of the quality test in the background slot, its gates counted apart (this thread's
-        gate sink). Its row, or None when the test was stopped."""
+        gate sink). Its row, or None when the test was stopped. The bench's items come here too: make(sid, c, lang,
+        cancel) makes the row (then it gets "runs": the gate runs as [kind, outcome, prompt version]), pin the prompt
+        version (BANDIT.pin; None: picked as in play), test the trace's mark ("bench")."""
         e = self.engine
         mine = (halt,) + ((stop,) if stop is not None else ())
         end = time.time() + self.WAIT_LIMIT
@@ -2456,10 +2460,10 @@ class GameMixin:
             cancel = AnyEvent(e.bg_cancel, self.halt, *mine)
             t0 = time.time()
             # this thread's gate counts go to the test, never to the reader's line; its requests are marked as the test's
-            with GATES.sink() as sink, LLM_CLIENT.trace(chat_id=sid, test=True, turn=None, mid=None):
+            with GATES.sink() as sink, BANDIT.pin(pin), LLM_CLIENT.trace(chat_id=sid, test=test, turn=None, mid=None):
                 try:
                     c = self.prompt.ctx(sid)
-                    row = (self._qt_boss if kind == "boss" else self._qt_quest)(sid, c, lang, cancel)
+                    row = (make or (self._qt_boss if kind == "boss" else self._qt_quest))(sid, c, lang, cancel)
                 except Exception as ex:
                     row = {"kind": kind, "lang": lang, "made": False,
                            "error": str(ex) if isinstance(ex, self.Error) else f"{type(ex).__name__}: {str(ex)[:200]}"}
@@ -2473,6 +2477,8 @@ class GameMixin:
             row.update(seconds=round(time.time() - t0, 1), gates=dict(sink))
             if kind == "quest":
                 row["reasons"] = sorted(sink)
+            if make is not None:
+                row["runs"] = [list(x) for x in sink.runs]
             return row
 
     def _qt_boss(self, sid, c, lang, stop):
@@ -2553,8 +2559,8 @@ class GameMixin:
         (what the quality gates caught), "bad": [{"kind", "text", "at"}] (what the reader marked bad, the last 20),
         "readers": {lang: reader}, "bosses": {lang: boss status}, "en_on": the English track, "quality_test": the last
         quality test or None, "misses": pattern_misses() (sentences the builder patterns missed), "plan": the reader's
-        goals, tiredness and quiz switch (plan_state), "prompts": the prompt versions (BANDIT.view), "tuning": the
-        tuned thresholds (TUNE.view)}. "reader" and "boss" are the story language's."""
+        goals, tiredness and quiz switch (plan_state), "bench": bench_state(), "prompts": the prompt versions
+        (BANDIT.view), "tuning": the tuned thresholds (TUNE.view)}. "reader" and "boss" are the story language's."""
         chat = self.store.chat(chat_id) if chat_id else None
         c = self.prompt.ctx(chat_id) if chat else None
         on = bool(c) and Reader.game_on(c)
@@ -2572,7 +2578,7 @@ class GameMixin:
                 "collection": {"total": col["total"], "mastered": col["mastered"]}, "quality": self.quality(),
                 "bad": [x for x in self.store.meta_get("learn_bad") or [] if isinstance(x, dict)][-self.BAD_KEEP:],
                 "quality_test": self.quality_test_state(), "misses": self.pattern_misses(),
-                "plan": self.plan_state(chat_id if chat else None),
+                "plan": self.plan_state(chat_id if chat else None), "bench": self.bench_state(),
                 "prompts": BANDIT.view(), "tuning": self.tuning_view()}
 
     def tuning_view(self):

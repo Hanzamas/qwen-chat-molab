@@ -128,7 +128,7 @@ class LearnError(RuntimeError):
     """A learning task failed in a way the reader is told as it is (not as "nothing to practice with")."""
 
 
-class Learner(GameMixin, ReaderMixin):
+class Learner(GameMixin, ReaderMixin, BenchMixin):
     """The trilingual learning pack: the reader is Indonesian and learns German and English from the story.
     On request: corrections of the player's foreign lines, help writing a line, one sentence for every subject, a
     translation challenge from the story, a short daily session, and skill points. In the background (newest replies of
@@ -169,6 +169,7 @@ class Learner(GameMixin, ReaderMixin):
         self._tries = {}   # (root, text hash) -> failed attempts; a reply is given up after two
         self._recent = []  # lines the last challenges used, not offered again soon
         self._game_init()
+        self._bench_init()
         engine.player_hooks.append(self.on_player_message)
         if os.environ.get("QCHAT_IDLE", "1") != "0":  # same switch as the engine's idle loop (tests run without it)
             threading.Thread(target=self._loop, daemon=True).start()

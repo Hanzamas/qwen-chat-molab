@@ -101,13 +101,14 @@ class Gate:
 
 
 class GateSink(dict):
-    """The quality test's own tally for one item: {gate: count} (a plain dict of the counts) and .kinds, the runs'
-    outcomes ({kind: {"runs", "first_try", ...}}). Nothing of it reaches the reader's quality line or the prompt
-    versions' counts."""
+    """The quality test's (and the bench's) own tally for one item: {gate: count} (a plain dict of the counts), .kinds,
+    the runs' outcomes ({kind: {"runs", "first_try", ...}}), and .runs, each run as (kind, outcome, prompt version).
+    Nothing of it reaches the reader's quality line or the prompt versions' counts."""
 
     def __init__(self):
         super().__init__()
         self.kinds = {}
+        self.runs = []
 
 
 class _GateSinkCtx:
@@ -190,6 +191,7 @@ class Gates:
             row = sink.kinds.setdefault(kind, dict.fromkeys(("runs",) + self.OUTCOMES, 0))
             row["runs"] += 1
             row[outcome] += 1
+            sink.runs.append((kind, outcome, version))
             return
         if version and self.bandit is not None:
             try:
