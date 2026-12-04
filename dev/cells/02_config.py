@@ -156,7 +156,8 @@ EMBEDDERS = {
 }
 EMBEDDER = EMBEDDERS["0.6B"]
 
-CTX_CHOICES = {"128K": 131072, "262K (native)": 262144, "512K (YaRN)": 524288, "1M (YaRN, Qwen)": 1000000}
+# Above a preset's max_ctx the server turns on YaRN (Qwen3.8: above 262K). Qwen4 reads 1M (1,048,576) natively.
+CTX_CHOICES = {"128K": 131072, "262K": 262144, "512K": 524288, "1M": 1000000, "1M penuh (Qwen4)": 1048576}
 
 
 def quant_of(preset):

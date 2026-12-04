@@ -55,8 +55,8 @@ def _(mo):
     from pathlib import Path as _Path
 
     # Most of the notebook's code: core/qcm_core.json in the repo, at this commit, with this sha256 (line ends as LF).
-    _COMMIT = '623a6710bc9cc0bc73f182f29e8dc433ec1eba5a'
-    _SHA256 = '7b37ef2888256596eefebe79c3773d825f6104a7089dc223ce6d2b25829e8b36'
+    _COMMIT = ''
+    _SHA256 = 'ce31ff3da296b40f000457c8675f78fe3ff1c33d7f4064ab7b0fa1ecde2a77f9'
     _URL = f"https://raw.githubusercontent.com/Hanzamas/qwen-chat-molab/{_COMMIT}/core/qcm_core.json"
 
 
@@ -349,9 +349,11 @@ def _(mo):
 def _(CTX_CHOICES, EMBEDDERS, PRESETS, STORE, mo):
     # Last used server settings are stored in the database, so a restored backup starts with them selected.
     _last = STORE.meta_get("server", {}) or {}
-    _ctx_label = next((k for k, v in CTX_CHOICES.items() if v == _last.get("ctx")), "512K (YaRN)")
-    ctl_preset = mo.ui.dropdown(options=list(PRESETS), value=_last.get("preset") if _last.get("preset") in PRESETS else next(iter(PRESETS)),
-                                label="Model", full_width=True)
+    _preset = _last.get("preset") if _last.get("preset") in PRESETS else next(iter(PRESETS))
+    # no saved context: a model that reads 1M natively (Qwen4) starts at its full context, the others at 512K
+    _ctx_label = next((k for k, v in CTX_CHOICES.items() if v == _last.get("ctx")),
+                      next((k for k, v in CTX_CHOICES.items() if v == PRESETS[_preset]["max_ctx"]), "512K"))
+    ctl_preset = mo.ui.dropdown(options=list(PRESETS), value=_preset, label="Model", full_width=True)
     ctl_ctx = mo.ui.dropdown(options=CTX_CHOICES, value=_ctx_label, label="Context")
     ctl_mtp = mo.ui.switch(value=_last.get("mtp", True), label="MTP (faster)")
     ctl_embed = mo.ui.switch(value=_last.get("embed", True), label="Embedder (smarter memory search)")

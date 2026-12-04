@@ -1,8 +1,10 @@
 # Last used server settings are stored in the database, so a restored backup starts with them selected.
 _last = STORE.meta_get("server", {}) or {}
-_ctx_label = next((k for k, v in CTX_CHOICES.items() if v == _last.get("ctx")), "512K (YaRN)")
-ctl_preset = mo.ui.dropdown(options=list(PRESETS), value=_last.get("preset") if _last.get("preset") in PRESETS else next(iter(PRESETS)),
-                            label="Model", full_width=True)
+_preset = _last.get("preset") if _last.get("preset") in PRESETS else next(iter(PRESETS))
+# no saved context: a model that reads 1M natively (Qwen4) starts at its full context, the others at 512K
+_ctx_label = next((k for k, v in CTX_CHOICES.items() if v == _last.get("ctx")),
+                  next((k for k, v in CTX_CHOICES.items() if v == PRESETS[_preset]["max_ctx"]), "512K"))
+ctl_preset = mo.ui.dropdown(options=list(PRESETS), value=_preset, label="Model", full_width=True)
 ctl_ctx = mo.ui.dropdown(options=CTX_CHOICES, value=_ctx_label, label="Context")
 ctl_mtp = mo.ui.switch(value=_last.get("mtp", True), label="MTP (faster)")
 ctl_embed = mo.ui.switch(value=_last.get("embed", True), label="Embedder (smarter memory search)")

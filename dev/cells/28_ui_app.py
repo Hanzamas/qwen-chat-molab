@@ -2837,7 +2837,7 @@ function render({ model, el }) {
       <div class="qr-muted qr-gpu">${s.gpu ? `GPU ${s.gpu.util.toFixed(0)}% · VRAM ${s.gpu.used_gb.toFixed(1)} / ${s.gpu.total_gb.toFixed(0)} GB` : ""}</div>
       ${s.installed ? "" : `<div class="qr-flag">${icon("warn")}Not installed. Click Install in the model server cell.</div>`}</section>
       <section><h4>Switch model</h4><label>Model<select class="qr-model-sel">${boot.presets.map((x) => `<option ${x.name === sel ? "selected" : ""}>${esc(x.name)}</option>`).join("")}</select></label>
-      <label>Context<select class="qr-ctx-sel">${ctxs.map(([k, v]) => `<option value="${v}" ${v === (state.modelCtx || s.ctx || 524288) ? "selected" : ""}>${esc(k)}</option>`).join("")}</select></label>
+      <label>Context<select class="qr-ctx-sel">${ctxs.map(([k, v]) => `<option value="${v}" ${v === (state.modelCtx || s.ctx || (p.max_ctx > 262144 ? p.max_ctx : 524288)) ? "selected" : ""}>${esc(k)}</option>`).join("")}</select></label>
       ${p.yarn_exp ? '<div class="qr-help">Above 262K this uses YaRN without an official recipe for this model (experimental).</div>' : ""}
       <label class="qr-check"><input type="checkbox" class="qr-mtp" ${state.modelMtp === false ? "" : "checked"}> MTP</label><label class="qr-check"><input type="checkbox" class="qr-emb" ${state.modelEmb === false ? "" : "checked"}> Embedder</label>
       <select class="qr-emb-model">${["0.6B", "4B"].map((m) => `<option ${m === (state.modelEmbModel || s.embed_model || "0.6B") ? "selected" : ""}>${m}</option>`).join("")}</select>
