@@ -1010,3 +1010,21 @@ Alasan: meter pembaca naik 7-10 poin sehari (A0 → B1 dalam seminggu), padahal 
 - [x] `dev/suggest_patterns.py`: dari kalimat yang terlewat ("Copy misses"), usulan perubahan regex yang dites ke dua
       set uji. Regex tidak pernah berubah sendiri saat main.
 - [ ] Belum: jalankan Bench di Molab dengan Qwen asli (angka waktu asli, apakah v2 memang lebih sering lolos).
+
+### Catatan: llama.cpp dengan dua slot (belum dikerjakan)
+
+Sekarang llama.cpp jalan dengan satu slot (`-np 1`): kuis, koreksi, terjemahan, dan Bench antre di belakang cerita, dan
+cerita juga ikut antre kalau request background masuk duluan (llama.cpp tidak punya prioritas). vLLM tidak kena masalah
+ini (`--scheduling-policy priority`, beberapa request sekaligus). Kalau nanti preset llama.cpp dipakai lagi (misalnya
+Qwen4 GGUF Q8_0 + MTP), perbaikannya:
+- `-np 2` (slot 0 cerita, slot 1 background) dengan `-kvu` (`--kv-unified`): kedua slot berbagi satu kolam KV, jadi
+  cerita tetap dapat konteks penuh. Tanpa `-kvu`, `-c` dibagi rata per slot.
+- `--no-cache-idle-slots`: kalau tidak, slot cerita yang menganggur disimpan ke cache RAM lalu dikosongkan saat
+  background mulai; cache RAM default 8 GB, cerita panjang bisa terbaca ulang dari awal.
+- `-c` = konteks cerita + cadangan untuk background (misalnya +64K).
+- Di `LLM.chat` untuk backend llama: kirim `id_slot` di body (lane STORY dan ASKED → 0, BACKGROUND → 1). llama.cpp
+  menahan request sampai slot itu bebas, jadi slot cerita tidak pernah dipakai request lain.
+- MTP (`--spec-type draft-mtp`) tetap jalan dengan beberapa slot (draft-nya di-batch untuk slot yang aktif).
+- Sisa kekurangan: tanpa prioritas, prefill panjang di slot background (misalnya giliran cerita Bench) bisa membuat token
+  cerita tersendat sebentar.
+- Butuh llama.cpp ≥ b12973 untuk Qwen4 (`qwen4exp`); notebook masih `b12757`. Belum dites di Molab.
