@@ -501,6 +501,22 @@ UI_CSS = r"""
 .qr-gquality > summary::-webkit-details-marker { display:none; }
 .qr-gq-list { margin:4px 0 8px; padding-left:18px; }
 .qr-gq-list li { padding:2px 0; overflow-wrap:anywhere; }
+.qr-qt { margin-top:10px; padding-top:8px; border-top:1px solid var(--line); }
+.qr-qt-ctl { gap:8px; align-items:center; margin:6px 0; }
+.qr-qt-prog { font-weight:600; }
+.qr-qt-t { width:100%; border-collapse:collapse; margin:8px 0; table-layout:fixed; }
+.qr-qt-t caption { text-align:left; font-weight:600; padding:2px 0; }
+.qr-qt-t th, .qr-qt-t td { text-align:left; vertical-align:top; padding:3px 6px 3px 0; border-bottom:1px solid color-mix(in srgb, var(--line) 60%, transparent); overflow-wrap:anywhere; }
+.qr-qt-t th { width:34%; font-weight:normal; color:var(--muted); }
+.qr-qt-s { margin:6px 0; }
+.qr-qt-s > summary { cursor:pointer; padding:4px 0; }
+.qr-qt-sb { padding:8px 0; border-bottom:1px solid color-mix(in srgb, var(--line) 60%, transparent); overflow-wrap:anywhere; }
+.qr-qt-st { margin:4px 0; padding:6px 8px; background:var(--raise); border-radius:8px; }
+.qr-qt-tr, .qr-boss-trl { margin:4px 0; color:var(--muted); overflow-wrap:anywhere; }
+.qr-qt-k { font-size:12px; font-weight:600; color:var(--text); margin-right:4px; }
+.qr-qt-q { margin:4px 0; padding-left:18px; }
+.qr-qt-q ul { margin:2px 0 4px; padding-left:16px; }
+.qr-qt-q li.ok b { color:var(--ok); }
 .qr-phrases { max-width:800px; margin:0 auto 6px; display:flex; gap:6px; align-items:center; overflow-x:auto; overscroll-behavior-x:contain;
   scrollbar-width:thin; padding-bottom:2px; }
 .qr-phr-k { display:inline-flex; align-items:center; gap:4px; flex:none; font-size:12px; color:var(--muted); }
@@ -649,6 +665,8 @@ UI_CSS = r"""
 .qr-boss-fix { max-width:none; align-self:auto; margin:6px 0; }
 .qr-boss-tr { margin:8px 0; font-size:13.5px; }
 .qr-boss-tr summary { cursor:pointer; }
+.qr-boss-ex { margin:6px 0 0; }
+.qr-boss-hit { margin:4px 0; }
 @media (max-width: 760px) {
   .qr-cheers { top:56px; }
   .qr-xp { right:16px; bottom:52px; }
