@@ -1953,7 +1953,7 @@ class GameMixin:
         top = self.BOSS_TOP.get(step)
         mine, unknown = PROFILE.known(lang, step)  # the reader's own evidence first, then the band's list
         if top and Freq.coverage(text, lang, top, skip=names, known=Reader.known(lang, step) | mine,
-                                 unknown=unknown) < self.BOSS_COVER:
+                                 unknown=unknown) < TUNE.value("boss_cover", lang, self.BOSS_COVER):
             why.append("only the most common everyday words")
         if high and len(self._patterns_used(text)) < self.BOSS_STRUCTS_NEED:
             why.append("at least two of these structures: " + ", ".join(p["title"] for p in structs or
@@ -2276,6 +2276,7 @@ class GameMixin:
             self.store.meta_set("learn_boss", data)
         if passed:
             self._boss_pass(cid, lang, score, before["next_band"])
+        TUNE.outcome("boss_cover", lang, passed, self.BOSS_COVER)  # every 5 bosses: the voicemail's words may move
         res = {"score": score, "passed": passed, "right": right, "reply_fix": fix, "band_before": before["band"],
                "band_after": self.reader(lang)["band"]}
         if pid:
@@ -2552,7 +2553,8 @@ class GameMixin:
         (what the quality gates caught), "bad": [{"kind", "text", "at"}] (what the reader marked bad, the last 20),
         "readers": {lang: reader}, "bosses": {lang: boss status}, "en_on": the English track, "quality_test": the last
         quality test or None, "misses": pattern_misses() (sentences the builder patterns missed), "plan": the reader's
-        goals, tiredness and quiz switch (plan_state), "prompts": the prompt versions (BANDIT.view)}. "reader" and "boss" are the story language's."""
+        goals, tiredness and quiz switch (plan_state), "prompts": the prompt versions (BANDIT.view), "tuning": the
+        tuned thresholds (TUNE.view)}. "reader" and "boss" are the story language's."""
         chat = self.store.chat(chat_id) if chat_id else None
         c = self.prompt.ctx(chat_id) if chat else None
         on = bool(c) and Reader.game_on(c)
@@ -2570,4 +2572,9 @@ class GameMixin:
                 "collection": {"total": col["total"], "mastered": col["mastered"]}, "quality": self.quality(),
                 "bad": [x for x in self.store.meta_get("learn_bad") or [] if isinstance(x, dict)][-self.BAD_KEEP:],
                 "quality_test": self.quality_test_state(), "misses": self.pattern_misses(),
-                "plan": self.plan_state(chat_id if chat else None), "prompts": BANDIT.view()}
+                "plan": self.plan_state(chat_id if chat else None),
+                "prompts": BANDIT.view(), "tuning": self.tuning_view()}
+
+    def tuning_view(self):
+        """The tuned thresholds for Quality checks (TUNE.view with their starts)."""
+        return TUNE.view({"boss_cover": self.BOSS_COVER, "story_cover": Reader.COVER})

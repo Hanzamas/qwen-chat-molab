@@ -707,28 +707,30 @@ class Reader:
         return out | set(Freq.tokens(cls.EXAMPLES.get(code, "")))
 
     @classmethod
-    def amount(cls, lines, code, band, skip=(), known=(), unknown=()):
+    def amount(cls, lines, code, band, skip=(), known=(), unknown=(), cover=None):
         """Whether the target-language lines of a reply suit a reader at a beginner band (no model involved). None when
         they do (or the band has no limits), else {"lines", "longest", "coverage", "max_lines", "max_words", "top",
         "why": [what is over], "way_over": twice the lines or the words}. known / unknown: the reader's own evidence
-        (the profile): known words count as everyday words, unknown ones never do."""
+        (the profile): known words count as everyday words, unknown ones never do. cover: the everyday words' share to
+        reach (COVER unless the tuning moved it)."""
         if band not in cls.LIMITS or not lines:
             return None
         max_lines, max_words, top = cls.LIMITS[band]
         sizes = [len(Freq.tokens(x)) for x in lines]
         longest = max(sizes)
-        cover = Freq.coverage(" ".join(lines), code, top, skip=skip, known=cls.known(code, band) | set(known or ()),
-                              unknown=unknown)
+        cov = Freq.coverage(" ".join(lines), code, top, skip=skip, known=cls.known(code, band) | set(known or ()),
+                            unknown=unknown)
         why = []
         if max_lines and len(lines) > max_lines:
             why.append(f"{len(lines)} lines (at most {max_lines})")
         if longest > max_words:
             why.append(f"a line of {longest} words (at most {max_words})")
-        if cover < cls.COVER:
-            why.append(f"{round(cover * 100)}% everyday words (at least {round(cls.COVER * 100)}%)")
+        need = cls.COVER if cover is None else cover
+        if cov < need:
+            why.append(f"{round(cov * 100)}% everyday words (at least {round(need * 100)}%)")
         if not why:
             return None
-        return {"lines": len(lines), "longest": longest, "coverage": round(cover, 3), "max_lines": max_lines,
+        return {"lines": len(lines), "longest": longest, "coverage": round(cov, 3), "max_lines": max_lines,
                 "max_words": max_words, "top": top, "why": why,
                 "way_over": bool((max_lines and len(lines) > 2 * max_lines) or longest > 2 * max_words)}
 

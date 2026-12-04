@@ -72,7 +72,7 @@ KIND_LABEL = {
     "claim": "Quest check", "boss": "Boss", "rarity": "Word rarity", "correction": "Correction",
     "translate": "Translation", "word_order": "Word order", "study": "Study", "help_write": "Writing help",
     "switch": "Sentence work", "meanings": "Meanings", "challenge": "Challenge", "quiz": "Quick question",
-    "other": "Other",
+    "tune": "Tuning", "other": "Other",
 }
 
 
@@ -342,7 +342,8 @@ def _story_amount(full, ctx):
     if lv and lv.get("reader_band") in Reader.LIMITS:  # game mode, a beginner reader (no model call)
         known, unknown = PROFILE.known(lv["code"], lv["reader_band"])  # the reader's own evidence first
         much = Reader.amount(TXT.lines_in(full, lv["code"]), lv["code"], lv["reader_band"],
-                             skip=Reader.names(ctx["cards"]), known=known, unknown=unknown)
+                             skip=Reader.names(ctx["cards"]), known=known, unknown=unknown,
+                             cover=TUNE.value("story_cover", lv["code"], Reader.COVER))  # tuned inside its limits
     ctx["much"] = much
     return list(much["why"]) if much else None
 

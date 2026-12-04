@@ -604,8 +604,8 @@ class ChatApp:
                "boss_dispute": ("boss_result", {"id": "id", "qi": "qi"}),
                "rebuild_next": ("rebuild", {"lang": "lang"}), "rebuild_check": ("rebuild_result", {"id": "id"}),
                "quality_test": ("quality_test", {"rounds": "rounds"}), "quality_test_stop": ("quality_test", {}),
-               # the prompt versions (Quality checks)
-               "bandit_set": ("game", {"bandit_on": "on"}),
+               # the prompt versions and the self-tuning (Quality checks)
+               "bandit_set": ("game", {"bandit_on": "on"}), "tuning_reset": ("game", {}),
                # the reader (Phase 2): comprehension quests, the quiz, goals, the Me view
                "quest_answer": ("quest_answer", {"qid": "qid"}), "quiz_answer": ("quiz", {"root": "root"}),
                "quiz_dismiss": ("quiz", {"root": "root"}), "quiz_set": ("game", {"quiz_on": "on"}),
@@ -1591,6 +1591,13 @@ class ChatApp:
             BANDIT.set_on(bool(on))
             return self.learner.game_state(cid)
         self._game_answer("game", fn, {"bandit_on": on})
+
+    def c_tuning_reset(self):
+        """Every tuned threshold back to its start (logged). Answers aux game."""
+        def fn(cid):
+            TUNE.reset()
+            return self.learner.game_state(cid)
+        self._game_answer("game", fn)
 
     # pamor
     def c_fame_suggest(self):

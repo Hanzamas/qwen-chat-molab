@@ -36,11 +36,11 @@ def fake():
 
 @pytest.fixture(autouse=True)
 def _phase3_fresh(request):
-    """The prompt versions' counts are global (meta): a test that loads the notebook starts without them, so one
-    test's runs never tip another's picks."""
+    """The tuned thresholds and the prompt versions' counts are global (meta): a test that loads the notebook starts
+    without them, so one test's bosses never move another's thresholds."""
     if "nb" in request.fixturenames:
         store = request.getfixturevalue("nb")["STORE"]
-        for key in ("learn_bandit",):
+        for key in ("learn_tuning", "learn_bandit"):
             store.meta_set(key, None)
     yield
 

@@ -235,10 +235,10 @@ class TraceLog:
     def summary(self, rows=None):
         """Per kind: {"requests", "runs", "checked" (runs whose gates ran), "first_try" (of those, passed on the first
         try), "pass_rate" (first_try / checked, None without checks), "fallbacks", "errors", "avg_ms", "avg_prompt",
-        "avg_output"}."""
+        "avg_output"}. The tuning log rows (kind "tune", not requests) are left out."""
         rows = self.rows() if rows is None else rows
         out = {}
-        for kind in sorted({r["kind"] for r in rows}):
+        for kind in sorted({r["kind"] for r in rows} - {"tune"}):
             rs = [r for r in rows if r["kind"] == kind]
             runs = {}
             for r in rs:
