@@ -120,7 +120,10 @@ def _(Path, SimpleNamespace, json, os, re, secrets):
         # priority, so the story goes first. llama.cpp keeps one slot (see _llama_cmd).
         PARALLEL=max(1, int(os.environ.get("QCHAT_PARALLEL", "4"))),
         VENV=Path.home() / "vllm-env",
-        VLLM_VERSION="0.32.0",
+        # vLLM per GPU driver: 0.34.0 is on PyPI for CUDA 13 only (driver 580+); older drivers keep 0.32.0, the last
+        # release with a CUDA 12.9 wheel. install() picks one and sets VLLM_VERSION.
+        VLLM_VERSIONS={"cu130": "0.34.0", "cu129": "0.32.0"},
+        VLLM_VERSION="0.34.0",
         LLAMA_DIR=Path.home() / "llama.cpp",
         LLAMA_TAG="b12757",
         LLAMA_ASSETS={
@@ -143,6 +146,8 @@ def _(Path, SimpleNamespace, json, os, re, secrets):
     )
     CFG.VLLM_BIN = CFG.VENV / "bin" / "vllm"
     CFG.VLLM_OK = CFG.VENV / f".install-ok-{CFG.VLLM_VERSION}"
+    # a venv installed earlier with the other version still counts (installed() looks for any of these)
+    CFG.VLLM_OKS = [CFG.VENV / f".install-ok-{v}" for v in CFG.VLLM_VERSIONS.values()]
     CFG.LOG_DIR = CFG.WORK / "logs"
     CFG.LOG_DIR.mkdir(exist_ok=True)
     # Local speech-to-text (04b_stt.py): installed only on request, into the kernel's Python like PIP_PINS.
@@ -170,10 +175,35 @@ def _(Path, SimpleNamespace, json, os, re, secrets):
     _G4_DRAFT_HF = ("google/gemma-4-31B-it-assistant", "627c5ec1458b9086b841a91e0512fd31fd2fbbf1")
     _DG_GGUF = ("ReadyArt/Nimbz_Gemma-4-Dark-Gemistry-31B-GGUF", "c65c964373f131c2f91c424b8d321b7455ca37df")
 
+    # Qwen4 35B-A3B uncensored, FP8 safetensors (same layout as Qwen/Qwen4-35B-A3B-FP8: FP8 weights and n-gram table,
+    # MTP layer included). The repo also holds GGUFs (~100 GB), so only the safetensors side is downloaded.
+    _Q4_REPO = ("miaomiao1233/Qwen4-35B-A3B-Uncensored-Q8-GGUF", "5aa96af7ccbb3d998dd2f3efb68313c82c54dfea")
+    _Q4_ALLOW = ("model-*.safetensors", "*.json", "*.py", "tiktoken.model", "tokenizer-compat/*")
+    # vLLM from pip has no "qwen4_moe" yet (only Qwen's Docker image). Qwen4 has the layout of Qwen3.8-Flash-Next
+    # ("qwen4_exp", vLLM 0.30+): same config keys, other sizes. The downloaded config.json is rewritten to that name;
+    # the original stays next to it as config.orig.json.
+    _Q4_AS_EXP = {"architectures": ["Qwen4ExpForConditionalGeneration"], "model_type": "qwen4_exp",
+                  "text_config": {"model_type": "qwen4_exp_text"}, "vision_config": {"model_type": "qwen4_exp"}}
+    # Qwen4Tokenizer and Qwen4VLProcessor are Python files in the repo (same bytes as Qwen's own FP8 repo, pinned above).
+    _Q4_COMMON = dict(
+        backend="vllm", family="qwen", repo=_Q4_REPO[0], revision=_Q4_REPO[1], allow=_Q4_ALLOW, config_patch=_Q4_AS_EXP,
+        size_gb=60, vllm_args=["--trust-remote-code"], max_ctx=1048576, yarn_max=1048576, yarn_exp=False,
+        reasoning_parser="qwen3", tool_parser="qwen3_coder", sampling=_QWEN_SAMPLING,
+        thinking=("off", "low", "high", "xhigh"), vision=True)
+    # DFlash2 drafter for Qwen4 35B-A3B (block of 8: 7 drafted tokens, reads hidden states of target layers 19-35).
+    # Its card documents SGLang only; vLLM knows the DFlash2 model, but not tested with Qwen4 here.
+    _Q4_DFLASH2 = ("RadixArk/Qwen4-35B-A3B-Dflash2", "cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7")
+
     # family decides the chat template switches: "qwen" reads reasoning_effort, "gemma" reads enable_thinking.
     # mtp: "heads" = MTP layers inside the GGUF/checkpoint, "draft" = separate drafter, None = off.
+    # draft_spec: extra --speculative-config keys for a vLLM drafter (method, number of tokens).
+    # allow: file patterns to download from a vLLM repo (default: the whole repo).
+    # config_patch: keys merged into the downloaded config.json (the original kept as config.orig.json).
     # max_ctx = native context; yarn_max = limit with YaRN; yarn_exp = YaRN without an official recipe.
     PRESETS = {
+        "Qwen4 35B-A3B Uncensored FP8 · vLLM": dict(_Q4_COMMON, mtp="heads"),
+        "Qwen4 35B-A3B Uncensored FP8 + DFlash2 (eksperimen) · vLLM": dict(
+            _Q4_COMMON, mtp="draft", draft_hf=_Q4_DFLASH2, draft_spec={"method": "dflash", "num_speculative_tokens": 7}),
         "Huihui Qwen3.8 27B abliterated FP8 · vLLM": dict(
             backend="vllm", family="qwen", repo="munekazu/Huihui-Qwen3.8-27B-abliterated-FP8",
             revision="badcb1961b646b3bdf1fc9ebdd9727826a55a48f", size_gb=31, mtp="heads",
@@ -676,6 +706,8 @@ def _(
                 "Kernel packages + Camoufox + Playwright", log)
             if code != 0:
                 raise RuntimeError("Installing the kernel packages failed. See the log above.")
+            CFG.VLLM_VERSION = CFG.VLLM_VERSIONS["cu129" if driver < 580 else "cu130"]
+            CFG.VLLM_OK = CFG.VENV / f".install-ok-{CFG.VLLM_VERSION}"
             if not CFG.VLLM_OK.exists():
                 pkg = (f'"https://github.com/vllm-project/vllm/releases/download/v{CFG.VLLM_VERSION}/'
                        f'vllm-{CFG.VLLM_VERSION}+cu129-cp38-abi3-manylinux_2_28_x86_64.whl" --torch-backend=cu129'
@@ -704,7 +736,7 @@ def _(
             return "set -e; " + "; ".join(steps) + "; find . -name llama-server -type f"
 
         def installed(self):
-            return CFG.VLLM_OK.exists() and bool(self.llama_bin())
+            return any(ok.exists() for ok in CFG.VLLM_OKS) and bool(self.llama_bin())
 
         def llama_bin(self):
             return next(iter(CFG.LLAMA_DIR.rglob("llama-server")), None) if CFG.LLAMA_DIR.exists() else None
@@ -715,15 +747,18 @@ def _(
 
         # ---------- download ----------
 
-        def fetch(self, repo, revision, filename=None, log=None):
-            """Download a file (or a whole repo) at a pinned revision into MODEL_DIR. Returns the local path."""
+        def fetch(self, repo, revision, filename=None, log=None, allow=None):
+            """Download a file (or a whole repo, or the files of a repo matching `allow`) at a pinned revision into
+            MODEL_DIR. Returns the local path."""
             dest = CFG.MODEL_DIR / repo.replace("/", "__") / revision[:12]
             target = dest / filename if filename else dest
-            marker = dest / f".ok-{hashlib.sha1((filename or '*').encode()).hexdigest()[:8]}"
+            what = filename or ("|".join(allow) if allow else "*")
+            marker = dest / f".ok-{hashlib.sha1(what.encode()).hexdigest()[:8]}"
             if marker.exists():
                 return target
             call = (f"hf_hub_download('{repo}', '{filename}', revision='{revision}', local_dir='{dest}')" if filename
-                    else f"snapshot_download('{repo}', revision='{revision}', local_dir='{dest}')")
+                    else f"snapshot_download('{repo}', revision='{revision}', local_dir='{dest}'"
+                         + (f", allow_patterns={list(allow)!r}" if allow else "") + ")")
             code = Sys.run_live(
                 f"{sys.executable} -c \"from huggingface_hub import hf_hub_download, snapshot_download; {call}; print('done')\"",
                 f"Download {repo}{'/' + filename if filename else ''}", log)
@@ -731,6 +766,20 @@ def _(
                 raise RuntimeError(f"Download of {repo} failed. See the log above.")
             marker.touch()
             return target
+
+        @staticmethod
+        def patch_config(model_dir, patch):
+            """Merge `patch` into model_dir/config.json (nested dicts key by key). The downloaded file is kept once as
+            config.orig.json and every patch starts from it, so running this again gives the same file."""
+            cfg, orig = Path(model_dir) / "config.json", Path(model_dir) / "config.orig.json"
+            if not orig.exists():
+                orig.write_text(cfg.read_text(encoding="utf-8"), encoding="utf-8")
+
+            def merge(base, extra):
+                for k, v in extra.items():
+                    base[k] = merge(dict(base.get(k) or {}), v) if isinstance(v, dict) else v
+                return base
+            cfg.write_text(json.dumps(merge(json.loads(orig.read_text(encoding="utf-8")), patch), indent=2), encoding="utf-8")
 
         # ---------- start / stop ----------
 
@@ -760,7 +809,9 @@ def _(
                 self._save()
             try:
                 if p["backend"] == "vllm":
-                    files = {"model": self.fetch(p["repo"], p["revision"], log=log)}
+                    files = {"model": self.fetch(p["repo"], p["revision"], log=log, allow=p.get("allow"))}
+                    if p.get("config_patch"):
+                        self.patch_config(files["model"], p["config_patch"])
                     if self.state["mtp"] and p.get("mtp") == "draft":
                         files["draft"] = self.fetch(*p["draft_hf"], log=log)
                 else:
@@ -817,7 +868,9 @@ def _(
                 cmd += ["--speculative-config", json.dumps({"method": "mtp", "num_speculative_tokens": 3})]
             elif mtp and p.get("mtp") == "draft" and files.get("draft"):
                 # gemma4_assistant drafter: vLLM maps it to gemma4_mtp, it reads the target's KV cache.
-                cmd += ["--speculative-config", json.dumps({"model": str(files["draft"]), "num_speculative_tokens": 3})]
+                # DFlash2 (Qwen4): its preset names the method and the 7 tokens of its block.
+                spec = {"model": str(files["draft"]), "num_speculative_tokens": 3, **(p.get("draft_spec") or {})}
+                cmd += ["--speculative-config", json.dumps(spec)]
             return cmd
 
         def _llama_cmd(self, p, files, ctx, mtp):

@@ -62,8 +62,15 @@ def srv(nb, tmp_path, monkeypatch):
     monkeypatch.setattr(SM, "LOAD_EVERY", 0.05)
     health = {"ok": False}
     monkeypatch.setattr(SM, "_healthy", lambda self, backend: health["ok"])
-    monkeypatch.setattr(SM, "fetch", lambda self, repo, revision, filename=None, log=None:
-                        tmp_path / "models" / repo.replace("/", "__") / (filename or ""))
+
+    def fetch(self, repo, revision, filename=None, log=None, allow=None):
+        dest = tmp_path / "models" / repo.replace("/", "__")
+        if not filename:  # a vLLM repo: a config.json for a preset's config_patch
+            dest.mkdir(parents=True, exist_ok=True)
+            if not (dest / "config.json").exists():
+                (dest / "config.json").write_text('{"model_type": "x", "text_config": {"model_type": "x_text", "n": 1}}')
+        return dest / (filename or "")
+    monkeypatch.setattr(SM, "fetch", fetch)
     launched = []
     real_popen = subprocess.Popen
 

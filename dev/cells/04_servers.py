@@ -209,6 +209,8 @@ class ServerManager:
             "Kernel packages + Camoufox + Playwright", log)
         if code != 0:
             raise RuntimeError("Installing the kernel packages failed. See the log above.")
+        CFG.VLLM_VERSION = CFG.VLLM_VERSIONS["cu129" if driver < 580 else "cu130"]
+        CFG.VLLM_OK = CFG.VENV / f".install-ok-{CFG.VLLM_VERSION}"
         if not CFG.VLLM_OK.exists():
             pkg = (f'"https://github.com/vllm-project/vllm/releases/download/v{CFG.VLLM_VERSION}/'
                    f'vllm-{CFG.VLLM_VERSION}+cu129-cp38-abi3-manylinux_2_28_x86_64.whl" --torch-backend=cu129'
@@ -237,7 +239,7 @@ class ServerManager:
         return "set -e; " + "; ".join(steps) + "; find . -name llama-server -type f"
 
     def installed(self):
-        return CFG.VLLM_OK.exists() and bool(self.llama_bin())
+        return any(ok.exists() for ok in CFG.VLLM_OKS) and bool(self.llama_bin())
 
     def llama_bin(self):
         return next(iter(CFG.LLAMA_DIR.rglob("llama-server")), None) if CFG.LLAMA_DIR.exists() else None
@@ -248,15 +250,18 @@ class ServerManager:
 
     # ---------- download ----------
 
-    def fetch(self, repo, revision, filename=None, log=None):
-        """Download a file (or a whole repo) at a pinned revision into MODEL_DIR. Returns the local path."""
+    def fetch(self, repo, revision, filename=None, log=None, allow=None):
+        """Download a file (or a whole repo, or the files of a repo matching `allow`) at a pinned revision into
+        MODEL_DIR. Returns the local path."""
         dest = CFG.MODEL_DIR / repo.replace("/", "__") / revision[:12]
         target = dest / filename if filename else dest
-        marker = dest / f".ok-{hashlib.sha1((filename or '*').encode()).hexdigest()[:8]}"
+        what = filename or ("|".join(allow) if allow else "*")
+        marker = dest / f".ok-{hashlib.sha1(what.encode()).hexdigest()[:8]}"
         if marker.exists():
             return target
         call = (f"hf_hub_download('{repo}', '{filename}', revision='{revision}', local_dir='{dest}')" if filename
-                else f"snapshot_download('{repo}', revision='{revision}', local_dir='{dest}')")
+                else f"snapshot_download('{repo}', revision='{revision}', local_dir='{dest}'"
+                     + (f", allow_patterns={list(allow)!r}" if allow else "") + ")")
         code = Sys.run_live(
             f"{sys.executable} -c \"from huggingface_hub import hf_hub_download, snapshot_download; {call}; print('done')\"",
             f"Download {repo}{'/' + filename if filename else ''}", log)
@@ -264,6 +269,20 @@ class ServerManager:
             raise RuntimeError(f"Download of {repo} failed. See the log above.")
         marker.touch()
         return target
+
+    @staticmethod
+    def patch_config(model_dir, patch):
+        """Merge `patch` into model_dir/config.json (nested dicts key by key). The downloaded file is kept once as
+        config.orig.json and every patch starts from it, so running this again gives the same file."""
+        cfg, orig = Path(model_dir) / "config.json", Path(model_dir) / "config.orig.json"
+        if not orig.exists():
+            orig.write_text(cfg.read_text(encoding="utf-8"), encoding="utf-8")
+
+        def merge(base, extra):
+            for k, v in extra.items():
+                base[k] = merge(dict(base.get(k) or {}), v) if isinstance(v, dict) else v
+            return base
+        cfg.write_text(json.dumps(merge(json.loads(orig.read_text(encoding="utf-8")), patch), indent=2), encoding="utf-8")
 
     # ---------- start / stop ----------
 
@@ -293,7 +312,9 @@ class ServerManager:
             self._save()
         try:
             if p["backend"] == "vllm":
-                files = {"model": self.fetch(p["repo"], p["revision"], log=log)}
+                files = {"model": self.fetch(p["repo"], p["revision"], log=log, allow=p.get("allow"))}
+                if p.get("config_patch"):
+                    self.patch_config(files["model"], p["config_patch"])
                 if self.state["mtp"] and p.get("mtp") == "draft":
                     files["draft"] = self.fetch(*p["draft_hf"], log=log)
             else:
@@ -350,7 +371,9 @@ class ServerManager:
             cmd += ["--speculative-config", json.dumps({"method": "mtp", "num_speculative_tokens": 3})]
         elif mtp and p.get("mtp") == "draft" and files.get("draft"):
             # gemma4_assistant drafter: vLLM maps it to gemma4_mtp, it reads the target's KV cache.
-            cmd += ["--speculative-config", json.dumps({"model": str(files["draft"]), "num_speculative_tokens": 3})]
+            # DFlash2 (Qwen4): its preset names the method and the 7 tokens of its block.
+            spec = {"model": str(files["draft"]), "num_speculative_tokens": 3, **(p.get("draft_spec") or {})}
+            cmd += ["--speculative-config", json.dumps(spec)]
         return cmd
 
     def _llama_cmd(self, p, files, ctx, mtp):

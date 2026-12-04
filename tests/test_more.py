@@ -179,6 +179,65 @@ def test_dark_gemistry_vllm_cmd_uses_marlin_and_mtp(nb):
     assert "--tool-call-parser" in cmd and cmd[cmd.index("--tool-call-parser") + 1] == "gemma4"
 
 
+def test_qwen4_fp8_vllm_cmd_trusts_repo_code_and_uses_mtp_heads(nb):
+    SM, P = nb["SERVERS"], nb["PRESETS"]
+    p = P["Qwen4 35B-A3B Uncensored FP8 · vLLM"]
+    SM.state["embed"] = False
+    cmd = SM._vllm_cmd(p, {"model": "/m"}, 1000000, True)
+    assert "--trust-remote-code" in cmd and "--hf-overrides" not in cmd  # 1M is native: no YaRN
+    assert cmd[cmd.index("--reasoning-parser") + 1] == "qwen3" and cmd[cmd.index("--tool-call-parser") + 1] == "qwen3_coder"
+    assert json.loads(cmd[cmd.index("--speculative-config") + 1]) == {"method": "mtp", "num_speculative_tokens": 3}
+    assert cmd[cmd.index("--kv-cache-dtype") + 1] == "auto"
+    kw = json.loads(cmd[cmd.index("--default-chat-template-kwargs") + 1])
+    assert kw["reasoning_effort"] == "xhigh"
+    assert nb["thinking_kwargs"](p, "medium")["reasoning_effort"] == "high"  # Qwen4 has no "medium"
+    d = P["Qwen4 35B-A3B Uncensored FP8 + DFlash2 (eksperimen) · vLLM"]
+    spec = json.loads(SM._vllm_cmd(d, {"model": "/m", "draft": "/d"}, 262144, True)[-1])
+    assert spec == {"model": "/d", "num_speculative_tokens": 7, "method": "dflash"}
+    assert d["draft_hf"][0] == "RadixArk/Qwen4-35B-A3B-Dflash2" and len(d["draft_hf"][1]) == 40
+
+
+def test_qwen4_download_skips_ggufs_and_config_is_renamed_once(nb, tmp_path, monkeypatch):
+    SM, CFG, Sys, P = nb["ServerManager"], nb["CFG"], nb["Sys"], nb["PRESETS"]
+    p = P["Qwen4 35B-A3B Uncensored FP8 · vLLM"]
+    import fnmatch
+    files = ["Qwen4-35B-A3B-Q8_0.gguf", "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+             "mmproj-Qwen4-35B-A3B-BF16.gguf", "mtp-Qwen4-35B-A3B-Q8_0.gguf", "edit.safetensors",
+             "model-00001-of-00033.safetensors", "model.safetensors.index.json", "config.json", "tokenization_qwen4.py",
+             "processing_qwen4.py", "tiktoken.model", "tokenizer-compat/tokenizer.json", "tokenizer_config.json"]
+    got = [f for f in files if any(fnmatch.fnmatch(f, a) for a in p["allow"])]
+    assert not any(f.endswith(".gguf") for f in got) and "edit.safetensors" not in got
+    assert len(got) == 8
+    monkeypatch.setattr(CFG, "MODEL_DIR", tmp_path)
+    ran = []
+    monkeypatch.setattr(Sys, "run_live", lambda cmd, title, log=None: ran.append(cmd) or 0)
+    m = SM.__new__(SM)
+    (tmp_path / p["repo"].replace("/", "__") / p["revision"][:12]).mkdir(parents=True)  # what snapshot_download makes
+    path = m.fetch(p["repo"], p["revision"], allow=p["allow"])
+    assert "allow_patterns=['model-*.safetensors'" in ran[0] and "snapshot_download" in ran[0]
+    m.fetch(p["repo"], p["revision"], allow=p["allow"])
+    assert len(ran) == 1  # marker: not downloaded again
+    m.fetch(p["repo"], p["revision"])
+    assert len(ran) == 2  # the whole repo is another download
+    (path / "config.json").write_text(json.dumps({
+        "architectures": ["Qwen4MoeForConditionalGeneration"], "model_type": "qwen4_moe",
+        "text_config": {"model_type": "qwen4_moe_text", "hidden_size": 2048},
+        "vision_config": {"model_type": "qwen4_moe_vision", "depth": 27}}))
+    for _ in range(2):
+        SM.patch_config(path, p["config_patch"])
+        c = json.loads((path / "config.json").read_text())
+        assert c["architectures"] == ["Qwen4ExpForConditionalGeneration"] and c["model_type"] == "qwen4_exp"
+        assert c["text_config"] == {"model_type": "qwen4_exp_text", "hidden_size": 2048}
+        assert c["vision_config"] == {"model_type": "qwen4_exp", "depth": 27}
+    assert json.loads((path / "config.orig.json").read_text())["model_type"] == "qwen4_moe"
+
+
+def test_vllm_version_follows_the_driver(nb):
+    CFG = nb["CFG"]
+    assert CFG.VLLM_VERSIONS == {"cu130": "0.34.0", "cu129": "0.32.0"}
+    assert {ok.name for ok in CFG.VLLM_OKS} == {".install-ok-0.34.0", ".install-ok-0.32.0"}
+
+
 def test_llama_install_skips_github_api_and_checks_sha(nb):
     cmd = nb["ServerManager"].llama_install_cmd()
     assert "api.github.com" not in cmd

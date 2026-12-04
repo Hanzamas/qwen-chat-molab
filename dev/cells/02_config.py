@@ -19,7 +19,10 @@ CFG = SimpleNamespace(
     # priority, so the story goes first. llama.cpp keeps one slot (see _llama_cmd).
     PARALLEL=max(1, int(os.environ.get("QCHAT_PARALLEL", "4"))),
     VENV=Path.home() / "vllm-env",
-    VLLM_VERSION="0.32.0",
+    # vLLM per GPU driver: 0.34.0 is on PyPI for CUDA 13 only (driver 580+); older drivers keep 0.32.0, the last
+    # release with a CUDA 12.9 wheel. install() picks one and sets VLLM_VERSION.
+    VLLM_VERSIONS={"cu130": "0.34.0", "cu129": "0.32.0"},
+    VLLM_VERSION="0.34.0",
     LLAMA_DIR=Path.home() / "llama.cpp",
     LLAMA_TAG="b12757",
     LLAMA_ASSETS={
@@ -42,6 +45,8 @@ CFG = SimpleNamespace(
 )
 CFG.VLLM_BIN = CFG.VENV / "bin" / "vllm"
 CFG.VLLM_OK = CFG.VENV / f".install-ok-{CFG.VLLM_VERSION}"
+# a venv installed earlier with the other version still counts (installed() looks for any of these)
+CFG.VLLM_OKS = [CFG.VENV / f".install-ok-{v}" for v in CFG.VLLM_VERSIONS.values()]
 CFG.LOG_DIR = CFG.WORK / "logs"
 CFG.LOG_DIR.mkdir(exist_ok=True)
 # Local speech-to-text (04b_stt.py): installed only on request, into the kernel's Python like PIP_PINS.
@@ -69,10 +74,35 @@ _G4_DRAFT_GGUF = ("AtomicChat/gemma-4-31B-it-assistant-GGUF", "gemma-4-31B-it-as
 _G4_DRAFT_HF = ("google/gemma-4-31B-it-assistant", "627c5ec1458b9086b841a91e0512fd31fd2fbbf1")
 _DG_GGUF = ("ReadyArt/Nimbz_Gemma-4-Dark-Gemistry-31B-GGUF", "c65c964373f131c2f91c424b8d321b7455ca37df")
 
+# Qwen4 35B-A3B uncensored, FP8 safetensors (same layout as Qwen/Qwen4-35B-A3B-FP8: FP8 weights and n-gram table,
+# MTP layer included). The repo also holds GGUFs (~100 GB), so only the safetensors side is downloaded.
+_Q4_REPO = ("miaomiao1233/Qwen4-35B-A3B-Uncensored-Q8-GGUF", "5aa96af7ccbb3d998dd2f3efb68313c82c54dfea")
+_Q4_ALLOW = ("model-*.safetensors", "*.json", "*.py", "tiktoken.model", "tokenizer-compat/*")
+# vLLM from pip has no "qwen4_moe" yet (only Qwen's Docker image). Qwen4 has the layout of Qwen3.8-Flash-Next
+# ("qwen4_exp", vLLM 0.30+): same config keys, other sizes. The downloaded config.json is rewritten to that name;
+# the original stays next to it as config.orig.json.
+_Q4_AS_EXP = {"architectures": ["Qwen4ExpForConditionalGeneration"], "model_type": "qwen4_exp",
+              "text_config": {"model_type": "qwen4_exp_text"}, "vision_config": {"model_type": "qwen4_exp"}}
+# Qwen4Tokenizer and Qwen4VLProcessor are Python files in the repo (same bytes as Qwen's own FP8 repo, pinned above).
+_Q4_COMMON = dict(
+    backend="vllm", family="qwen", repo=_Q4_REPO[0], revision=_Q4_REPO[1], allow=_Q4_ALLOW, config_patch=_Q4_AS_EXP,
+    size_gb=60, vllm_args=["--trust-remote-code"], max_ctx=1048576, yarn_max=1048576, yarn_exp=False,
+    reasoning_parser="qwen3", tool_parser="qwen3_coder", sampling=_QWEN_SAMPLING,
+    thinking=("off", "low", "high", "xhigh"), vision=True)
+# DFlash2 drafter for Qwen4 35B-A3B (block of 8: 7 drafted tokens, reads hidden states of target layers 19-35).
+# Its card documents SGLang only; vLLM knows the DFlash2 model, but not tested with Qwen4 here.
+_Q4_DFLASH2 = ("RadixArk/Qwen4-35B-A3B-Dflash2", "cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7")
+
 # family decides the chat template switches: "qwen" reads reasoning_effort, "gemma" reads enable_thinking.
 # mtp: "heads" = MTP layers inside the GGUF/checkpoint, "draft" = separate drafter, None = off.
+# draft_spec: extra --speculative-config keys for a vLLM drafter (method, number of tokens).
+# allow: file patterns to download from a vLLM repo (default: the whole repo).
+# config_patch: keys merged into the downloaded config.json (the original kept as config.orig.json).
 # max_ctx = native context; yarn_max = limit with YaRN; yarn_exp = YaRN without an official recipe.
 PRESETS = {
+    "Qwen4 35B-A3B Uncensored FP8 · vLLM": dict(_Q4_COMMON, mtp="heads"),
+    "Qwen4 35B-A3B Uncensored FP8 + DFlash2 (eksperimen) · vLLM": dict(
+        _Q4_COMMON, mtp="draft", draft_hf=_Q4_DFLASH2, draft_spec={"method": "dflash", "num_speculative_tokens": 7}),
     "Huihui Qwen3.8 27B abliterated FP8 · vLLM": dict(
         backend="vllm", family="qwen", repo="munekazu/Huihui-Qwen3.8-27B-abliterated-FP8",
         revision="badcb1961b646b3bdf1fc9ebdd9727826a55a48f", size_gb=31, mtp="heads",
