@@ -55,7 +55,7 @@ class LLM:
     # what the reader is waiting for (word order, writing help, an asked translation), and background work.
     STORY, ASKED, BACKGROUND = 0, 1, 5
 
-    TRACE_FIELDS = ("kind", "chat_id", "mid", "try", "turn", "run", "by", "test", "tpl")
+    TRACE_FIELDS = ("kind", "chat_id", "mid", "try", "turn", "run", "by", "test", "tpl", "pv")
 
     def __init__(self, servers, tracer=None):
         self.servers = servers
@@ -80,7 +80,8 @@ class LLM:
 
     def trace(self, **fields):
         """with LLM_CLIENT.trace(kind="quest", chat_id=..., mid=...): requests this thread makes inside the block are
-        recorded in the trace with these fields (kind, chat_id, mid, try_ (the attempt), turn, run, by, test, tpl). Frames
+        recorded in the trace with these fields (kind, chat_id, mid, try_ (the attempt), turn, run, by, test, tpl,
+        pv: the prompt version). Frames
         nest like lane(): an inner one's fields win, a None clears one. A request outside any kind is kind "other". The
         frame (.set(**fields), .rids, .ids(kinds, try_))."""
         return _TraceFrame(self, self._trace_fields(fields))
@@ -132,7 +133,7 @@ class LLM:
                               "prompt_tokens": usage.get("prompt_tokens"), "output_tokens": usage.get("completion_tokens"),
                               "finish": acc.get("finish") or ("error" if err is not None else None), "try": attempt,
                               "error": self._short_error(err) if err is not None else "",
-                              "extra": {k: f[k] for k in ("by", "test", "tpl") if f.get(k)}})
+                              "extra": {k: f[k] for k in ("by", "test", "tpl", "pv") if f.get(k)}})
             if rid:
                 for fr in self._trace_stack():
                     fr.made.append((rid, kind, attempt))

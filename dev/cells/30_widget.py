@@ -604,6 +604,8 @@ class ChatApp:
                "boss_dispute": ("boss_result", {"id": "id", "qi": "qi"}),
                "rebuild_next": ("rebuild", {"lang": "lang"}), "rebuild_check": ("rebuild_result", {"id": "id"}),
                "quality_test": ("quality_test", {"rounds": "rounds"}), "quality_test_stop": ("quality_test", {}),
+               # the prompt versions (Quality checks)
+               "bandit_set": ("game", {"bandit_on": "on"}),
                # the reader (Phase 2): comprehension quests, the quiz, goals, the Me view
                "quest_answer": ("quest_answer", {"qid": "qid"}), "quiz_answer": ("quiz", {"root": "root"}),
                "quiz_dismiss": ("quiz", {"root": "root"}), "quiz_set": ("game", {"quiz_on": "on"}),
@@ -1582,6 +1584,13 @@ class ChatApp:
     def c_quality_test_stop(self):
         """Stop the quality test (aux quality_test with its state; the last progress event follows)."""
         self._game_answer("quality_test", lambda cid: self.learner.quality_test_stop())
+
+    def c_bandit_set(self, on=True):
+        """Prompt versions picked by how often each passes first time (on), or v1 only (off). Answers aux game."""
+        def fn(cid):
+            BANDIT.set_on(bool(on))
+            return self.learner.game_state(cid)
+        self._game_answer("game", fn, {"bandit_on": on})
 
     # pamor
     def c_fame_suggest(self):
