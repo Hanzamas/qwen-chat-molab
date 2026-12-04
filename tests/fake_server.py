@@ -85,6 +85,33 @@ def _game_reply(text):
         return {"content": json.dumps(GAME_QUESTS)}
     return None
 
+def _reader_reply(text, rules):
+    """The reader's opt-in answers (STATE["reader"] = {"fix": {wrong: (right, type)}}): a correction with "types", one
+    per fix that applies, in order."""
+    if "wrote this in a roleplay chat:" not in text or "Correct the" not in text:
+        return None
+    learner = text.split("wrote this in a roleplay chat:\n", 1)[1].split("\n\nCorrect the", 1)[0]
+    corrected, why, types = learner, [], []
+    for wrong, (right, kind) in (rules.get("fix") or {}).items():
+        if wrong in corrected:
+            corrected = corrected.replace(wrong, right)
+            why.append(f"'{right}', not '{wrong}'.")
+            types.append(kind)
+    return {"content": json.dumps({"corrected": corrected, "natural": corrected, "natural_tr": "", "natural_id": "",
+                                   "why": why, "types": types}, ensure_ascii=False)}
+
+
+def _quiz_reply(text):
+    """The comprehension quiz (GAME_QUIZ): a question about the first German line with its translation in the reply."""
+    import re
+    m = re.search(r'["„]([^"“„]+)["“]\s*\(([^)]+)\)', text.split("Return ONLY JSON")[0])
+    if not m:
+        return {"content": json.dumps({"q": "", "options": [], "answer": 0, "quote": ""})}
+    quote, en = m.group(1).strip(), m.group(2).strip()
+    return {"content": json.dumps({"q": "What does the line say?", "options": [en, "The tram is late.", "I am hungry."],
+                                   "answer": 0, "quote": quote, "quote_en": en}, ensure_ascii=False)}
+
+
 NARRATION = "\n\n".join(
     f"Paragraf {i} dimulai ketika Lotte membuka jendela dan udara dingin masuk ke kamar. "
     f"\"Es ist kalt heute.\" (Hari ini dingin.) katanya sambil merapatkan jaket. "
@@ -141,6 +168,12 @@ def _reply(body):
         hit = _game_reply(text)
         if hit is not None:
             return hit
+    if STATE.get("reader"):
+        hit = _reader_reply(text, STATE["reader"])
+        if hit is not None:
+            return hit
+    if "comprehension question in simple English" in text:
+        return _quiz_reply(text)
     last_role = msgs[-1]["role"]
     user_texts = " ".join(_last_text([m]) for m in msgs if m["role"] == "user")
     if "Make action choices" in text:

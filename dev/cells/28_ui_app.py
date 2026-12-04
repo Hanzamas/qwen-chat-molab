@@ -124,6 +124,9 @@ function render({ model, el }) {
     // game mode: its panel for the open chat, the word collection and its filter, the daily five, the boss, and per
     // chat the text inserted into the draft (phrase chips, writing help): it goes with the message as not typed
     game: null, coll: null, collF: "all", collN: 120, daily: null, boss: null, bossOpen: false, ins: new Map(),
+    // the reader: the comprehension quest being judged (its id), replies whose quick question is being answered
+    // (root -> when), the Me view and its request
+    pickWait: null, quizWait: new Map(), me: null, meWait: 0,
     // the trace (Debug tab) and the "Why?" view of replies (id -> {open, wait, error, lines, requests, n})
     trace: null, traceKind: "", traceWait: false, why: new Map(), sigWait: 0, sigText: "" };
   const rootActive = () => el.getRootNode().activeElement || document.activeElement;
@@ -725,7 +728,38 @@ function render({ model, el }) {
       ${it.partial ? `<div class="qr-partial">${icon("warn")}Reply cut off. <button class="qr-btn qr-sm" data-act="continue" data-id="${it.id}">Continue</button></div>` : ""}
       ${it.error ? `<div class="qr-error">${esc(it.error)}</div>` : ""}
       ${flags ? `<div class="qr-flags">${flags}<button class="qr-btn qr-sm" data-act="reroll" data-id="${it.id}">${icon("refresh")}Regenerate</button></div>` : ""}
-      ${facts}${choices}${statsLine(it.stats)}${actionsBar(it)}${whyHTML(it)}</div>`;
+      ${facts}${choices}${quizHTML(it)}${statsLine(it.stats)}${actionsBar(it)}${whyHTML(it)}</div>`;
+  }
+  // ---- the quick question under a German reply (game mode): optional, put away with one click, never a modal ----
+  function quizHTML(it) {
+    const z = it.quiz;
+    if (!z || typeof z !== "object" || !storyChat() || it.ooc) return "";
+    const opts = Array.isArray(z.options) ? z.options.map(String) : [];
+    if (!opts.length) return "";
+    const picked = z.picked == null ? null : Number(z.picked), done = picked != null, ans = Number(z.answer);
+    const wait = !done && state.quizWait.has(it.root);
+    const opt = (o, i) => {
+      const cls = done ? (i === ans ? " ok" : i === picked ? " miss" : "") : "";
+      return `<button type="button" class="qr-btn qr-sm qr-quiz-o${cls}" data-act="quiz-pick" data-root="${it.root}" data-i="${i}" lang="en"
+        ${done ? `aria-disabled="true" aria-pressed="${i === picked}"` : wait ? 'aria-disabled="true"' : ""}>${esc(o)}${done && i === ans ? '<span class="qr-sr"> (the answer)</span>' : ""}</button>`;
+    };
+    const res = !done ? (wait ? '<div class="qr-quiz-res qr-muted" role="status">Checking…</div>' : "")
+      : `<div class="qr-quiz-res" role="status">${z.right ? `${icon("check")}<b>Right!</b>` : `<b>Not this time.</b> <span>The answer: ${esc(opts[ans] ?? "")}</span>`}
+        ${z.quote ? `<div class="qr-quiz-quote"><span lang="de">${esc(z.quote)}</span>${z.quote_en ? ` <span class="qr-muted">(${esc(z.quote_en)})</span>` : ""}</div>` : ""}</div>`;
+    return `<div class="qr-quiz" role="group" aria-label="Quick question about this reply" data-quiz="${it.root}">
+      <div class="qr-quiz-h">${icon("help")}<b>Quick question</b><span class="qr-muted">optional</span>
+        <button type="button" class="qr-icon qr-xs" data-act="quiz-dismiss" data-root="${it.root}" title="Put the question away" aria-label="Put the quick question away">${icon("x")}</button></div>
+      <p class="qr-quiz-q" lang="en">${esc(z.q || "")}</p>
+      <div class="qr-quiz-opts">${opts.map(opt).join("")}</div>${res}</div>`;
+  }
+  // a reply's quick question changed here (answered, put away): its item is a new object, so it is drawn again
+  function quizPatch(root, quiz) {
+    const items = hist.items || [], i = items.findIndex((x) => x.kind === "bot" && x.root === root);
+    if (i < 0) return;
+    const it = { ...items[i] };
+    if (quiz) it.quiz = quiz; else delete it.quiz;
+    items[i] = it;
+    renderHistory();
   }
   // ---- "Why?": what the model did for a reply (its trace), in plain words; the raw records in a details block ----
   function whyHTML(it) {
@@ -778,6 +812,9 @@ function render({ model, el }) {
     // a cloze gap being typed in keeps its focus when its reply is redrawn
     const fa = rootActive(), czKey = fa && fa.classList && fa.classList.contains("cz") && list.contains(fa) ? fa.dataset.k : null;
     const czPos = czKey ? fa.selectionStart : 0;
+    // a quick question's control keeps the focus through a redraw (its twin; the reply's Why? once it is gone)
+    const qf = fa && fa.dataset && list.contains(fa) && /^quiz-/.test(fa.dataset.act || "") ? fa : null;
+    const qsel = qf ? `[data-act="${qf.dataset.act}"][data-root="${CSS.escape(qf.dataset.root || "")}"]${qf.dataset.i != null ? `[data-i="${CSS.escape(qf.dataset.i)}"]` : ""}` : "";
     for (const it of items) {
       const key = keyOf(it);
       keep.add(key);
@@ -785,7 +822,7 @@ function render({ model, el }) {
       let js = sigOf.get(it);
       if (js === undefined) { js = JSON.stringify(it); sigOf.set(it, js); }
       const sig = js + (state.learn ? "L" : "") + (state.avSig || "") + (it.root === state.lastBot ? "Z" : "")
-        + (state.trOpen.has(it.root) ? "T" : "") + state.lsig + whySig(it);
+        + (state.trOpen.has(it.root) ? "T" : "") + state.lsig + whySig(it) + (state.quizWait.has(it.root) ? "Q" : "");
       let node = els.get(key);
       if (!node || node._sig !== sig) {
         const tmp = document.createElement("div");
@@ -808,6 +845,10 @@ function render({ model, el }) {
     if (czKey) {
       const n = [...list.querySelectorAll("input.cz")].find((x) => x.dataset.k === czKey);
       if (n && n !== fa) { n.focus(); try { n.setSelectionRange(czPos, czPos); } catch (e) { /* not a text field */ } }
+    }
+    if (qf && !qf.isConnected) {
+      const n = list.querySelector(qsel) || list.querySelector(`.qr-msg[data-root="${CSS.escape(qf.dataset.root || "")}"] [data-act="why"]`);
+      if (n) n.focus({ preventScroll: true });
     }
     syncBusyBtns();
     reanchorCard();
@@ -1998,6 +2039,25 @@ function render({ model, el }) {
     return `<span class="qr-badge qr-qlang" aria-hidden="true">${l.toUpperCase()}</span><span class="qr-sr">${esc(LANG_NAMES[l] || l)} quest: </span>`; };
   const exampleHTML = (q, where) => (q && q.kind === "builder" && q.example ? `<details class="qr-qex" data-key="qex-${where}-${esc(q.id)}" ${state.open.has(`qex-${where}-${q.id}`) ? "open" : ""}>
     <summary>Show example</summary><div class="qr-qex-t" lang="en">${esc(q.example)}</div></details>` : "");
+  // the planner's reason for a quest (one plain line), and what its form asks for
+  const questWhy = (q) => (q && q.reason ? `<div class="qr-quest-why"><span class="qr-quest-why-k">Why this quest?</span> ${esc(q.reason)}</div>` : "");
+  const FORM_NOTE = { phrase: "Answer with a phrase: a phrase chip counts.", speak: "Say it out loud first, then write it." };
+  const formNote = (q) => (q && FORM_NOTE[q.form] ? `<div class="qr-quest-form">${esc(FORM_NOTE[q.form])}</div>` : "");
+  const activeQuest = (qid) => ((state.game && state.game.quests && state.game.quests.active) || []).find((x) => x.id === qid);
+  // a comprehension quest (Pick the meaning, Listen and pick): the line (or a Listen button, the line folded away) and
+  // three meanings to pick from, judged without the model
+  function pickHTML(q, where) {
+    if (!q || q.kind !== "pick") return "";
+    const opts = Array.isArray(q.options) ? q.options.map(String) : [], lang = qLangOf(q), wait = state.pickWait === q.id;
+    const key = `qline-${where}-${q.id}`;
+    const line = q.form === "listen"
+      ? `<div class="qr-row qr-wrap qr-pick-l"><button type="button" class="qr-btn qr-sm" data-act="quest-listen" data-qid="${esc(q.id)}" aria-label="Listen to the line">${icon("volume")}Listen</button>
+        <details class="qr-pick-show" data-key="${esc(key)}" ${state.open.has(key) ? "open" : ""}><summary>Show the line</summary><div class="qr-pick-line" lang="${lang}">${esc(q.phrase || "")}</div></details></div>`
+      : `<div class="qr-pick-line" lang="${lang}">${esc(q.phrase || "")}</div>`;
+    return `<div class="qr-pick">${line}<div class="qr-pick-opts" role="group" aria-label="What does it mean?">${opts.map((o, i) =>
+      `<button type="button" class="qr-btn qr-sm qr-pick-o" data-act="quest-pick" data-qid="${esc(q.id)}" data-i="${i}" lang="en" ${wait ? 'aria-disabled="true"' : ""}>${esc(o)}</button>`).join("")}</div>
+      ${wait ? '<div class="qr-muted" role="status">Checking…</div>' : ""}</div>`;
+  }
   function renderQuest() {
     const box = $(".qr-quest");
     const qs = gameOn() ? ((state.game.quests || {}).active || []) : [];
@@ -2009,7 +2069,7 @@ function render({ model, el }) {
       <button type="button" class="qr-icon qr-xs qr-quest-tog" data-act="quest-min" aria-expanded="${!min}" title="${min ? "Show the quest" : "Hide the quest details"}" aria-label="${min ? "Show the quest" : "Hide the quest details"}">${icon("down")}</button></div>`;
     box.innerHTML = head + (min ? "" : qs.map((q, i) => {
       const hints = (q.hint_chunks || []).map(chunkBy).filter(Boolean);
-      return `<div class="qr-quest-row">${i ? `<b class="qr-quest-t2">${qLangBadge(q)}${esc(q.title)}</b>` : ""}<div class="qr-quest-goal">${esc(q.goal)}</div>${exampleHTML(q, "s")}
+      return `<div class="qr-quest-row">${i ? `<b class="qr-quest-t2">${qLangBadge(q)}${esc(q.title)}</b>` : ""}<div class="qr-quest-goal">${esc(q.goal)}</div>${questWhy(q)}${formNote(q)}${pickHTML(q, "s")}${exampleHTML(q, "s")}
         ${hints.length ? `<div class="qr-quest-hints" role="group" aria-label="Phrases for this quest">${hints.map(chunkChip).join("")}</div>` : ""}
         <div class="qr-quest-acts">${questClaimBtn(q)}${questBadBtn(q)}</div></div>`;
     }).join(""));
@@ -2049,6 +2109,7 @@ function render({ model, el }) {
       case "level_up": cheer("qr-cheer-level", `Level up! ${L ? `${L} ` : ""}${ev.band || ""}`.trim(), BAND_NAMES[ev.band] ? `${BAND_NAMES[ev.band]} now. The story's ${L || "language"} grows with you.` : "", "trophy", true); break;
       case "quest_done": cheer("qr-cheer-quest", `Quest done: ${q.title || ""}`, ev.why || "Nice one.", "flag"); break;
       case "quest_new": cheer("qr-cheer-new", `New quest: ${q.title || ""}`, q.goal || "", "target"); break;
+      case "quest_missed": cheer("qr-cheer-fix", "Not this time", q.why || "", "flag"); break;  // a comprehension quest: the meaning, nothing lost
       case "quest_fix":  // the correction looked at a builder quest's sentence (unchecked: the XP float says enough)
         if (ev.right && ev.checked) cheer("qr-cheer-quest", "And it's right!", `${q.title || ""} ✓`, "check");
         else if (!ev.right && ev.fix) cheer("qr-cheer-fix", `Almost! ${q.title || ""}`.trim(), String(ev.fix).replace(/^Almost! /, ""), "flag");
@@ -2112,8 +2173,13 @@ function render({ model, el }) {
     else if (b.full && b.next_band) body = `<span class="qr-muted">Bar full. The boss is back ${esc(when || "soon")}.</span>`;
     else if (!b.next_band && !r.next_band) body = `<span class="qr-muted">Top level. The next practice voicemail comes ${esc(when || "soon")}.</span>`;
     else body = `<span class="qr-muted">Fill the bar to meet the boss for ${esc(b.next_band || r.next_band || "")}.</span>`;
-    return `<div class="qr-gboss" data-lang="${lang}"><div class="qr-gboss-l">${icon("phone")}${body}${b.ready ? '<span class="qr-badge qr-ready">Ready</span>' : ""}</div>${b.ready ? start : ""}</div>`;
+    // a long session or many misses lately: a friendly line (it never blocks anything), on the first card only
+    const tired = lang === gameLangs(state.game || {})[0] ? String(planOf(state.game).tired_line || "") : "";
+    return `<div class="qr-gboss" data-lang="${lang}"><div class="qr-gboss-l">${icon("phone")}${body}${b.ready ? '<span class="qr-badge qr-ready">Ready</span>' : ""}</div>${b.ready ? start : ""}
+      ${tired ? `<div class="qr-tired">${icon("clock")}<span>${esc(tired)}</span></div>` : ""}</div>`;
   }
+  // the planner's state in the game panel: goals, tiredness, the quick question switch
+  const planOf = (g) => (g && g.plan && typeof g.plan === "object" ? g.plan : {});
   function readerCardHTML(g, lang) {
     const r = readerOf(g, lang), b = bossOf(g, lang), L = LANG_NAMES[lang] || "German", p = pct(r.progress), band = r.band || "A0";
     const val = Number(r.value) || 0;
@@ -2159,6 +2225,10 @@ function render({ model, el }) {
     builder_typo_fixed: ["small typo in a quest word forgiven", "small typos in quest words forgiven"],
     builder_claim_ok: ["quest the check missed, found when you asked", "quests the check missed, found when you asked"],
     builder_claim_no: ["quest check you asked for, not found yet", "quest checks you asked for, not found yet"],
+    quiz_shape: ["quick question in a broken form dropped", "quick questions in a broken form dropped"],
+    quiz_quote: ["quick question without a line from the reply dropped", "quick questions without a line from the reply dropped"],
+    quiz_options: ["quick question with repeated options dropped", "quick questions with repeated options dropped"],
+    quiz_match: ["quick question whose answer did not fit the line dropped", "quick questions whose answer did not fit the line dropped"],
   };
   function gateText(k, n, L) {
     const lab = GATE_TEXT[k] || [String(k).replace(/_/g, " "), String(k).replace(/_/g, " ")];
@@ -2233,7 +2303,7 @@ function render({ model, el }) {
       const hints = (q.hint_chunks || []).map(chunkBy).filter(Boolean);
       return `<div class="qr-gquest" data-lang="${qLangOf(q)}"><div class="qr-gquest-top">${icon("flag")}${qLangBadge(q)}<b>${esc(q.title)}</b>
           ${questClaimBtn(q)}<button type="button" class="qr-btn qr-sm" data-act="quest-skip" data-qid="${esc(q.id)}" aria-label="Skip the quest ${esc(q.title)}">Skip</button>${questBadBtn(q)}</div>
-        <div class="qr-gquest-goal">${esc(q.goal)}</div>${exampleHTML(q, "p")}${hints.length ? `<div class="qr-quest-hints" role="group" aria-label="Phrases for this quest">${hints.map(chunkChip).join("")}</div>` : ""}</div>`;
+        <div class="qr-gquest-goal">${esc(q.goal)}</div>${questWhy(q)}${formNote(q)}${pickHTML(q, "p")}${exampleHTML(q, "p")}${hints.length ? `<div class="qr-quest-hints" role="group" aria-label="Phrases for this quest">${hints.map(chunkChip).join("")}</div>` : ""}</div>`;
     }).join("");
     const full = act.length >= 2, langs = gameLangs(g), enBusy = act.some((q) => q.lang === "en");
     const newBtn = (lang) => {
@@ -2315,12 +2385,49 @@ function render({ model, el }) {
     }
     return `<div class="qr-gcard qr-rebuild" data-lang="${lang}"><div class="qr-gsec-h">${icon("swap")}<b>Rebuild</b><span class="qr-muted">${esc(CARD_NAMES[lang] || L)}</span></div>${pick}${body}</div>`;
   }
+  // ---- the reader: the quick question switch, goals and the Me view ----
+  const quizOn = (g) => !!planOf(g).quiz_on;
+  const quizRowHTML = (g) => (g.lang === "en" ? "" : `<div class="qr-en-row qr-quiz-row"><span class="qr-en-l"><b>Quick questions</b><span class="qr-muted">Now and then a small question about a German reply. Optional; right the first time gives a little XP.</span></span>
+    <button type="button" class="qr-switch" role="switch" aria-checked="${quizOn(g)}" data-act="quiz-toggle" aria-label="Quick questions after German replies">${quizOn(g) ? "On" : "Off"}</button></div>`);
+  function goalsHTML(g) {
+    const p = planOf(g), opts = Array.isArray(p.goal_options) ? p.goal_options.filter((o) => o && o.id) : [];
+    const mine = Array.isArray(p.goals) ? p.goals.map(String) : [];
+    if (!opts.length) return "";
+    return `<fieldset class="qr-goals"><legend>My goals <span class="qr-muted">(optional, up to two)</span></legend>
+      <div class="qr-row qr-wrap">${opts.map((o) => { const on = mine.includes(o.id), full = !on && mine.length >= 2;
+        return `<button type="button" class="qr-chip${on ? " on" : ""}" data-act="goal" data-goal="${esc(o.id)}" aria-pressed="${on}" ${full ? 'aria-disabled="true" title="Two goals at most. Unpick one first."' : ""}>${on ? icon("check") : ""}${esc(o.label || o.id)}</button>`; }).join("")}</div>
+      <div class="qr-help">Quests lean towards your goals.</div></fieldset>`;
+  }
+  // what the reader knows, from what they did: per language its band, role, what is mastered, strengths, weaknesses
+  function meLangHTML(x) {
+    const list = (k, a) => (Array.isArray(a) && a.length ? `<div class="qr-me-l"><span class="qr-me-k">${k}</span><ul>${a.map((s) => `<li>${esc(s)}</li>`).join("")}</ul></div>` : "");
+    const sup = x.role === "support", good = list("You're good at", x.good_at), prac = list("Worth practising", x.practise);
+    return `<section class="qr-me-lang" data-lang="${esc(x.lang)}" aria-label="${esc(x.label || x.lang)}">
+      <div class="qr-me-h"><b>${esc(x.label || x.lang)}</b>${x.band ? `<span class="qr-badge">${esc(x.band)}</span>${starsHTML(x.stars)}` : ""}</div>
+      <div class="qr-me-role">${esc(x.role_line || "")}</div>
+      ${sup ? "" : `<div class="qr-me-n">${fmtN(Number(x.words_mastered) || 0)} ${Number(x.words_mastered) === 1 ? "word" : "words"} mastered · ${fmtN(Number(x.patterns_mastered) || 0)} ${esc(x.patterns_label || "patterns")} mastered</div>
+        ${good || prac ? `${good}${prac}` : '<div class="qr-muted">Play a little and this fills in.</div>'}`}</section>`;
+  }
+  function meHTML() {
+    const m = state.me;
+    const body = !m ? '<div class="qr-muted">Loading…</div>' : m.error ? `<div class="qr-muted">${esc(m.error)}</div>`
+      : (Array.isArray(m.langs) ? m.langs.filter((x) => x && typeof x === "object") : []).map(meLangHTML).join("");
+    return `<details class="qr-gme" data-key="g-me" ${state.open.has("g-me") ? "open" : ""}><summary>${icon("right", "qr-sum-i")}<b>Me</b><span class="qr-muted">What you know, from what you did</span></summary>
+      <div class="qr-me">${body}</div></details>`;
+  }
+  // the Me view is asked for when it opens (and again each time), or when it shows open without data
+  function wantMe(again = false) {
+    if (!gameOn() || drawer.hidden || state.tab !== "learn" || state.meWait || (state.me && !again)) return;
+    state.meWait = ask("me", "me");
+    clearTimeout(state.meTimer);
+    state.meTimer = setTimeout(() => { if (state.meWait) { state.meWait = 0; if (!state.me) { state.me = { error: "Nothing came back. Close and open it again." }; renderPlay(); } } }, 30000);
+  }
   function playInner() {
     const c = get("chat"), g = state.game && state.game.chat_id === c.id ? state.game : null;
     const h = (on) => `<h4>${icon("gamepad")}Play <span class="qr-play-sw">${gameSwitch(on)}</span></h4>`;
     if (!g) return `${h(false)}<div class="qr-muted">Loading…</div>`;
     if (!g.on) return `${h(false)}<div class="qr-muted">Game mode turns the story into play: German sized to your level, quests, phrases to try, a word collection and a boss that opens each new level. No penalties.</div>`;
-    return `${h(true)}${enTrackHTML(g)}${readersHTML(g)}${questsHTML(g)}${rebuildHTML(g)}${dailyHTML(g)}${collHTML(g)}${badgesHTML(g)}${qualityHTML(g)}`;
+    return `${h(true)}${enTrackHTML(g)}${quizRowHTML(g)}${readersHTML(g)}${meHTML()}${goalsHTML(g)}${questsHTML(g)}${rebuildHTML(g)}${dailyHTML(g)}${collHTML(g)}${badgesHTML(g)}${qualityHTML(g)}`;
   }
   function playHTML() {
     const c = get("chat");
@@ -2329,7 +2436,7 @@ function render({ model, el }) {
   // The control that has focus in the drawer, as a selector that finds its twin after a redraw ("" for none).
   function focusKey(n) {
     if (!n || !dbody.contains(n)) return "";
-    if (n.dataset && n.dataset.act) return ["act", "id", "r", "dir", "grade", "kind", "qid", "lang", "i"].filter((k) => n.dataset[k] != null)
+    if (n.dataset && n.dataset.act) return ["act", "id", "r", "dir", "grade", "kind", "qid", "lang", "i", "goal", "root"].filter((k) => n.dataset[k] != null)
       .map((k) => `[data-${k}="${CSS.escape(n.dataset[k])}"]`).join("");
     if (n.tagName === "SUMMARY") {
       const d = n.closest("details[data-key]");
@@ -2357,7 +2464,7 @@ function render({ model, el }) {
     refocus(k, box);
   }
   const QT_SWAP = { '[data-act="qt-run"]': '[data-act="qt-stop"]', '[data-act="qt-stop"]': '[data-act="qt-run"]' };
-  function renderGame() { renderQuest(); renderPhrases(); renderPlay(); wantColl(); }
+  function renderGame() { renderQuest(); renderPhrases(); renderPlay(); wantColl(); if (state.open.has("g-me")) wantMe(); }
   // ---- the daily five (the deck's review cards, five a day) ----
   function dailyStart(d) {
     const cards = Array.isArray(d.cards) ? d.cards : [];
@@ -2369,6 +2476,17 @@ function render({ model, el }) {
   // its translation: "tr" in "tr_lang" (Indonesian for an English boss); an older boss has only "en"
   const bossTr = (d) => String(d.tr ?? d.en ?? "");
   const bossTrLang = (d) => (d.tr_lang === "id" ? "id" : "en");
+  // German at A0/A1: phrase chips under the boss reply; a phrase is a full answer there
+  function bossChipsHTML(lang) {
+    const g = state.game;
+    if (lang !== "de" || !g || !["A0", "A1"].includes(readerOf(g, "de").band)) return "";
+    const chs = (Array.isArray(g.chunks) ? g.chunks : []).filter((c) => c && c.text).slice(0, 8);
+    if (!chs.length) return "";
+    return `<div class="qr-boss-chips"><div class="qr-help">A phrase counts as a full answer at your level.</div>
+      <div class="qr-row qr-wrap" role="group" aria-label="Phrases for your reply">${chs.map((ch) => {
+        const tip = [ch.en ? `EN: ${ch.en}` : "", ch.id_ ? `ID: ${ch.id_}` : ""].filter(Boolean).join(" · ");
+        return `<button type="button" class="qr-phrase" data-act="boss-chip" data-text="${esc(ch.text)}" title="${esc(tip)}" aria-label="Insert ${esc(ch.text)} into your reply${tip ? ` (${esc(tip)})` : ""}"><span lang="de">${esc(ch.text)}</span></button>`; }).join("")}</div></div>`;
+  }
   function bossHTML() {
     const B = state.boss, d = B.d, lang = d.lang === "en" ? "en" : "de";
     const qs = Array.isArray(d.questions) ? d.questions : [];
@@ -2402,6 +2520,7 @@ function render({ model, el }) {
       ${qs.map((q, i) => `<fieldset class="qr-bq"><legend>${i + 1}. ${esc(q.q)}</legend>${(q.options || []).map((o, j) =>
         `<label class="qr-check"><input type="radio" name="qr-bq-${i}" value="${j}"> <span>${esc(o)}</span></label>`).join("")}</fieldset>`).join("")}
       <label class="qr-boss-rl">${esc(d.reply_prompt || "Answer in a few words.")}<textarea class="qr-boss-reply" rows="2" lang="${lang}" aria-label="Your reply"></textarea></label>
+      ${bossChipsHTML(lang)}
       ${d.reply_example ? `<details class="qr-qex qr-boss-ex" data-key="boss-ex"><summary>Show example</summary><div class="qr-qex-t" lang="en">${esc(d.reply_example)}</div></details>` : ""}
       <div class="qr-boss-err qr-muted" role="status"></div>
       <div class="qr-row"><button type="button" class="qr-btn qr-primary" data-act="boss-submit">${icon("send")}Submit</button></div></div>`;
@@ -2820,8 +2939,10 @@ function render({ model, el }) {
   listen("toggle", (e) => {
     const d = e.target;
     if (!(d instanceof HTMLDetailsElement) || !d.dataset.key) return;
+    const was = state.open.has(d.dataset.key);  // a redraw makes an open one again: not opened by the reader
     d.open ? state.open.add(d.dataset.key) : state.open.delete(d.dataset.key);
     if (d.dataset.key === "g-coll" && d.open) wantColl();
+    if (d.dataset.key === "g-me" && d.open && !was) wantMe(true);
   }, true);
   $(".qr-file-db").addEventListener("change", (e) => {
     const f = e.target.files?.[0]; e.target.value = "";
@@ -3266,6 +3387,51 @@ function render({ model, el }) {
         copyText(ms.map((x) => JSON.stringify(x)).join("\n")).then((ok) => (ok ? toast(`Copied ${fmtN(ms.length)} ${ms.length === 1 ? "line" : "lines"}.`) : toast("Could not copy here. Select the text and press Ctrl+C.", "warn"))); break; }
       case "quest-skip": { const qid = btn.dataset.qid; if (!qid || !guard(`skip-${qid}`, 3000)) break;
         ask("quest_skip", "game", { qid }); break; }
+      // the reader: comprehension quests, the quick question, goals
+      case "quest-listen": { const q = activeQuest(btn.dataset.qid); if (!q || !q.phrase) break;
+        markHeard(String(q.phrase)); speak([{ text: String(q.phrase), lang: qLangOf(q) }]); break; }
+      case "quest-pick": { const qid = btn.dataset.qid, i = Number(btn.dataset.i);
+        if (!qid || !(i >= 0) || state.pickWait || !activeQuest(qid)) break;
+        state.pickWait = qid; state.pickFrom = btn.closest(".qr-quest") ? "s" : "p";
+        ask("quest_answer", "quest_answer", { qid, choice: i });
+        const sel = `${state.pickFrom === "s" ? ".qr-quest" : ".qr-play"} [data-act="quest-pick"][data-qid="${CSS.escape(qid)}"][data-i="${i}"]`;
+        renderGame();
+        { const nb = $(sel); if (nb && rootActive() !== nb) nb.focus({ preventScroll: true }); }
+        clearTimeout(state.pickTimer); state.pickTimer = setTimeout(() => { if (state.pickWait) { state.pickWait = null; renderGame(); failToast("No answer came back. Try again."); } }, 30000); break; }
+      case "quiz-pick": { const root = Number(btn.dataset.root), i = Number(btn.dataset.i);
+        if (!(root > 0) || !(i >= 0) || btn.getAttribute("aria-disabled") === "true" || state.quizWait.has(root)) break;
+        state.quizWait.set(root, Date.now());
+        send("quiz_answer", { root, choice: i });  // no request id: answers to two replies' questions both count
+        renderHistory();
+        clearTimeout(state.quizTimer); state.quizTimer = setTimeout(() => { if (state.quizWait.size) { state.quizWait.clear(); renderHistory(); failToast("No answer came back. Try again."); } }, 30000); break; }
+      case "quiz-dismiss": { const root = Number(btn.dataset.root); if (!(root > 0)) break;
+        state.quizWait.delete(root);
+        quizPatch(root, null);  // it goes at once; the history follows
+        send("quiz_dismiss", { root }); break; }
+      case "quiz-toggle": { const g = state.game; if (!g || !guard("quiz-toggle", 1200)) break;
+        const on = !quizOn(g); ask("quiz_set", "game", { on }); g.plan = { ...planOf(g), quiz_on: on };
+        renderPlay('[data-act="quiz-toggle"]'); break; }
+      case "goal": { const g = state.game, gid = btn.dataset.goal; if (!g || !gid) break;
+        const p = planOf(g), mine = Array.isArray(p.goals) ? p.goals.map(String) : [], at = mine.indexOf(gid);
+        if (at < 0 && mine.length >= 2) { toast("Two goals at most. Unpick one first."); break; }
+        if (!guard(`goal-${gid}`, 500)) break;
+        state.goalsPrev = Array.isArray(p.goals) ? p.goals.slice() : [];
+        if (at >= 0) mine.splice(at, 1); else mine.push(gid);
+        g.plan = { ...p, goals: mine }; ask("goals_set", "game", { goals: mine });
+        renderPlay(`[data-act="goal"][data-goal="${CSS.escape(gid)}"]`); break; }
+      case "boss-chip": { const B = state.boss, ta = modalBody.querySelector(".qr-boss-reply"); if (!B || !ta || B.result || B.checking) break;
+        const t = String(btn.dataset.text || "").trim(); if (!t) break;
+        const v = ta.value, s = Number.isInteger(ta.selectionStart) ? ta.selectionStart : v.length;
+        const e2 = Number.isInteger(ta.selectionEnd) ? Math.max(s, ta.selectionEnd) : s;
+        let before = v.slice(0, s), after = v.slice(e2);
+        if (before && !/\s$/.test(before)) before += " ";
+        if (after && !/^[\s.,!?;:)]/.test(after)) after = ` ${after}`;
+        ta.value = before + t + after;
+        const slot = t.indexOf("___"), at = before.length + (slot >= 0 ? slot : t.length);
+        ta.focus({ preventScroll: true }); ta.setSelectionRange(at, slot >= 0 ? at + 3 : at);
+        // its fixed parts go with the reply as inserted: a phrase is a full attempt at A0/A1
+        const parts = t.split("___").map((x) => x.replace(/\s+/g, " ").trim()).filter((x) => /\p{L}/u.test(x));
+        B.ins = [...new Set([...(B.ins || []), ...parts])].slice(-20); break; }
       case "quest-bad": { const qid = btn.dataset.qid; if (!qid || state.questWait || !guard(`bad-${qid}`, 3000)) break;
         state.questWait = ask("quest_bad", "quest", { qid });
         const Q = state.game && state.game.quests;  // it goes at once; the fresh panel follows
@@ -3297,7 +3463,8 @@ function render({ model, el }) {
         if (answers.some((x) => x < 0)) { B.err = "Pick an answer for each question (a guess is fine)."; bossSync(); break; }
         const ta = modalBody.querySelector(".qr-boss-reply");
         B.reply = ta ? ta.value.trim() : ""; B.err = ""; B.checking = true; B.answers = answers;
-        ask("boss_check", "boss_result", { id: B.d.id, answers, reply: B.reply });
+        const ins = B.reply ? (B.ins || []).filter((x) => B.reply.includes(x)) : [];  // phrase chips still in the reply
+        ask("boss_check", "boss_result", { id: B.d.id, answers, reply: B.reply, ...(ins.length ? { inserted: ins } : {}) });
         clearTimeout(B.timer); B.timer = setTimeout(() => { if (state.boss === B && B.checking) { B.checking = false; B.err = "No answer came back. Try again."; bossSync(); } }, 120000);
         bossSync(); break; }
       case "daily-start": if (state.dailyWait) break; state.dailyWait = ask("daily", "daily"); renderPlay(); break;
@@ -3431,6 +3598,11 @@ function render({ model, el }) {
       if (failed) {
         failToast(String(d.error));
         if (state.game && "en" in d) { if (state.game.en_on === d.en) { state.game.en_on = !d.en; renderGame(); } }  // the English track switch back
+        else if (state.game && "quiz_on" in d) {  // the quick question switch back
+          const p = planOf(state.game);
+          if (p.quiz_on === !!d.quiz_on) { state.game.plan = { ...p, quiz_on: !d.quiz_on }; renderGame(); }
+        }
+        else if (state.game && "goals" in d) { state.game.plan = { ...planOf(state.game), goals: state.goalsPrev || [] }; renderGame(); }
         else if (state.game && "on" in d && state.game.on === d.on) { state.game.on = !d.on; renderGame(); }
         return;
       }
@@ -3452,6 +3624,34 @@ function render({ model, el }) {
       if (failed) failToast(String(d.error));
       else if (d && !d.used && d.line) toast(String(d.line), "info", true);  // done: the quest_done celebration says it
       renderGame();
+    }
+    // the reader: a comprehension quest judged (the celebration says right or the meaning), a reply's quick question,
+    // the Me view
+    else if (a.kind === "quest_answer") {
+      if (!state.pickWait) return;
+      const from = state.pickFrom;
+      state.pickWait = null; clearTimeout(state.pickTimer);
+      if (failed) { failToast(String(d.error)); renderGame(); return; }
+      if (state.game && d && d.quests && typeof d.quests === "object" && !Array.isArray(d.quests)) state.game.quests = d.quests;
+      renderGame();
+      const f = rootActive();
+      if (f && f !== document.body && f.isConnected && el.contains(f)) return;
+      if (from === "s") { const tog = $(".qr-quest:not([hidden]) .qr-quest-tog"); (tog || input).focus({ preventScroll: true }); }
+      else refocus("[data-qhead]");
+    }
+    else if (a.kind === "quiz") {
+      const root = Number(d && d.root);
+      if (root) state.quizWait.delete(root);
+      if (!state.quizWait.size) clearTimeout(state.quizTimer);
+      if (failed) { failToast(String(d.error)); renderHistory(); return; }
+      if (!root || !d || typeof d !== "object") return;
+      if (d.dismissed) quizPatch(root, null);
+      else if ("quiz" in d) quizPatch(root, d.quiz && typeof d.quiz === "object" ? d.quiz : null);
+    }
+    else if (a.kind === "me") {
+      state.meWait = 0; clearTimeout(state.meTimer);
+      state.me = failed ? { error: String(d.error) } : d && typeof d === "object" && !Array.isArray(d) ? d : { error: "Nothing came back. Close and open it again." };
+      renderPlay();
     }
     else if (a.kind === "quest") {
       if (!state.questWait) return;
@@ -3720,6 +3920,8 @@ function render({ model, el }) {
       // game mode: the panel comes with the chat (the server sends it when the game is on there)
       state.game = null; state.coll = null; state.collWait = false; state.daily = null; state.dailyWait = 0; state.questWait = 0; state.bossWait = 0;
       state.claimWait = 0; clearTimeout(state.claimTimer);
+      state.pickWait = null; clearTimeout(state.pickTimer); state.quizWait.clear(); clearTimeout(state.quizTimer);
+      state.me = null; state.meWait = 0; clearTimeout(state.meTimer);
       if (prev === undefined) askGame();  // a page (re)loaded: ask, the chat was opened before it was there
       for (const [k, w] of [...state.sttWait]) { clearTimeout(w.timer); state.sttWait.delete(k); w.onState("idle"); }
       renderHw();

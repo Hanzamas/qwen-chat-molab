@@ -707,16 +707,18 @@ class Reader:
         return out | set(Freq.tokens(cls.EXAMPLES.get(code, "")))
 
     @classmethod
-    def amount(cls, lines, code, band, skip=()):
+    def amount(cls, lines, code, band, skip=(), known=(), unknown=()):
         """Whether the target-language lines of a reply suit a reader at a beginner band (no model involved). None when
         they do (or the band has no limits), else {"lines", "longest", "coverage", "max_lines", "max_words", "top",
-        "why": [what is over], "way_over": twice the lines or the words}."""
+        "why": [what is over], "way_over": twice the lines or the words}. known / unknown: the reader's own evidence
+        (the profile): known words count as everyday words, unknown ones never do."""
         if band not in cls.LIMITS or not lines:
             return None
         max_lines, max_words, top = cls.LIMITS[band]
         sizes = [len(Freq.tokens(x)) for x in lines]
         longest = max(sizes)
-        cover = Freq.coverage(" ".join(lines), code, top, skip=skip, known=cls.known(code, band))
+        cover = Freq.coverage(" ".join(lines), code, top, skip=skip, known=cls.known(code, band) | set(known or ()),
+                              unknown=unknown)
         why = []
         if max_lines and len(lines) > max_lines:
             why.append(f"{len(lines)} lines (at most {max_lines})")

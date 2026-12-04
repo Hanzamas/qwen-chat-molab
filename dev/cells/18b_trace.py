@@ -289,7 +289,7 @@ class SignalLog:
     (StoreQueue): they never wait, and a failure is ignored. Nothing here is ever trusted for XP."""
 
     KINDS = ("hover", "listen", "relisten", "shadow", "answer_ms", "quest_skip", "quest_giveup", "quest_bad", "too_hard",
-             "too_easy", "claim", "quest_done", "correction", "rebuild", "card", "boss_answer", "boss_reply")
+             "too_easy", "claim", "quest_done", "correction", "rebuild", "card", "boss_answer", "boss_reply", "quiz")
     PAGE_KINDS = ("hover", "listen", "relisten", "shadow")  # the page's own (c_signals); values 0..1
     KEEP, PRUNE_EVERY = 20000, 200
     BATCH_MAX = 200    # page signals per command at most
@@ -302,6 +302,7 @@ class SignalLog:
         self.writer = writer or StoreQueue(store)
         self._n = 0
         self._lock = threading.Lock()
+        self.after = []   # fn(conn) run by the writer right after the rows went in (the reader's profile); errors ignored
 
     @classmethod
     def item(cls, item):
@@ -368,6 +369,11 @@ class SignalLog:
 
         def op(conn):
             conn.executemany("INSERT INTO signals (at, chat_id, lang, kind, item, value) VALUES (?, ?, ?, ?, ?, ?)", rows)
+            for fn in list(self.after):  # before the prune: nothing is pruned before the profile read it
+                try:
+                    fn(conn)
+                except Exception:
+                    pass
             if prune:
                 conn.execute("DELETE FROM signals WHERE id <= (SELECT id FROM signals ORDER BY id DESC LIMIT 1 OFFSET ?)",
                              (keep,))

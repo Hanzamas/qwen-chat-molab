@@ -3,6 +3,24 @@ class EngineView:
 
     DISPLAY_LIMIT = 150
 
+    @staticmethod
+    def quiz_digest(text):
+        """The hash that ties a reply's quiz to its text (like the Indonesian version's): an edit or a reroll makes a
+        new text, and the old quiz no longer shows."""
+        return hashlib.sha1((text or "").encode("utf-8")).hexdigest()[:16]
+
+    @classmethod
+    def public_quiz(cls, quiz, content):
+        """A reply's comprehension quiz as the page sees it (None when there is none for this text, or it was put
+        away): {"q", "options", "picked", "right"}, and the answer with its quote only once it was answered."""
+        if not isinstance(quiz, dict) or quiz.get("dismissed") or quiz.get("h") != cls.quiz_digest(content):
+            return None
+        out = {"q": quiz.get("q"), "options": list(quiz.get("options") or []), "picked": quiz.get("picked"),
+               "right": quiz.get("right")}
+        if quiz.get("picked") is not None:
+            out.update(answer=quiz.get("answer"), quote=quiz.get("quote"), quote_en=quiz.get("quote_en"))
+        return out
+
     def display(self, chat_id, limit=None):
         """History for the UI: user messages and bot turns (assistant + tool messages folded together)."""
         if not chat_id:
@@ -98,6 +116,10 @@ class EngineView:
                 for key in ("nouns", "hard"):
                     if key in root_meta:
                         it[key] = root_meta[key]
+                if root_meta.get("quiz"):  # game mode: the comprehension quiz for exactly this text
+                    quiz = self.public_quiz(root_meta["quiz"], it["content"])
+                    if quiz:
+                        it["quiz"] = quiz
         limit = limit or self.DISPLAY_LIMIT
         return {"items": items[-limit:], "total": len(items), "chapters": sorted(
             ({"id": mid, "title": t, "n": pos[mid] + 1} for mid, t in chapters.items() if mid in pos), key=lambda x: x["n"])}

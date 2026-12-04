@@ -71,19 +71,22 @@ class Freq:
         return ""
 
     @classmethod
-    def coverage(cls, text_or_words, lang, top, skip=(), known=()):
+    def coverage(cls, text_or_words, lang, top, skip=(), known=(), unknown=()):
         """The share of the words (a text, or a list of words) among the `top` most common words of the language. Words
-        in `skip` (names) are left out; words in `known` (ones the reader is known to have met) count as common. 1.0
-        when no word is left."""
+        in `skip` (names) are left out; words in `known` (ones the reader is known to have met) count as common; words
+        in `unknown` (the reader's profile says they are not known yet) never do. 1.0 when no word is left."""
         words = cls.tokens(text_or_words) if isinstance(text_or_words, str) else \
             [t for w in text_or_words for t in cls.tokens(w)]
         skip = {t for s in skip or () for t in cls.tokens(s)}
         known = {t for s in known or () for t in cls.tokens(s)}
+        unknown = {t for s in unknown or () for t in cls.tokens(s)}
         words = [w for w in words if w and w not in skip]
         if not words:
             return 1.0
         hit = 0
         for w in words:
+            if w in unknown:
+                continue
             r = cls.rank(w, lang)
             hit += w in known or (r is not None and r <= top)
         return hit / len(words)
