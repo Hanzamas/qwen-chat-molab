@@ -1960,6 +1960,12 @@ function render({ model, el }) {
       case "star": { const n = Math.max(0, Math.min(5, Number(ev.stars) || 0));
         cheer("qr-cheer-star", n >= 5 ? "Five stars!" : `Star ${n} of 5`, `${L ? `${L} ` : ""}${ev.band || ""}${n >= 5 ? ": the bar is full." : ". Keep going!"}`, "star"); break; }
       case "boss_ready": cheer("qr-cheer-boss", "Boss unlocked!", `Your ${L || "level"} bar is full. Beat the boss in Play to reach ${ev.next_band || "the next level"}.`, "phone", true); break;
+      case "quality_test": {  // progress, no celebration; the game panel follows
+        const t = qtOf(state.game);
+        if (t) { t.done = Number(ev.done) || 0; t.total = Number(ev.total) || t.total; if (ev.finished) { t.running = false; t.stopped = !!ev.stopped; } else t.running = true; }
+        if (ev.finished) { state.qtStop = false; toast(ev.stopped ? "The quality test stopped. What it made so far is in Quality checks." : "The quality test is done. See Quality checks."); }
+        renderPlay();
+        break; }
       case "xp":
         xpFloat(ev.gain);
         if (ev.reader && state.game) {
@@ -2027,6 +2033,7 @@ function render({ model, el }) {
   // what the quality checks caught (game_state quality), in words
   const GATE_TEXT = {
     boss_wrong_key: ["wrong answer key caught", "wrong answer keys caught"],
+    boss_match: ["boss question answered by matching words set aside", "boss questions answered by matching words set aside"],
     boss_guessable: ["guessable boss question set aside", "guessable boss questions set aside"],
     boss_options: ["boss question with repeated options dropped", "boss questions with repeated options dropped"],
     boss_level: ["voicemail too hard for the level, written again", "voicemails too hard for the level, written again"],
@@ -2049,13 +2056,61 @@ function render({ model, el }) {
     const q = g.quality && typeof g.quality === "object" ? g.quality : {}, L = LANG_NAMES[g.lang] || "German";
     const rows = Object.entries(q).map(([k, n]) => [k, Math.max(0, Math.round(Number(n) || 0))]).filter(([, n]) => n > 0)
       .sort((a, b) => b[1] - a[1]);
-    if (!rows.length) return "";
-    const line = rows.slice(0, 2).map(([k, n]) => gateText(k, n, L)).join(", ") + (rows.length > 2 ? "…" : "");
+    const t = qtOf(g), run = qtRunning(g);
+    const line = run ? `Quality test ${qtProgress(t)}` : rows.length ? rows.slice(0, 2).map(([k, n]) => gateText(k, n, L)).join(", ") + (rows.length > 2 ? "…" : "") : "Nothing caught yet";
     const bad = Array.isArray(g.bad) ? g.bad.filter((x) => x && typeof x === "object").slice(-5).reverse() : [];
     return `<details class="qr-gquality" data-key="g-quality" ${state.open.has("g-quality") ? "open" : ""}><summary>${icon("right", "qr-sum-i")}<b>Quality checks</b><span class="qr-muted">${esc(line)}</span></summary>
       <div class="qr-help">What the game caught before it reached you: a mistake of the model means another try or something simpler, never a penalty.</div>
-      <ul class="qr-gq-list">${rows.map(([k, n]) => `<li>${esc(gateText(k, n, L))}</li>`).join("")}</ul>
-      ${bad.length ? `<div class="qr-help">You marked lately:</div><ul class="qr-gq-list">${bad.map((x) => `<li>${x.kind === "quest" ? "Quest" : "Boss answer"}: ${esc(x.text || "")}</li>`).join("")}</ul>` : ""}</details>`;
+      ${rows.length ? `<ul class="qr-gq-list">${rows.map(([k, n]) => `<li>${esc(gateText(k, n, L))}</li>`).join("")}</ul>` : ""}
+      ${bad.length ? `<div class="qr-help">You marked lately:</div><ul class="qr-gq-list">${bad.map((x) => `<li>${x.kind === "quest" ? "Quest" : "Boss answer"}: ${esc(x.text || "")}</li>`).join("")}</ul>` : ""}
+      ${qtHTML(g)}</details>`;
+  }
+  // ---- the quality test: the real model makes bosses and quests in the background; nothing goes into the game ----
+  const QT_ROUNDS = 10;
+  const qtOf = (g) => (g && g.quality_test && typeof g.quality_test === "object" ? g.quality_test : null);
+  const qtRunning = (g) => { const t = qtOf(g); return !!(state.qtWait || (t && t.running)); };
+  const qtProgress = (t) => `${fmtN(Math.max(0, Number(t && t.done) || 0))}/${fmtN(Math.max(0, Number(t && t.total) || 0))}`;
+  const trLabel = (l) => (l === "id" ? "Arti (Indonesia)" : "In English");
+  const qtNum = (x) => esc(String(Number.isFinite(Number(x)) ? Number(x) : 0));
+  function qtTopGates(gs, L) {
+    const top = Object.entries(gs && typeof gs === "object" ? gs : {}).map(([k, n]) => [k, Math.max(0, Math.round(Number(n) || 0))])
+      .filter(([, n]) => n > 0).sort((a, b) => b[1] - a[1]).slice(0, 3);
+    return top.length ? top.map(([k, n]) => esc(gateText(k, n, L))).join("; ") : "None";
+  }
+  function qtTableHTML(lang, s) {
+    const L = LANG_NAMES[lang] || String(lang), Q = s.quests && typeof s.quests === "object" ? s.quests : null;
+    const row = (k, v) => `<tr><th scope="row">${k}</th><td>${v}</td></tr>`;
+    return `<table class="qr-qt-t"><caption>${esc(L)}</caption><tbody>
+      ${row("Bosses made", qtNum(s.made))}${row("Failed", qtNum(s.failed))}${row("Avg tries", qtNum(s.avg_tries))}${row("Avg seconds", qtNum(s.avg_seconds))}
+      ${row("Top checks", qtTopGates(s.gates, L))}
+      ${Q ? row("Quests", `${qtNum(Q.rounds)} rounds: ${qtNum(Q.picked)} from the model, ${qtNum(Q.template)} from a phrase, ${qtNum(Q.none)} none; ${qtNum(Q.avg_candidates)} ideas and ${qtNum(Q.avg_seconds)} s each`)
+        + row("Quest checks", qtTopGates(Q.gates, L)) : ""}</tbody></table>`;
+  }
+  function qtSampleHTML(x) {
+    const lang = x.lang === "en" ? "en" : "de", trl = x.tr_lang === "id" ? "id" : "en";
+    const qs = Array.isArray(x.questions) ? x.questions.filter((q) => q && typeof q === "object") : [];
+    return `<div class="qr-qt-sb"><div class="qr-qt-sh"><span class="qr-badge">${lang.toUpperCase()}</span> <b>${esc(x.from || "Someone")}</b></div>
+      <div class="qr-qt-st" lang="${lang}">${esc(x.text || "")}</div>
+      ${x.tr ? `<div class="qr-qt-tr"><span class="qr-qt-k">${trLabel(trl)}</span> <span lang="${trl}">${esc(x.tr)}</span></div>` : ""}
+      <ol class="qr-qt-q">${qs.map((q) => `<li><span lang="${lang}">${esc(q.q || "")}</span><ul>${(Array.isArray(q.options) ? q.options : []).map((o, j) =>
+        (j === q.answer ? `<li class="ok"><b>${esc(o)}</b><span class="qr-sr"> (right answer)</span></li>` : `<li>${esc(o)}</li>`)).join("")}</ul></li>`).join("")}</ol>
+      ${x.reply_prompt ? `<div class="qr-muted">Reply: ${esc(x.reply_prompt)}</div>` : ""}</div>`;
+  }
+  function qtHTML(g) {
+    const t = qtOf(g), run = qtRunning(g), starting = state.qtWait && !(t && t.running);
+    const rows = t && Array.isArray(t.rows) ? t.rows : [];
+    const sum = t && t.summary && typeof t.summary === "object" ? Object.entries(t.summary).filter(([, s]) => s && typeof s === "object") : [];
+    const samples = t && Array.isArray(t.samples) ? t.samples.filter((x) => x && typeof x === "object") : [];
+    const ctl = run
+      ? `<span class="qr-qt-prog" role="status">${starting ? "Starting the quality test…" : `Testing… ${qtProgress(t)}`}</span>
+        <button type="button" class="qr-btn qr-sm" data-act="qt-stop" aria-disabled="${!!state.qtStop}">${state.qtStop ? "Stopping…" : "Stop"}</button>`
+      : `<button type="button" class="qr-btn qr-sm" data-act="qt-run">Run quality test</button>`;
+    const last = !run && t && t.total ? `<div class="qr-muted" role="status">${t.stopped ? `Stopped after ${qtProgress(t)}.` : `Done: ${qtProgress(t)}.`}</div>` : "";
+    return `<div class="qr-qt"><div class="qr-gsec-h"><b>Quality test</b></div>
+      <div class="qr-help">The model makes ${QT_ROUNDS} bosses and ${QT_ROUNDS} quests to show how well it does. It uses the model for a few minutes; the chat stays usable. Nothing goes into your game.</div>
+      <div class="qr-row qr-wrap qr-qt-ctl">${ctl}${rows.length ? `<button type="button" class="qr-btn qr-sm" data-act="qt-copy">${icon("copy")}Copy result</button>` : ""}</div>
+      ${last}${sum.map(([lang, s]) => qtTableHTML(lang, s)).join("")}
+      ${samples.length ? `<details class="qr-qt-s" data-key="qt-samples" ${state.open.has("qt-samples") ? "open" : ""}><summary>Sample bosses (${samples.length})</summary>${samples.map(qtSampleHTML).join("")}</details>` : ""}</div>`;
   }
   function questsHTML(g) {
     const Q = g.quests || {}, act = Q.active || [], done = Q.done || [];
@@ -2181,10 +2236,12 @@ function render({ model, el }) {
     if (drawer.hidden || state.tab !== "learn") return;
     const box = dbody.querySelector(".qr-play"), want = !!(get("chat").id && storyChat());
     if (!box || !want) { if (want !== !!box) keepFocus(renderDrawer); return; }
-    const k = focusSel || focusKey(rootActive());
+    let k = focusSel || focusKey(rootActive());
     redraw(box, playInner);
+    if (QT_SWAP[k] && !box.querySelector(k)) k = QT_SWAP[k];  // the quality test started or ended under the focus
     refocus(k, box);
   }
+  const QT_SWAP = { '[data-act="qt-run"]': '[data-act="qt-stop"]', '[data-act="qt-stop"]': '[data-act="qt-run"]' };
   function renderGame() { renderQuest(); renderPhrases(); renderPlay(); wantColl(); }
   // ---- the daily five (the deck's review cards, five a day) ----
   function dailyStart(d) {
@@ -2194,6 +2251,9 @@ function render({ model, el }) {
     renderPlay('.qr-daily-card summary');
   }
   // ---- the boss: a voicemail from a character ----
+  // its translation: "tr" in "tr_lang" (Indonesian for an English boss); an older boss has only "en"
+  const bossTr = (d) => String(d.tr ?? d.en ?? "");
+  const bossTrLang = (d) => (d.tr_lang === "id" ? "id" : "en");
   function bossHTML() {
     const B = state.boss, d = B.d, lang = d.lang === "en" ? "en" : "de";
     const qs = Array.isArray(d.questions) ? d.questions : [];
@@ -2214,7 +2274,8 @@ function render({ model, el }) {
               aria-label="Question ${i + 1}: my answer is right">${B.disputing === i ? "Saving…" : "This answer is right"}</button>` : ""}</span></li>`; }).join("")}</ol>
         ${fix ? `<details class="qr-corr ${fix.ok ? "ok" : "fix"} qr-boss-fix" data-key="boss-fix"><summary>${fix.ok ? `${icon("check")}<span>Your reply looks right</span>` : `${icon("edit")}<span>See a better way to say your reply</span>`}</summary>
           <div class="qr-corr-body"><div class="qr-corr-row"><span class="qr-corr-k">You wrote</span><span lang="${lang}">${esc(fix.original || B.reply || "")}</span></div>${corrBody(fix, "boss", 0)}</div></details>` : ""}
-        <details class="qr-boss-tr"><summary>Show the voicemail with its translation</summary><div class="qr-boss-text" lang="${lang}">${esc(d.text)}</div>${d.en ? `<div class="qr-muted">${esc(d.en)}</div>` : ""}</details>
+        ${d.reply_pattern && r.reply_hit != null ? `<p class="qr-muted qr-boss-hit">${r.reply_hit ? "Your reply used the structure. Nice!" : "Next time, try the structure in your reply: it counts extra."}</p>` : ""}
+        <details class="qr-boss-tr"><summary>Show the voicemail with its translation</summary><div class="qr-boss-text" lang="${lang}">${esc(d.text)}</div>${bossTr(d) ? `<div class="qr-boss-trl"><span class="qr-qt-k">${trLabel(bossTrLang(d))}</span> <span lang="${bossTrLang(d)}">${esc(bossTr(d))}</span></div>` : ""}</details>
         <div class="qr-row"><button type="button" class="qr-btn qr-sm" data-act="boss-play" aria-label="Play the voicemail again">${icon("volume")}Play again</button>
           <button type="button" class="qr-btn qr-primary" data-act="close-modal">Close</button></div></div>`;
     }
@@ -2226,6 +2287,7 @@ function render({ model, el }) {
       ${qs.map((q, i) => `<fieldset class="qr-bq"><legend>${i + 1}. ${esc(q.q)}</legend>${(q.options || []).map((o, j) =>
         `<label class="qr-check"><input type="radio" name="qr-bq-${i}" value="${j}"> <span>${esc(o)}</span></label>`).join("")}</fieldset>`).join("")}
       <label class="qr-boss-rl">${esc(d.reply_prompt || "Answer in a few words.")}<textarea class="qr-boss-reply" rows="2" lang="${lang}" aria-label="Your reply"></textarea></label>
+      ${d.reply_example ? `<details class="qr-qex qr-boss-ex" data-key="boss-ex"><summary>Show example</summary><div class="qr-qex-t" lang="en">${esc(d.reply_example)}</div></details>` : ""}
       <div class="qr-boss-err qr-muted" role="status"></div>
       <div class="qr-row"><button type="button" class="qr-btn qr-primary" data-act="boss-submit">${icon("send")}Submit</button></div></div>`;
   }
@@ -2934,6 +2996,13 @@ function render({ model, el }) {
         const L = LANG_NAMES[lang] || "German";
         ask("reader_adjust", "game", { lang, direction: dir });
         toast(dir === "easier" ? `Got it: simpler ${L} from the next reply.` : `Got it: a bit more ${L} from the next reply.`); break; }
+      case "qt-run": { if (qtRunning(state.game) || !guard("qt-run", 1500)) break;
+        state.qtStop = false; state.qtWait = ask("quality_test", "quality_test", { rounds: QT_ROUNDS }); state.open.add("g-quality"); renderPlay('[data-act="qt-stop"]');
+        clearTimeout(state.qtTimer); state.qtTimer = setTimeout(() => { if (state.qtWait) { state.qtWait = 0; renderPlay(); failToast("The quality test did not start. Try again."); } }, 30000); break; }
+      case "qt-stop": if (state.qtStop) break;
+        state.qtStop = true; ask("quality_test_stop", "quality_test"); renderPlay('[data-act="qt-stop"]'); break;
+      case "qt-copy": { const t = qtOf(state.game); if (!t) break;
+        copyText(JSON.stringify(t, null, 2)).then((ok) => (ok ? toast("Copied.") : toast("Could not copy here. Select the text and press Ctrl+C.", "warn"))); break; }
       case "quest-new": { if (state.questWait) break; const lang = ["de", "en"].includes(btn.dataset.lang) ? btn.dataset.lang : gameLang();
         state.questLang = lang; state.questWait = ask("quest_new", "quest", { lang }); renderPlay(); }
         clearTimeout(state.questTimer); state.questTimer = setTimeout(() => { if (state.questWait) { state.questWait = 0; renderPlay(); } }, 90000); break;
@@ -3106,6 +3175,13 @@ function render({ model, el }) {
       renderGame();
     }
     else if (a.kind === "game_event") onGameEvent(d || {});
+    else if (a.kind === "quality_test") {  // the start or the stop: the test's state, or {error}
+      state.qtWait = 0; clearTimeout(state.qtTimer);
+      if (failed) { state.qtStop = false; failToast(String(d.error)); renderPlay(); return; }
+      if (state.game && d && typeof d === "object") state.game.quality_test = d;
+      if (!d || !d.running) state.qtStop = false;
+      renderPlay();
+    }
     else if (a.kind === "quest") {
       if (!state.questWait) return;
       state.questWait = 0; clearTimeout(state.questTimer);
