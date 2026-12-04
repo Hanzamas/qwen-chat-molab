@@ -1,10 +1,12 @@
 """Measure the English pattern judge (GameMixin.builder_match: keyword typo fixing, the regexes of GAME_PATTERNS["en"]
-and the gates) on tests/data/en_patterns_eval.json: per pattern the positives, precision, recall and the misses. For
-tuning by hand; tests/test_pattern_eval.py asserts the floors on the built notebook.
+and the gates) on tests/data/en_patterns_eval.json (the tuning set) or tests/data/en_patterns_holdout.json (the held-out
+set, written without looking at the regexes): per pattern the positives, precision, recall and the misses. For tuning
+by hand; tests/test_pattern_eval.py asserts the floors on the built notebook.
 
     python dev/eval_patterns.py              the table, and the misses of patterns below the floors
     python dev/eval_patterns.py -v           the table and every miss
     python dev/eval_patterns.py because so   only these patterns, with their misses
+    python dev/eval_patterns.py --holdout    the same on the held-out set (with -v or pattern names too)
 
 Runs the cell sources directly (no build needed): the imports, text, frequency, kit and game cells.
 """
@@ -16,6 +18,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 CELLS = ROOT / "dev" / "cells"
 DATA = ROOT / "tests" / "data" / "en_patterns_eval.json"
+HOLDOUT = ROOT / "tests" / "data" / "en_patterns_holdout.json"
 PRECISION, RECALL = 0.98, 0.95  # the floors the test asserts are lower (0.95, 0.90): these are the tuning targets
 
 
@@ -54,13 +57,14 @@ def measure(match, patterns, items):
 def main(argv):
     ns = load()
     gm = ns["GameMixin"]
-    items = json.loads(DATA.read_text(encoding="utf-8"))
+    data = HOLDOUT if "--holdout" in argv else DATA
+    items = json.loads(data.read_text(encoding="utf-8"))
     pats = ns["GAME_PATTERNS"]["en"]
     only = [a for a in argv if not a.startswith("-")]
     if only:
         pats = [p for p in pats if p["id"][3:] in only]
     rows = measure(lambda text, p, story: gm.builder_match(text, p, story=story)["hit"], pats, items)
-    print(f"{len(items)} sentences, {len(pats)} patterns")
+    print(f"{data.name}: {len(items)} sentences, {len(pats)} patterns")
     print(f"{'pattern':16} {'pos':>4} {'tp':>4} {'fp':>4} {'fn':>4} {'prec':>6} {'rec':>6}")
     low = []
     for key, r in rows.items():
