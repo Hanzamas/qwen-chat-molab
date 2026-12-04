@@ -90,7 +90,7 @@
 {"text": "This knife is used to cut the meat.", "hits": ["passive"], "trap": ["used_to"]},
 {"text": "I used my phone to take a photo of the menu.", "hits": [], "trap": ["used_to"]},
 {"text": "That's the guy who stole my sandal!", "hits": ["relative"]},
-{"text": "I bought a shirt which is too small for me.", "hits": ["relative"], "trap": ["too_enough"]},
+{"text": "I bought a shirt which is too small for me.", "hits": ["relative", "too_enough"]},
 {"text": "*points* The girl wich is sitting there is my sister.", "hits": ["relative"], "trap": ["there_is"]},
 {"text": "I think that he is lying.", "hits": [], "trap": ["relative"]},
 {"text": "Who is that man?", "hits": [], "trap": ["relative"]},
@@ -122,7 +122,7 @@
 {"text": "He said that he would come at seven.", "hits": ["reported"]},
 {"text": "*nods* Dina said she already ate.", "hits": ["reported"]},
 {"text": "The guard told us that the museum closes at five.", "hits": ["reported"], "trap": ["relative"]},
-{"text": "He asked me if I wanted some tea.", "hits": ["reported"], "trap": ["first_cond"]},
+{"text": "He asked me if I wanted some tea.", "hits": ["reported", "indirect_q"], "trap": ["first_cond"]},
 {"text": "She said, \"I'm not hungry.\"", "hits": [], "trap": ["reported"]},
 {"text": "He said nothing and left.", "hits": [], "trap": ["reported"]},
 {"text": "I'd rather stay home than go to the party.", "hits": ["rather"], "trap": ["comparative"]},
@@ -138,7 +138,7 @@
 {"text": "Could you tell me how much this costs?", "hits": ["indirect_q", "polite"]},
 {"text": "Where is the nearest masjid?", "hits": [], "trap": ["indirect_q"]},
 {"text": "Do you know him?", "hits": [], "trap": ["indirect_q"]},
-{"text": "I know where she lives.", "hits": [], "trap": ["indirect_q", "whose_where"]},
+{"text": "I know where she lives.", "hits": ["indirect_q"], "trap": ["whose_where"]},
 {"text": "Do you know when the last bus leaves?", "hits": ["indirect_q"], "trap": ["when", "past_time"]},
 {"text": "If you had told me, I would have helped you.", "hits": ["third_cond", "past_perfect"]},
 {"text": "If we had left earlier, we wouldn't have missed the bus.", "hits": ["third_cond", "past_perfect"]},
@@ -223,7 +223,7 @@
 {"text": "What I don't understand is why she left.", "hits": ["cleft"]},
 {"text": "What we need is a bigger boat.", "hits": ["cleft"]},
 {"text": "What is your name, kak?", "hits": [], "trap": ["cleft"]},
-{"text": "I don't know what I want.", "hits": [], "trap": ["cleft"]},
+{"text": "I don't know what I want.", "hits": ["indirect_q"], "trap": ["cleft"]},
 {"text": "It was really fun.", "hits": [], "trap": ["cleft"]},
 {"text": "Had I known you were coming, I would have cooked more.", "hits": ["had_i", "past_perfect"]},
 {"text": "Were I in your position, I would accept the offer.", "hits": ["had_i"]},
@@ -295,5 +295,5 @@
 {"text": "*wipes tears* I wish I had told him how I felt before he left.", "hits": ["wish", "past_perfect"]},
 {"text": "Bro, it's rather late, I'd rather sleep now.", "hits": ["rather"]},
 {"text": "I want to go to a place where nobody knows me.", "hits": ["would_like", "whose_where"]},
-{"text": "My teacher asked me why I was late.", "hits": ["reported"]}
+{"text": "My teacher asked me why I was late.", "hits": ["reported", "indirect_q"]}
 ]
