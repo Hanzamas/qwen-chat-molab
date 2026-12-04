@@ -546,6 +546,15 @@ UI_CSS = r"""
 .qr-qt-q { margin:4px 0; padding-left:18px; }
 .qr-qt-q ul { margin:2px 0 4px; padding-left:16px; }
 .qr-qt-q li.ok b { color:var(--ok); }
+.qr-bench-l { display:inline-flex; align-items:center; gap:6px; }
+.qr-bench-l select { max-width:100%; min-width:0; }
+.qr-bench-pick { gap:10px; margin:6px 0; }
+.qr-bench-t th[scope="col"] { font-weight:600; color:var(--text); overflow-wrap:anywhere; }
+.qr-bench-t th[scope="col"] ~ th { width:auto; }
+.qr-bench-t td.better { color:var(--ok); } .qr-bench-t td.worse { color:var(--danger); }
+.qr-bench-m { font-size:11.5px; font-weight:600; }
+.qr-bench-v { margin:2px 0 6px; overflow-wrap:anywhere; }
+.qr-bench-json { width:100%; box-sizing:border-box; font:12px/1.4 ui-monospace, monospace; }
 .qr-phrases { max-width:800px; margin:0 auto 6px; display:flex; gap:6px; align-items:center; overflow-x:auto; overscroll-behavior-x:contain;
   scrollbar-width:thin; padding-bottom:2px; }
 .qr-phr-k { display:inline-flex; align-items:center; gap:4px; flex:none; font-size:12px; color:var(--muted); }

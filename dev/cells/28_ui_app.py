@@ -2131,6 +2131,14 @@ function render({ model, el }) {
         if (ev.finished) { state.qtStop = false; toast(ev.stopped ? "The quality test stopped. What it made so far is in Quality checks." : "The quality test is done. See Quality checks."); }
         renderPlay();
         break; }
+      case "bench": {  // progress, no celebration; the game panel follows
+        const b = benchOf(state.game), r = benchRuns(state.game).find((x) => x.id === ev.id);
+        if (r) { r.done = Number(ev.done) || 0; r.total = Number(ev.total) || r.total; r.running = !ev.finished; if (ev.finished) r.stopped = !!ev.stopped; }
+        if (b) { b.running = !ev.finished; b.current = ev.finished ? null : ev.id || b.current; }
+        state.benchProg = ev.finished ? null : { done: Number(ev.done) || 0, total: Number(ev.total) || 0 };  // before the run is in the panel
+        if (ev.finished) { state.benchStop = false; toast(ev.stopped ? "The bench stopped. Its numbers so far are in Quality checks." : "The bench is done. See Quality checks."); }
+        renderPlay();
+        break; }
       case "xp":
         xpFloat(ev.gain);
         if (ev.reader && state.game) {
@@ -2239,7 +2247,8 @@ function render({ model, el }) {
     const rows = Object.entries(q).map(([k, n]) => [k, Math.max(0, Math.round(Number(n) || 0))]).filter(([, n]) => n > 0)
       .sort((a, b) => b[1] - a[1]);
     const t = qtOf(g), run = qtRunning(g), nm = missesOf(g).length;
-    const line = run ? `Quality test ${qtProgress(t)}` : rows.length ? rows.slice(0, 2).map(([k, n]) => gateText(k, n, L)).join(", ") + (rows.length > 2 ? "…" : "") : "Nothing caught yet";
+    const bc = benchRunning(g) ? benchCur(g) : null;
+    const line = run ? `Quality test ${qtProgress(t)}` : bc ? `Bench ${fmtN(bc.done)}/${fmtN(bc.total)}` : rows.length ? rows.slice(0, 2).map(([k, n]) => gateText(k, n, L)).join(", ") + (rows.length > 2 ? "…" : "") : "Nothing caught yet";
     const bad = Array.isArray(g.bad) ? g.bad.filter((x) => x && typeof x === "object").slice(-5).reverse() : [];
     return `<details class="qr-gquality" data-key="g-quality" ${state.open.has("g-quality") ? "open" : ""}><summary>${icon("right", "qr-sum-i")}<b>Quality checks</b><span class="qr-muted">${esc(line)}</span></summary>
       <div class="qr-help">What the game caught before it reached you: a mistake of the model means another try or something simpler, never a penalty.</div>
@@ -2247,7 +2256,7 @@ function render({ model, el }) {
       ${bad.length ? `<div class="qr-help">You marked lately:</div><ul class="qr-gq-list">${bad.map((x) => `<li>${x.kind === "quest" ? "Quest" : "Boss answer"}: ${esc(x.text || "")}</li>`).join("")}</ul>` : ""}
       ${nm ? `<div class="qr-row qr-wrap qr-gq-miss"><span>${fmtN(nm)} ${nm === 1 ? "sentence" : "sentences"} the quest check missed</span>
         <button type="button" class="qr-btn qr-sm" data-act="copy-misses" aria-label="Copy the ${fmtN(nm)} missed ${nm === 1 ? "sentence" : "sentences"} as JSON lines">Copy misses</button></div>` : ""}
-      ${qtHTML(g)}</details>`;
+      ${qtHTML(g)}${benchHTML(g)}${promptsHTML(g)}${tuningHTML(g)}</details>`;
   }
   // ---- the quality test: the real model makes bosses and quests in the background; nothing goes into the game ----
   const QT_ROUNDS = 10;
@@ -2295,6 +2304,95 @@ function render({ model, el }) {
       <div class="qr-row qr-wrap qr-qt-ctl">${ctl}${rows.length ? `<button type="button" class="qr-btn qr-sm" data-act="qt-copy">${icon("copy")}Copy result</button>` : ""}</div>
       ${last}${sum.map(([lang, s]) => qtTableHTML(lang, s)).join("")}
       ${samples.length ? `<details class="qr-qt-s" data-key="qt-samples" ${state.open.has("qt-samples") ? "open" : ""}><summary>Sample bosses (${samples.length})</summary>${samples.map(qtSampleHTML).join("")}</details>` : ""}</div>`;
+  }
+  // ---- the bench: story turns, bosses, quests and built-in corrections, kept per run so two runs compare ----
+  const BENCH_VERSIONS = [["auto", "As in play"], ["v1", "Prompt v1"], ["v2", "Prompt v2"]];
+  const benchOf = (g) => (g && g.bench && typeof g.bench === "object" ? g.bench : null);
+  const benchRuns = (g) => { const b = benchOf(g); return b && Array.isArray(b.runs) ? b.runs.filter((r) => r && typeof r === "object" && r.id) : []; };
+  const benchRunning = (g) => { const b = benchOf(g); return !!(state.benchWait || (b && b.running)); };
+  const benchMetrics = (g) => { const b = benchOf(g); return b && Array.isArray(b.metrics) ? b.metrics.filter((m) => m && m.key) : []; };
+  const benchCur = (g) => { const b = benchOf(g); return b && b.current ? benchRuns(g).find((r) => r.id === b.current) || null : null; };
+  function benchVal(v, unit) {
+    if (v == null || !Number.isFinite(Number(v))) return "–";
+    const x = Number(v);
+    return unit === "%" ? `${Math.round(x * 100)}%` : unit === "s" ? `${x.toFixed(1)} s` : String(Math.round(x * 100) / 100);
+  }
+  const benchWhen = (at) => new Date((Number(at) || 0) * 1000).toLocaleString("en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+  function benchName(r) {
+    const v = (BENCH_VERSIONS.find(([k]) => k === r.version) || [r.version, String(r.version || "")])[1];
+    return `${benchWhen(r.at)} · ${v}${r.preset ? ` · ${r.preset}` : ""}${r.running ? " (running)" : r.stopped ? " (stopped)" : ""}`;
+  }
+  // the two runs compared: the ones picked, else the newest (B) and the one before it (A)
+  function benchPair(g) {
+    const runs = benchRuns(g), ids = runs.map((r) => r.id);
+    const b = ids.includes(state.benchB) ? state.benchB : ids[0] || "";
+    const a = ids.includes(state.benchA) && state.benchA !== b ? state.benchA : ids.find((x) => x !== b) || "";
+    return [runs.find((r) => r.id === a) || null, runs.find((r) => r.id === b) || null];
+  }
+  // the prompt versions a run used, per kind: first-try passes (bench by_version)
+  function benchVersionsLine(r) {
+    const by = r && r.by_version && typeof r.by_version === "object" ? r.by_version : {};
+    const name = { boss: "bosses", quest: "quest rounds", correction: "corrections" };
+    return Object.keys(by).sort().map((v) => `${v}: ${Object.entries(by[v] || {}).filter(([, x]) => x && x.runs)
+      .map(([k, x]) => `${fmtN(x.first_try)} of ${fmtN(x.runs)} ${name[k] || k} first time`).join(", ")}`).join(" · ");
+  }
+  function benchCmpHTML(g) {
+    const [a, b] = benchPair(g), ms = benchMetrics(g);
+    if (!b) return "";
+    const ma = (a && a.metrics) || {}, mb = b.metrics || {};
+    const mark = (m) => {
+      const x = ma[m.key], y = mb[m.key];
+      if (!a || x == null || y == null || !Number.isFinite(Number(x)) || !Number.isFinite(Number(y))) return ["", ""];
+      if (Math.abs(Number(x) - Number(y)) < 1e-9) return ["", ""];
+      const bBetter = (Number(y) > Number(x)) === !!m.higher;
+      return bBetter ? ["worse", "better"] : ["better", "worse"];
+    };
+    const cell = (v, m, word) => `<td class="${word}">${esc(benchVal(v, m.unit))}${word ? ` <span class="qr-bench-m">${word}</span>` : ""}</td>`;
+    const rows = ms.map((m) => { const [wa, wb] = mark(m);
+      return `<tr><th scope="row">${esc(m.label)}${m.higher ? "" : '<span class="qr-sr"> (lower is better)</span>'}</th>${a ? cell(ma[m.key], m, wa) : ""}${cell(mb[m.key], m, wb)}</tr>`; }).join("");
+    const vl = benchVersionsLine(b);
+    return `<table class="qr-qt-t qr-bench-t"><caption>${a ? "Run A and run B" : "The last run"}</caption>
+      <thead><tr><th scope="col">Measure</th>${a ? `<th scope="col">A: ${esc(benchName(a))}</th>` : ""}<th scope="col">${a ? "B: " : ""}${esc(benchName(b))}</th></tr></thead>
+      <tbody>${rows}</tbody></table>${vl ? `<div class="qr-muted qr-bench-v">Prompt versions in B: ${esc(vl)}</div>` : ""}`;
+  }
+  function benchHTML(g) {
+    const runs = benchRuns(g), run = benchRunning(g), cur = benchCur(g), starting = state.benchWait && !cur && !state.benchProg;
+    const ver = BENCH_VERSIONS.some(([k]) => k === state.benchVer) ? state.benchVer : "auto";
+    const P = cur || state.benchProg, prog = P ? `${fmtN(P.done)}/${fmtN(P.total)}` : "";
+    const ctl = run
+      ? `<span class="qr-qt-prog" role="status">${starting ? "Starting the bench…" : `Benching… ${prog}`}</span>
+        <button type="button" class="qr-btn qr-sm" data-act="bench-stop" aria-disabled="${!!state.benchStop}">${state.benchStop ? "Stopping…" : "Stop bench"}</button>`
+      : `<label class="qr-bench-l">Prompts <select class="qr-bench-ver" aria-label="Prompt versions the bench uses">${BENCH_VERSIONS.map(([k, t]) => `<option value="${k}" ${k === ver ? "selected" : ""}>${t}</option>`).join("")}</select></label>
+        <button type="button" class="qr-btn qr-sm" data-act="bench-run">Start bench</button>`;
+    const last = runs[0], [a, b] = benchPair(g);
+    const done = !run && last && last.total ? `<div class="qr-muted" role="status">${last.stopped ? `Last run stopped after ${fmtN(last.done)}/${fmtN(last.total)}.` : `Last run done: ${fmtN(last.done)}/${fmtN(last.total)}.`}</div>` : "";
+    const opts = (sel) => runs.map((r) => `<option value="${esc(r.id)}" ${r.id === sel ? "selected" : ""}>${esc(benchName(r))}</option>`).join("");
+    const pick = runs.length > 1 ? `<div class="qr-row qr-wrap qr-bench-pick">
+        <label class="qr-bench-l">Run A <select class="qr-bench-a" aria-label="Run A to compare">${opts(a ? a.id : "")}</select></label>
+        <label class="qr-bench-l">Run B <select class="qr-bench-b" aria-label="Run B to compare">${opts(b ? b.id : "")}</select></label></div>` : "";
+    const copy = b ? `<button type="button" class="qr-btn qr-sm" data-act="bench-copy" data-id="${esc(b.id)}" aria-label="Copy the result of ${esc(benchName(b))} as JSON">${icon("copy")}Copy result</button>` : "";
+    return `<div class="qr-qt qr-bench"><div class="qr-gsec-h"><b>Bench</b></div>
+      <div class="qr-help">Measures the model and the prompt versions on fixed material: 5 story turns on a copy of this story, bosses and quest rounds, and 60 sentences with known mistakes. It uses the model for several minutes, one request at a time; the chat stays usable. Nothing goes into your game or the story.</div>
+      <div class="qr-row qr-wrap qr-qt-ctl">${ctl}${copy}</div>${done}${pick}
+      <div class="qr-bench-cmp">${benchCmpHTML(g)}</div></div>`;
+  }
+  // ---- the prompt versions (the bandit) and the tuned thresholds: Quality checks only, never in play ----
+  const promptsOf = (g) => (g && g.prompts && typeof g.prompts === "object" ? g.prompts : { on: true, lines: [] });
+  function promptsHTML(g) {
+    const p = promptsOf(g), on = p.on !== false, lines = Array.isArray(p.lines) ? p.lines : [];
+    return `<div class="qr-qt qr-bandit"><div class="qr-en-row"><span class="qr-en-l"><b>Prompt versions</b><span class="qr-muted">Bosses, quests and corrections each have two prompts. The game uses the one that passes its checks first time more often; the other still gets at least one try in ten. Counts start again when the model changes.</span></span>
+      <button type="button" class="qr-switch" role="switch" aria-checked="${on}" data-act="bandit-toggle" aria-label="Try both prompt versions (off: version 1 only)">${on ? "On" : "Off"}</button></div>
+      ${lines.length ? `<ul class="qr-gq-list qr-bandit-lines">${lines.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>` : `<div class="qr-muted">No runs with this model yet.</div>`}
+      ${on ? "" : `<div class="qr-muted">Off: every request uses version 1.</div>`}</div>`;
+  }
+  const tuningOf = (g) => (g && g.tuning && typeof g.tuning === "object" ? g.tuning : { knobs: [], lines: [], log: [] });
+  function tuningHTML(g) {
+    const t = tuningOf(g), lines = Array.isArray(t.lines) ? t.lines : [], log = Array.isArray(t.log) ? t.log.filter((x) => x && x.line) : [];
+    return `<div class="qr-qt qr-tuning"><div class="qr-gsec-h"><b>Tuning</b></div>
+      <div class="qr-help">Two thresholds follow how you do, a small step after every five bosses or quick questions, inside fixed limits: how many everyday words a boss voicemail needs, and how many the story's German lines need.</div>
+      ${lines.length ? `<ul class="qr-gq-list qr-tuning-lines">${lines.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>` : `<div class="qr-muted">Nothing tuned yet: every threshold is at its start.</div>`}
+      ${log.length ? `<details class="qr-qt-s" data-key="tuning-log" ${state.open.has("tuning-log") ? "open" : ""}><summary>Changes (${fmtN(log.length)})</summary><ul class="qr-gq-list qr-tuning-log">${log.map((x) => `<li><span class="qr-muted">${esc(benchWhen(x.at))}</span> ${esc(x.line)}</li>`).join("")}</ul></details>` : ""}
+      <div class="qr-row qr-wrap qr-qt-ctl"><button type="button" class="qr-btn qr-sm" data-act="tuning-reset" ${lines.length || log.length ? "" : 'aria-disabled="true"'}>Reset tuning</button></div></div>`;
   }
   const missesOf = (g) => (g && Array.isArray(g.misses) ? g.misses.filter((x) => x && typeof x === "object") : []);
   function questsHTML(g) {
@@ -2463,7 +2561,8 @@ function render({ model, el }) {
     if (QT_SWAP[k] && !box.querySelector(k)) k = QT_SWAP[k];  // the quality test started or ended under the focus
     refocus(k, box);
   }
-  const QT_SWAP = { '[data-act="qt-run"]': '[data-act="qt-stop"]', '[data-act="qt-stop"]': '[data-act="qt-run"]' };
+  const QT_SWAP = { '[data-act="qt-run"]': '[data-act="qt-stop"]', '[data-act="qt-stop"]': '[data-act="qt-run"]',
+    '[data-act="bench-run"]': '[data-act="bench-stop"]', '[data-act="bench-stop"]': '[data-act="bench-run"]' };
   function renderGame() { renderQuest(); renderPhrases(); renderPlay(); wantColl(); if (state.open.has("g-me")) wantMe(); }
   // ---- the daily five (the deck's review cards, five a day) ----
   function dailyStart(d) {
@@ -2639,16 +2738,19 @@ function render({ model, el }) {
   const KIND_NAMES = { story: "Story reply", chat: "Chat reply", state: "State check", choices: "Choices", fact: "Fact check",
     continuity: "Continuity check", speaker: "Next speaker", quest: "Quest", judge: "Quest judge", claim: "Quest check",
     boss: "Boss", rarity: "Word rarity", correction: "Correction", translate: "Translation", word_order: "Word order",
-    study: "Study", help_write: "Writing help", switch: "Sentence work", meanings: "Meanings", challenge: "Challenge", other: "Other" };
+    study: "Study", help_write: "Writing help", switch: "Sentence work", meanings: "Meanings", challenge: "Challenge", quiz: "Quick question",
+    tune: "Tuning", other: "Other" };
   const kindName = (k) => KIND_NAMES[k] || String(k || "other").replace(/_/g, " ");
   const secs = (ms) => `${((Number(ms) || 0) / 1000).toFixed(1)} s`;
   const clock = (at) => new Date((Number(at) || 0) * 1000).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
   function askTrace() { state.traceWait = true; ask("trace", "trace", { kind: state.traceKind || null }); }
   function traceReqHTML(r) {
+    if (r.kind === "tune") return `<li>${esc(["Tuning", ...(Array.isArray(r.reasons) ? r.reasons : [])].join(" · "))}</li>`;
     const bits = [kindName(r.kind) + (r.by ? ` (${r.by})` : ""), `${LANE_NAMES[r.lane] ?? `lane ${r.lane ?? "?"}`} lane`, secs(r.ms)];
     if (r.prompt_tokens != null || r.output_tokens != null) bits.push(`${fmtN(r.prompt_tokens)} in, ${fmtN(r.output_tokens)} out`);
     if ((Number(r.try) || 1) > 1) bits.push(`try ${r.try}`);
-    if (r.test) bits.push("quality test");
+    if (r.test) bits.push(r.test === "bench" ? "bench" : "quality test");
+    if (r.pv) bits.push(`prompt ${r.pv}`);
     const gates = Array.isArray(r.gates) ? r.gates : [], checked = Array.isArray(r.checked) ? r.checked : [];
     const caught = gates.length ? ` · <span class="qr-tr-caught">caught: ${esc(gates.join(", "))}</span>` : checked.length ? " · checked, nothing caught" : "";
     return `<li class="${r.ok === false ? "bad" : ""}">${esc(bits.join(" · "))}${caught}${r.fallback ? " · <b>fallback</b>" : ""}${r.error ? ` · <span class="qr-error">${esc(r.error)}</span>` : ""}</li>`;
@@ -3026,6 +3128,14 @@ function render({ model, el }) {
     } else if (t.classList.contains("qr-lc-pref")) { setPref("qr-lc", t.checked ? "1" : "0"); applyLearn(); if (!t.checked) closeCard(); }
     else if (t.classList.contains("qr-reader-sel")) ask("reader_set", "game", { lang: t.dataset.lang === "en" ? "en" : t.dataset.lang === "de" ? "de" : gameLang(), value: Number(t.value) });
     else if (t.classList.contains("qr-dlang")) { setPref("qr-dlang", t.value); syncMic(); }
+    else if (t.classList.contains("qr-bench-ver")) state.benchVer = t.value;
+    else if (t.classList.contains("qr-bench-a") || t.classList.contains("qr-bench-b")) {
+      // the table only (the selects keep focus): which runs are compared
+      if (t.classList.contains("qr-bench-a")) state.benchA = t.value; else state.benchB = t.value;
+      const box = dbody.querySelector(".qr-bench-cmp"), cp = dbody.querySelector('[data-act="bench-copy"]'), [, b] = benchPair(state.game);
+      if (box) box.innerHTML = benchCmpHTML(state.game);
+      if (cp && b) { cp.dataset.id = b.id; cp.setAttribute("aria-label", `Copy the result of ${benchName(b)} as JSON`); }
+    }
     else if (t.dataset.smp) {
       const s = { ...((get("chat").settings || {}).sampling || {}) };
       if (t.value === "") delete s[t.dataset.smp]; else s[t.dataset.smp] = Number(t.value);
@@ -3349,6 +3459,19 @@ function render({ model, el }) {
         clearTimeout(state.qtTimer); state.qtTimer = setTimeout(() => { if (state.qtWait) { state.qtWait = 0; renderPlay(); failToast("The quality test did not start. Try again."); } }, 30000); break; }
       case "qt-stop": if (state.qtStop) break;
         state.qtStop = true; ask("quality_test_stop", "quality_test"); renderPlay('[data-act="qt-stop"]'); break;
+      case "bench-run": { if (benchRunning(state.game) || qtRunning(state.game) || !guard("bench-run", 1500)) break;
+        const sel = dbody.querySelector(".qr-bench-ver"), version = sel && BENCH_VERSIONS.some(([k]) => k === sel.value) ? sel.value : "auto";
+        state.benchVer = version; state.benchStop = false; state.benchWait = ask("bench", "bench", { version }); state.open.add("g-quality"); renderPlay('[data-act="bench-stop"]');
+        clearTimeout(state.benchTimer); state.benchTimer = setTimeout(() => { if (state.benchWait) { state.benchWait = 0; renderPlay(); failToast("The bench did not start. Try again."); } }, 30000); break; }
+      case "bench-stop": if (state.benchStop) break;
+        state.benchStop = true; ask("bench_stop", "bench"); renderPlay('[data-act="bench-stop"]'); break;
+      case "bench-copy": { const id = btn.dataset.id; if (!id || !guard(`bench-copy-${id}`, 1500)) break;
+        state.benchCopy = ask("bench_result", "bench_result", { id }); break; }
+      case "bandit-toggle": { const g = state.game; if (!g || !guard("bandit-toggle", 1200)) break;
+        const on = promptsOf(g).on === false; ask("bandit_set", "game", { on }); g.prompts = { ...promptsOf(g), on };
+        renderPlay('[data-act="bandit-toggle"]'); break; }
+      case "tuning-reset": { if (btn.getAttribute("aria-disabled") === "true" || !guard("tuning-reset", 1500)) break;
+        ask("tuning_reset", "game"); toast("Tuning reset: every threshold is back at its start."); break; }
       case "qt-copy": { const t = qtOf(state.game); if (!t) break;
         copyText(JSON.stringify(t, null, 2)).then((ok) => (ok ? toast("Copied.") : toast("Could not copy here. Select the text and press Ctrl+C.", "warn"))); break; }
       case "quest-new": { if (state.questWait) break; const lang = ["de", "en"].includes(btn.dataset.lang) ? btn.dataset.lang : gameLang();
@@ -3603,6 +3726,7 @@ function render({ model, el }) {
           if (p.quiz_on === !!d.quiz_on) { state.game.plan = { ...p, quiz_on: !d.quiz_on }; renderGame(); }
         }
         else if (state.game && "goals" in d) { state.game.plan = { ...planOf(state.game), goals: state.goalsPrev || [] }; renderGame(); }
+        else if (state.game && "bandit_on" in d) { state.game.prompts = { ...promptsOf(state.game), on: !d.bandit_on }; renderGame(); }
         else if (state.game && "on" in d && state.game.on === d.on) { state.game.on = !d.on; renderGame(); }
         return;
       }
@@ -3617,6 +3741,21 @@ function render({ model, el }) {
       if (state.game && d && typeof d === "object") state.game.quality_test = d;
       if (!d || !d.running) state.qtStop = false;
       renderPlay();
+    }
+    else if (a.kind === "bench") {  // the start or the stop: the bench's state, or {error}
+      state.benchWait = 0; clearTimeout(state.benchTimer);
+      if (failed) { state.benchStop = false; failToast(String(d.error)); renderPlay(); return; }
+      if (state.game && d && typeof d === "object") state.game.bench = d;
+      if (!d || !d.running) state.benchStop = false;
+      renderPlay();
+    }
+    else if (a.kind === "bench_result") {  // Copy result: the run as JSON; where copying is not allowed, shown to select
+      if (!state.benchCopy) return;
+      state.benchCopy = 0;
+      if (failed) { failToast(String(d.error)); return; }
+      const text = String((d && d.text) || "");
+      copyText(text).then((ok) => (ok ? toast("Copied the bench result.") : openModal("Bench result", `<div class="qr-help">Copying is not allowed here. Select the text and press Ctrl+C.</div>
+        <textarea class="qr-bench-json" readonly rows="14" aria-label="The bench result as JSON">${esc(text)}</textarea>`)));
     }
     else if (a.kind === "quest_claim") {
       if (!state.claimWait) return;
