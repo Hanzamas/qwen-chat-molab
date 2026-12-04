@@ -23903,6 +23903,7 @@ def _(
             self.learner = Learner(self.engine, self.tr)
             self.limit = EngineView.DISPLAY_LIMIT
             self._live_t = 0.0
+            self._aux_n, self._aux_lock = 0.0, threading.Lock()
             self._cards_lock = threading.Lock()
             self._cards_timer = None
             self._cards_ids = set()
@@ -24438,7 +24439,11 @@ def _(
             """Every answer to the page goes out here. req (the request id it answers) and chat_id (the chat it is for)
             let the page drop an answer that is no longer wanted: a newer request of that kind, or another chat opened
             meanwhile. Commands that answer from a thread take both before the thread starts."""
-            self.w.aux = {"n": time.time(), "kind": kind, "data": data, "req": req, "chat_id": chat_id}
+            # n is a time that always grows: two equal answers in one clock tick (15.6 ms on Windows) would be equal
+            # dicts, and the widget sends no change for an equal value, so the page would miss the second one
+            with self._aux_lock:
+                self._aux_n = n = max(time.time(), self._aux_n + 1e-6)
+            self.w.aux = {"n": n, "kind": kind, "data": data, "req": req, "chat_id": chat_id}
 
         def _cur(self):
             return (self.w.chat or {}).get("id")
