@@ -34,15 +34,22 @@ GAME_BOSS = """Write a short voicemail that {who} leaves for the player in a rol
 and reads at level {band}; write it one step harder, at {step}: {size}. It fits the story so far:
 {scene}
 
-Return ONLY JSON: {{"text": "...", "en": "...", "questions": [{{"q": "...", "options": ["...", "...", "...", "..."],
+Return ONLY JSON: {{"text": "...", "{tr}": "...", "questions": [{{"q": "...", "options": ["...", "...", "...", "..."],
 "answer": 0}}], "reply_prompt": "..."}}
 Rules:
 - "text": what {who} says, only in {lang}: 2-5 short sentences of natural spoken {lang}, the way people talk on a
-  voicemail, with the most common everyday words. No translation in it.
-- "en": the same message in natural English.
+  voicemail, with the most common everyday words. No translation in it.{structures}
+- "{tr}": the same message in natural {tr_lang}.{tr_style}
 - "questions": exactly 5 questions in simple English about what the message says. Each needs the message to answer (not
-  common sense) and has 4 short, different English options; "answer" is the index (0-3) of the one right option.
+  common sense) and has 4 short, different English options; "answer" is the index (0-3) of the one right option.{paraphrase}
 - "reply_prompt": one short English line that asks the player to answer {who} in {lang} (a short phrase is fine)."""
+
+# the lines only an English boss gets (GAME_BOSS's slots stay empty for the other languages)
+GAME_BOSS_EN = {
+    "structures": "\n  Use at least two of these structures naturally: {structs}.",
+    "tr_style": " Everyday Indonesian, the way people really talk, not word for word.",
+    "paraphrase": "\n  Questions and options use other words than the message (say it in other words); the wrong options also"
+                  "\n  use words from the message, so matching words does not find the answer."}
 
 GAME_BOSS_SOLVE = """Read this {lang} voicemail, then answer each question about it.
 The voicemail:
@@ -103,6 +110,9 @@ class GameMixin:
     # weekly practice. The reply scores right 30, an attempt in the language 25, anything else 5 (questions: 70).
     BOSS_DAYS, BOSS_RETRY_DAYS, BOSS_PASS = 7, 1, 70
     BOSS_REPLY = (30.0, 25.0, 5.0)
+    # an English boss's reply asks for a sentence structure: used and right 30, used 25, English without it 20, else 5
+    # (three right answers pass alone; two need the structure)
+    BOSS_REPLY_EN = (30.0, 25.0, 20.0, 5.0)
     # the English track (chat setting learn_game_en): builder quests from GAME_PATTERNS, Rebuild and talk XP
     PATTERN_RECENT, STRETCH = 5, 0.3   # patterns a new builder quest must not repeat; the chance of one band above
     REBUILD_XP, TALK_XP, DAY_CAP = 0.2, 0.2, 2.0   # a Rebuild right at once, a good shadowing; each at most 2.0 a day
@@ -124,7 +134,13 @@ class GameMixin:
                  "A2": "sentences of 5-10 words, everyday words, the Perfekt allowed",
                  "B1": "sentences of 8-15 words that may join two ideas", "B2": "natural speed with some idioms",
                  "C1": "like a native speaker, slang allowed"}
-    BOSS_SIZE_EN = {**BOSS_SIZE, "A2": "sentences of 5-10 words, everyday words, the past simple allowed"}
+    BOSS_SIZE_EN = {**BOSS_SIZE, "A2": "sentences of 5-10 words, everyday words, the past simple allowed",
+                    "B2": "sentences of 10-20 words at natural speed, with some idioms",
+                    "C1": "sentences of 12-25 words, like a native speaker, slang allowed"}
+    # an English boss above B1 (the frequency list stops at B1): the voicemail uses 2 sentence structures of band B1 or
+    # higher (5 are offered), and at most one sentence is longer than the band's
+    BOSS_EN_HIGH, BOSS_STRUCTS, BOSS_STRUCTS_NEED = ("B2", "C1"), 5, 2
+    MATCH_ZIPF = 6.0     # the word-match gate: words this common (the, und, yang) are no content words
     INTERNATIONAL = {"okay", "ok", "super", "hi", "cool", "wifi", "wlan", "bro", "deadline", "party"}
     # quality gates: the model's mistakes (a wrong answer key, text too hard, a quest done that was not) never reach the
     # reader; a failed gate means another try, then something safe (counted in meta learn_stats["gates"])
@@ -138,6 +154,9 @@ class GameMixin:
     GENERIC = {"say", "ask", "tell", "use", "try", "make", "get", "give", "someone", "something", "player", "character",
                "scene", "story", "phrase", "word", "words", "german", "english", "indonesian", "deutsch", "small", "short",
                "simple", "quest", "goal", "speak", "talk"}
+    # the quality test (one run measures the real model: bosses and quest rounds made and thrown away, meta
+    # learn_quality_test): at most this many per language, and the made bosses kept as samples per language
+    QT_KEY, QT_MAX, QT_SAMPLES = "learn_quality_test", 30, 3
 
     def _game_init(self):
         self.game_listeners = []  # fn(chat_id, event) for small celebrations (the widget's game_event)
@@ -145,6 +164,9 @@ class GameMixin:
         self._rarity_tries = {}   # card id -> failed rarity answers (given up after two)
         self._rarity_rev = None
         self._rng = random.Random()  # builder quests and Rebuild (tests seed it)
+        self._gate_tls = threading.local()  # .sink: {gate: count} that takes this thread's gates (the quality test)
+        self._qt_lock = threading.Lock()
+        self._qt = None           # the running quality test: {"stop": Event, "chat_id"}
         self.prompt.game_hooks.append(self._game_note)
 
     def _game_retire(self):
@@ -237,7 +259,13 @@ class GameMixin:
     # ---------- the quality log ----------
 
     def _gate(self, key, n=1):
-        """Count a decision of a quality gate (shown on the page as the quality line)."""
+        """Count a decision of a quality gate (shown on the page as the quality line). In the quality test's thread
+        the count goes to that test's own tally instead, never to the reader's line."""
+        sink = getattr(getattr(self, "_gate_tls", None), "sink", None)
+        if sink is not None:
+            if n:
+                sink[key] = int(sink.get(key) or 0) + int(n)
+            return
         try:
             Reader.gate(self.store, key, n)
         except Exception:
@@ -827,27 +855,9 @@ class GameMixin:
             if auto:
                 return None
             raise self.Error("Two quests are running already. Finish or skip one first.")
-        label = Lang.LABEL.get(lang, lang)
-        rd = self.reader(lang)
-        kit = self.chunks(chat_id, 12)
-        scene = self._last_reply(chat_id)[-1500:]
-        recent = [x.get("title") for x in q["active"] + q["done"][-self.RECENT:] + q["recent"][-self.RECENT:]
-                  if x.get("title") and x.get("kind") != "builder"]
-        avoid = ("Not one of these (the player had them lately): " + "; ".join(dict.fromkeys(recent)) + "\n") \
-            if recent else ""
-        prompt = GAME_QUEST.format(lang=label, band=rd["band"], size=self.QUEST_SIZE.get(rd["band"], "a few sentences"),
-                                   scene=scene or "(the story is just starting)", avoid=avoid,
-                                   kit="\n".join(f"{ch['id']}: {ch['text']} = {ch['en']}" for ch in kit) or "-")
-        with LLM_CLIENT.lane(LLM.BACKGROUND if auto else LLM.ASKED):
-            got = self._ask_json(c, prompt, 1400, stop, temperature=0.7)
-        if self.dead or stop.is_set():
-            return None
-        fields = self._quest_pick(chat_id, lang, rd["band"], self._quest_cands(got), scene, Reader.names(c["cards"]))
+        fields = self._quest_make(chat_id, c, lang, stop, LLM.BACKGROUND if auto else LLM.ASKED)
         if not fields:
-            fields = self._quest_template(chat_id, lang, rd["band"])
-            if not fields:
-                return None
-            self._gate("quest_template")
+            return None
         quest = {"id": "q" + secrets.token_hex(4), "lang": lang, "kind": "story", **fields,
                  "xp": self.QUEST_XP, "created": round(time.time(), 1), "turn": chat.get("head_id"), "done_at": None}
         with self.store.lock:  # read again: a quest may have started meanwhile
@@ -859,6 +869,39 @@ class GameMixin:
             self._save_quests(chat_id, q)
         self._event(chat_id, {"type": "quest_new", "quest": quest})
         return quest
+
+    def _quest_make(self, chat_id, c, lang, stop, lane, info=None):
+        """A quest's fields for the current scene at the reader's band, not stored: the model offers three (one
+        request in `lane`), the best that passes the checks is taken, else a quest made from a phrase of the kit
+        (gate quest_template). None when cancelled or when no phrase fits either. info (a dict) gets "candidates" (how
+        many the model gave), "picked" (one of them passed) and "template"."""
+        q = self._quests(chat_id)
+        label = Lang.LABEL.get(lang, lang)
+        rd = self.reader(lang)
+        kit = self.chunks(chat_id, 12)
+        scene = self._last_reply(chat_id)[-1500:]
+        recent = [x.get("title") for x in q["active"] + q["done"][-self.RECENT:] + q["recent"][-self.RECENT:]
+                  if x.get("title") and x.get("kind") != "builder"]
+        avoid = ("Not one of these (the player had them lately): " + "; ".join(dict.fromkeys(recent)) + "\n") \
+            if recent else ""
+        prompt = GAME_QUEST.format(lang=label, band=rd["band"], size=self.QUEST_SIZE.get(rd["band"], "a few sentences"),
+                                   scene=scene or "(the story is just starting)", avoid=avoid,
+                                   kit="\n".join(f"{ch['id']}: {ch['text']} = {ch['en']}" for ch in kit) or "-")
+        with LLM_CLIENT.lane(lane):
+            got = self._ask_json(c, prompt, 1400, stop, temperature=0.7)
+        if self.dead or stop.is_set():
+            return None
+        cands = self._quest_cands(got)
+        fields = self._quest_pick(chat_id, lang, rd["band"], cands, scene, Reader.names(c["cards"]))
+        info = info if isinstance(info, dict) else {}
+        info.update(candidates=len(cands), picked=bool(fields), template=False)
+        if not fields:
+            fields = self._quest_template(chat_id, lang, rd["band"])
+            if not fields:
+                return None
+            info["template"] = True
+            self._gate("quest_template")
+        return fields
 
     def _pattern_pick(self, recent=()):
         """A sentence pattern for a builder quest at the reader's English band (the lowest band's below it), one band
@@ -1303,27 +1346,134 @@ class GameMixin:
         return (here or chars)[0]["name"]
 
     @classmethod
-    def _boss_words(cls, band):
-        """Most words in a sentence of the voicemail at this band (BOSS_SIZE "a-b words", with slack), or None."""
-        m = re.search(r"(\d+)-(\d+) words", cls.BOSS_SIZE.get(band, ""))
+    def _boss_words(cls, band, lang="de"):
+        """Most words in a sentence of the voicemail at this band (BOSS_SIZE, for English BOSS_SIZE_EN: "a-b words",
+        with slack), or None."""
+        m = re.search(r"(\d+)-(\d+) words", (cls.BOSS_SIZE_EN if lang == "en" else cls.BOSS_SIZE).get(band, ""))
         return int(m.group(2)) + cls.BOSS_SLACK if m else None
 
-    def _boss_level(self, data, lang, step, names=()):
+    # ---------- sentence structures (GAME_PATTERNS["en"]): the English boss ----------
+
+    @staticmethod
+    def _pattern_of(pattern_id):
+        """A sentence pattern of GAME_PATTERNS["en"] by its id (with or without "en_"), or None."""
+        pid = str(pattern_id or "")
+        pid = pid if pid.startswith("en_") else "en_" + pid
+        return next((p for p in GAME_PATTERNS.get("en") or [] if p["id"] == pid), None)
+
+    @classmethod
+    def _pattern_hit(cls, text, pattern_id):
+        """The first English sentence of `text` (lang_sentences: as written, translations in parentheses out) that has
+        the sentence pattern `pattern_id` of GAME_PATTERNS["en"] (its regex, case-insensitive), or None. Only the
+        regex: the builder judge's gates (length, copies) are not applied here."""
+        pat = cls._pattern_of(pattern_id)
+        if not pat:
+            return None
+        return next((s for s in cls.lang_sentences(text, "en") if re.search(pat["re"], s, re.I)), None)
+
+    @classmethod
+    def _patterns_used(cls, text, low="B1"):
+        """The ids of the sentence patterns of band `low` or higher that the English sentences of `text` use."""
+        lo = Reader.order(low)
+        return [p["id"] for p in GAME_PATTERNS.get("en") or []
+                if Reader.order(p["band"]) >= lo and cls._pattern_hit(text, p["id"])]
+
+    @staticmethod
+    def _pattern_cue(pat):
+        """How a reply prompt names a pattern: the words its goal quotes ("'although' or 'even though'", "'had' + a
+        past participle"), else its title in lower case ("the passive")."""
+        goal = str(pat.get("goal") or "")
+        qs = list(re.finditer(r"'(.+?)'(?=[\s,.:;)?!+]|$)", goal))
+        if not qs:
+            title = str(pat.get("title") or "")
+            return title[:1].lower() + title[1:]
+        span, end = goal[qs[0].start():qs[-1].end()], qs[-1].end()
+        if "(" in span or len(span) > 45:
+            span, end = qs[0].group(0), qs[0].end()
+        more = re.match(r"\s*\+\s*[^.(:]+", goal[end:])
+        return span + (" " + more.group(0).strip() if more else "")
+
+    def _boss_structs(self, step):
+        """The sentence structures an English boss is asked to use: up to five patterns from B1 up to the step band,
+        two of them the step band's when it has two. [] below B1."""
+        lo, hi = Reader.order("B1"), Reader.order(step)
+        pats = [p for p in GAME_PATTERNS.get("en") or [] if lo <= Reader.order(p["band"]) <= hi]
+        top, rest = [p for p in pats if p["band"] == step], [p for p in pats if p["band"] != step]
+        for x in (top, rest):
+            self._rng.shuffle(x)
+        return (top[:2] + rest + top[2:])[:self.BOSS_STRUCTS]
+
+    def _boss_reply_pattern(self, chat_id, step):
+        """The sentence pattern an English boss's reply asks for: one at the reader's English band or the step band,
+        not one of the chat's last five builder quests (unless those bands have no other)."""
+        pats = GAME_PATTERNS.get("en") or []
+        if not pats:
+            return None
+        bands = {self.reader("en")["band"], step}
+        recent = set(self._quests(chat_id)["recent_en"]) if chat_id else set()
+        lowest = min((p["band"] for p in pats), key=Reader.order)
+        for pool in ([p for p in pats if p["band"] in bands and p["id"] not in recent],
+                     [p for p in pats if p["band"] in bands],
+                     [p for p in pats if p["band"] == lowest and p["id"] not in recent],
+                     [p for p in pats if p["band"] == lowest]):
+            if pool:
+                return self._rng.choice(pool)
+        return None
+
+    # ---------- the word-match gate: a question that matching words answers is no comprehension check ----------
+
+    @staticmethod
+    def _stem(word):
+        """A simple stem for the word-match gate: a final s, es, ed or ing goes when 3+ letters stay."""
+        for end in ("ing", "es", "ed", "s"):
+            if word.endswith(end) and len(word) - len(end) >= 3:
+                return word[:-len(end)]
+        return word
+
+    @classmethod
+    def _match_words(cls, text, skip=()):
+        """The content words of a text for the word-match gate, stemmed: its words in lower case (Freq.tokens) without
+        stopwords, very common words (Zipf 6.0 or more in a list), the story's names (`skip`) and single letters."""
+        out = set()
+        for w in Freq.tokens(text):
+            if len(w) < 2 or w in TXT.ALL_STOP or w in skip or any(Freq.zipf(w, x) >= cls.MATCH_ZIPF for x in Freq.LANGS):
+                continue
+            out.add(cls._stem(w))
+        return out
+
+    @classmethod
+    def _boss_match(cls, q, words, skip=()):
+        """How a question is answered by matching words, without the model: the option that shares the most content
+        words with the message (`words`: _match_words of the message). None when none shares one, or two share the
+        most."""
+        n = [len(cls._match_words(o, skip) & words) for o in q["options"]]
+        top = max(n, default=0)
+        return n.index(top) if top > 0 and n.count(top) == 1 else None
+
+    # ---------- the boss: making the voicemail ----------
+
+    def _boss_level(self, data, lang, step, names=(), structs=None):
         """The checks of a voicemail that need no model: in the language, sentences no longer than the band's (two
-        words of slack), 90% of its words among the band's most common ones (names and the phrase kit aside), an English
-        version. What is wrong, as rules for the next try ([] when it passes)."""
+        words of slack; an English boss above B1 may have one longer sentence), 90% of its words among the band's most
+        common ones up to B1 (names and the phrase kit aside), above B1 in English two sentence structures of band B1
+        or higher (`structs`: the ones the prompt offered, named in the reason), and the translation (Indonesian for an
+        English boss, else English). What is wrong, as rules for the next try ([] when it passes)."""
         why = []
         text = data["text"]
         if TXT.lang_of(text) != lang:
             why.append(f"the message only in {Lang.LABEL.get(lang, lang)}")
-        most = self._boss_words(step)
-        if most and max((len(Freq.tokens(s)) for s in TXT.sentences(text)), default=0) > most:
+        high = lang == "en" and step in self.BOSS_EN_HIGH
+        most = self._boss_words(step, lang)
+        if most and sum(1 for s in TXT.sentences(text) if len(Freq.tokens(s)) > most) > (1 if high else 0):
             why.append(f"sentences of at most {most - self.BOSS_SLACK} words")
         top = self.BOSS_TOP.get(step)
         if top and Freq.coverage(text, lang, top, skip=names, known=Reader.known(lang, step)) < self.BOSS_COVER:
             why.append("only the most common everyday words")
-        if not data.get("en"):
-            why.append('"en": the message in English')
+        if high and len(self._patterns_used(text)) < self.BOSS_STRUCTS_NEED:
+            why.append("at least two of these structures: " + ", ".join(p["title"] for p in structs or
+                                                                         self._boss_structs(step)))
+        if not data.get("tr"):
+            why.append('"id": the message in Indonesian' if lang == "en" else '"en": the message in English')
         return why
 
     @staticmethod
@@ -1346,33 +1496,113 @@ class GameMixin:
             out.append(a if a is not None and 0 <= a < 4 else None)
         return out
 
-    def _boss_verify(self, c, data, lang, stop):
-        """Two more requests check the questions. With the voicemail but not the key (the blind solve): a question
-        answered otherwise has a wrong key or is unclear, and is dropped. Without the voicemail (the guess check): one
-        answered right anyway is guessable, used only to fill up. The questions to show (up to 3, in their order), or
-        None when cancelled."""
-        qs = data["questions"]
+    def _boss_verify(self, c, data, lang, stop, names=(), seen=None):
+        """The questions' checks. First without the model (the word-match gate, boss_match): a question whose right
+        option is the one that shares the most words with the message is answered by matching words, and is dropped.
+        Then two requests. With the voicemail but not the key (the blind solve): a question answered otherwise has a
+        wrong key or is unclear, and is dropped. Without the voicemail (the guess check): one answered right anyway is
+        guessable, used only to fill up. The questions to show (up to 3, in their order), or None when cancelled.
+        seen (a dict) gets how many each check took out: "match", "solve", "guess" (guessable)."""
+        seen = seen if isinstance(seen, dict) else {}
+        words = self._match_words(data["text"], names)
+        qs = [q for q in data["questions"] if self._boss_match(q, words, names) != q["answer"]]
+        seen["match"] = len(data["questions"]) - len(qs)
+        self._gate("boss_match", seen["match"])
+        if len(qs) < self.BOSS_SHOW:
+            return qs
         solved = self._boss_answers(c, GAME_BOSS_SOLVE.format(lang=Lang.LABEL.get(lang, lang), text=data["text"],
                                                               questions=self._boss_qtext(qs)), len(qs), stop)
         if solved is None:
             return None
         self._gate("boss_wrong_key", sum(1 for q, a in zip(qs, solved) if a is not None and a != q["answer"]))
         kept = [q for q, a in zip(qs, solved) if a == q["answer"]]
+        seen["solve"] = len(qs) - len(kept)
         if len(kept) < self.BOSS_SHOW:
             return kept
         guessed = self._boss_answers(c, GAME_BOSS_GUESS.format(questions=self._boss_qtext(kept)), len(kept), stop)
         if guessed is None:
             return None
         easy = [a == q["answer"] for q, a in zip(kept, guessed)]
+        seen["guess"] = sum(easy)
         self._gate("boss_guessable", sum(easy))
         pick = sorted(range(len(kept)), key=lambda i: easy[i])[:self.BOSS_SHOW]  # stable: the hard ones first
         return [kept[i] for i in sorted(pick)]
 
+    def _boss_make(self, sid, c, lang, stop, lane=None, trace=None):
+        """A voicemail for the boss of `lang` from story chat `sid`, made and checked but not stored: {"from", "text",
+        "tr" (the translation), "tr_lang" ("en", or "id" for an English boss), "en" (not for English), "questions",
+        "reply_prompt"}, and for an English boss "reply_pattern" and "reply_example" (the structure its reply asks
+        for). The model writes 5 questions; the voicemail must pass the checks that need no model (_boss_level), then
+        the word-match gate, a blind solve and a guess check (_boss_verify) keep 3 sound questions. Otherwise it is
+        written again with the reasons (two tries at most), then a friendly error (boss_failed). None when cancelled.
+        lane: the requests' priority (LLM.ASKED by default). trace (a dict) gets "tries", "level" (the level check's
+        reasons) and per check how many questions it took out over all tries: "options", "match", "solve", "guess"."""
+        trace = trace if isinstance(trace, dict) else {}
+        for k in ("tries", "options", "match", "solve", "guess"):
+            trace.setdefault(k, 0)
+        trace.setdefault("level", [])
+        en, label, rd = lang == "en", Lang.LABEL.get(lang, lang), self.reader(lang)
+        step = rd["next_band"] or rd["band"]
+        who = self._boss_from(sid, c)
+        names = Reader.names(c["cards"])
+        structs = self._boss_structs(step) if en else []
+        extra = {"structures": "", "tr_style": "", "paraphrase": ""}
+        if en:
+            extra = {**GAME_BOSS_EN, "structures": GAME_BOSS_EN["structures"].format(
+                structs="; ".join(f'{p["title"]} ("{p["example"]}")' for p in structs)) if structs else ""}
+        base = GAME_BOSS.format(who=who, lang=label, band=rd["band"], step=step,
+                                size=(self.BOSS_SIZE_EN if en else self.BOSS_SIZE).get(step, "sentences of 3-6 words"),
+                                scene=self._last_reply(sid)[-1200:] or "(the story is just starting)",
+                                tr="id" if en else "en", tr_lang="Indonesian" if en else "English", **extra)
+        data, why = None, []
+        with LLM_CLIENT.lane(LLM.ASKED if lane is None else lane):
+            for attempt in range(self.BOSS_TRIES):
+                prompt = base if not attempt else (base + "\nThe last try did not work. " + (
+                    "Keep to this: " + "; ".join(why) + ". " if why else "")
+                    + f"Exactly {self.BOSS_ASK} questions, 4 different options each.")
+                trace["tries"] = attempt + 1
+                got = self._ask_json(c, prompt, 2000, stop, temperature=0.7)
+                if self.dead or stop.is_set():
+                    return None
+                data, why = self._boss_parse(got, "id" if en else "en"), []
+                if not data:
+                    continue
+                dropped = data.pop("dropped", 0)
+                trace["options"] += dropped
+                self._gate("boss_options", dropped)
+                why = self._boss_level(data, lang, step, names, structs)
+                if why:
+                    trace["level"] += [w for w in why if w not in trace["level"]]
+                    self._gate("boss_level")
+                    continue
+                seen = {}
+                qs = self._boss_verify(c, data, lang, stop, names, seen)
+                if qs is None:
+                    return None
+                for k in ("match", "solve", "guess"):
+                    trace[k] += int(seen.get(k) or 0)
+                if len(qs) >= self.BOSS_SHOW:
+                    data["questions"] = qs
+                    break
+                why = (["questions and options in other words than the message, so matching words does not find the "
+                        "answer"] if seen.get("match") else []) + \
+                    (["questions the message answers clearly, each with exactly one right option"]
+                     if seen.get("solve") or not seen.get("match") else [])
+            else:
+                self._gate("boss_failed")
+                raise self.Error("The boss could not be made well this time. Try again in a minute.")
+        out = {"from": who, **data}
+        pat = self._boss_reply_pattern(sid, step) if en else None
+        if pat:
+            out.update(reply_pattern=pat["id"], reply_example=pat["example"],
+                       reply_prompt=f"Answer {who} in English, with {self._pattern_cue(pat)}.")
+        return out
+
     def boss(self, chat_id, stop=None, force=False, lang=None):
         """A short voicemail from a character of the story, one step above the reader's band, with 3 questions and a
-        reply to write (boss_check scores it). lang: the story's language (None) or English with the English track. The model writes 5 questions; the voicemail must pass the checks that
-        need no model (_boss_level), then a blind solve and a guess check (_boss_verify) keep 3 sound questions.
-        Otherwise it is written again (two tries at most), then a friendly error. None when cancelled."""
+        reply to write (boss_check scores it); _boss_make makes and checks it. lang: the story's language (None) or
+        English with the English track. Stored as an open boss (meta learn_boss_open, the last 3). None when
+        cancelled."""
         stop = stop or self.halt
         sid = self._story_chat(chat_id)
         if not sid:
@@ -1390,43 +1620,11 @@ class GameMixin:
                 when = f"in {h} hour{'s' if h != 1 else ''}" if h < 24 else f"in {d} day{'s' if d != 1 else ''}"
                 raise self.Error(f"The boss isn't ready yet: it is back {when}.")
             raise self.Error("The boss isn't ready yet. Keep playing: it comes when your bar is full.")
-        label = Lang.LABEL.get(lang, lang)
         rd = self.reader(lang)
-        step = rd["next_band"] or rd["band"]
-        who = self._boss_from(sid, c)
-        names = Reader.names(c["cards"])
-        base = GAME_BOSS.format(who=who, lang=label, band=rd["band"], step=step,
-                                size=(self.BOSS_SIZE_EN if lang == "en" else self.BOSS_SIZE).get(
-                                    step, "sentences of 3-6 words"),
-                                scene=self._last_reply(sid)[-1200:] or "(the story is just starting)")
-        data, why = None, []
-        with LLM_CLIENT.lane(LLM.ASKED):
-            for attempt in range(self.BOSS_TRIES):
-                prompt = base if not attempt else (base + "\nThe last try did not work. " + (
-                    "Keep to this: " + "; ".join(why) + ". " if why else "")
-                    + f"Exactly {self.BOSS_ASK} questions, 4 different options each.")
-                got = self._ask_json(c, prompt, 2000, stop, temperature=0.7)
-                if self.dead or stop.is_set():
-                    return None
-                data, why = self._boss_parse(got), []
-                if not data:
-                    continue
-                self._gate("boss_options", data.pop("dropped", 0))
-                why = self._boss_level(data, lang, step, names)
-                if why:
-                    self._gate("boss_level")
-                    continue
-                qs = self._boss_verify(c, data, lang, stop)
-                if qs is None:
-                    return None
-                if len(qs) >= self.BOSS_SHOW:
-                    data["questions"] = qs
-                    break
-                why = ["questions the message answers clearly, each with exactly one right option"]
-            else:
-                self._gate("boss_failed")
-                raise self.Error("The boss could not be made well this time. Try again in a minute.")
-        boss = {"id": "b" + secrets.token_hex(4), "lang": lang, "kind": "voicemail", "from": who, **data}
+        data = self._boss_make(sid, c, lang, stop)
+        if data is None:
+            return None
+        boss = {"id": "b" + secrets.token_hex(4), "lang": lang, "kind": "voicemail", **data}
         with self.store.lock:
             open_ = self.store.meta_get("learn_boss_open") or {}
             open_[boss["id"]] = {**boss, "chat_id": sid, "band": rd["band"], "created": round(time.time(), 1)}
@@ -1435,9 +1633,10 @@ class GameMixin:
         return boss
 
     @classmethod
-    def _boss_parse(cls, got):
+    def _boss_parse(cls, got, tr="en"):
         """The voicemail in the model's answer with 3-5 sound questions (4 different options, a key in range; options
-        shuffled), "dropped": how many had repeated options. None when it is not usable."""
+        shuffled), "tr" (the translation from the field `tr`: "en", or "id" for an English boss; also as "en" when it
+        is English) and "tr_lang", "dropped": how many had repeated options. None when it is not usable."""
         text = re.sub(r"\s+", " ", str(got.get("text") or "")).strip()
         if not text:
             return None
@@ -1462,10 +1661,13 @@ class GameMixin:
             questions.append({"q": q, "options": [opts[i] for i in order], "answer": order.index(ans)})
         if len(questions) < cls.BOSS_SHOW:
             return None
-        return {"text": text, "en": re.sub(r"\s+", " ", str(got.get("en") or "")).strip(),
-                "questions": questions[:cls.BOSS_ASK], "dropped": dropped,
-                "reply_prompt": re.sub(r"\s+", " ", str(got.get("reply_prompt") or "")).strip()
-                or "Answer in a few words (a short phrase is fine)."}
+        trans = re.sub(r"\s+", " ", str(got.get(tr) or "")).strip()
+        out = {"text": text, "tr": trans, "tr_lang": tr, "questions": questions[:cls.BOSS_ASK], "dropped": dropped,
+               "reply_prompt": re.sub(r"\s+", " ", str(got.get("reply_prompt") or "")).strip()
+               or "Answer in a few words (a short phrase is fine)."}
+        if tr == "en":
+            out["en"] = trans  # the name older pages and stored bosses use
+        return out
 
     def _boss_pass(self, cid, lang, score, nxt):
         """What passing a boss does: the next band (`nxt`, the band above the one the reader had at the boss) is
@@ -1491,10 +1693,12 @@ class GameMixin:
 
     def boss_check(self, boss_id, answers, reply="", chat_id=None, stop=None):
         """Score a boss: the questions here (70 points), the reply through the correction (30: right 30, an attempt
-        in the language 25, anything else 5), so three right answers pass, and two with an attempt at a reply.
+        in the language 25, anything else 5), so three right answers pass, and two with an attempt at a reply. An
+        English boss's reply asks for a structure (reply_pattern, _pattern_hit): used and right 30, used 25, English
+        without it 20, anything else 5, so two right answers need the structure.
         {"score", "passed" (70 or more), "right": [bool], "reply_fix": the correction shape or None, "band_before",
-        "band_after"}. Passed: the next band (_boss_pass); failed: no penalty, the value stays, ready again a day later.
-        The result is kept for boss_dispute. None when cancelled."""
+        "band_after"} (+ "reply_hit": bool for a boss with a structure). Passed: the next band (_boss_pass); failed: no
+        penalty, the value stays, ready again a day later. The result is kept for boss_dispute. None when cancelled."""
         stop = stop or self.halt
         b = (self.store.meta_get("learn_boss_open") or {}).get(str(boss_id))
         if not b:
@@ -1511,15 +1715,23 @@ class GameMixin:
             picked.append(a)
             right.append(a == int(q["answer"]))
         reply = str(reply or "").strip()[:500]
-        fix, pts = None, 0.0
+        fix, pts, hit = None, 0.0, None
+        pid = b.get("reply_pattern") if lang == "en" else None
         if reply:
             with LLM_CLIENT.lane(LLM.ASKED):
                 fix = self._check_text(b.get("chat_id") or chat_id, lang, reply, stop=stop)
             if self.dead or stop.is_set():
                 return None
             in_lang = self.own_words(reply, lang) > 0
-            pts = self.BOSS_REPLY[0] if in_lang and fix and fix["ok"] else self.BOSS_REPLY[1] if in_lang \
-                else self.BOSS_REPLY[2]
+            ok = bool(fix and fix["ok"])
+            if pid:  # the English boss asked for a structure: used and right 30, used 25, English 20, else 5
+                hit = in_lang and bool(self._pattern_hit(reply, pid))
+                R = self.BOSS_REPLY_EN
+                pts = R[0] if hit and ok else R[1] if hit else R[2] if in_lang else R[3]
+            else:
+                pts = self.BOSS_REPLY[0] if in_lang and ok else self.BOSS_REPLY[1] if in_lang else self.BOSS_REPLY[2]
+        elif pid:
+            hit = False
         score = int(round(70.0 * sum(right) / max(1, len(qs)) + pts))
         passed = score >= self.BOSS_PASS
         before = self.reader(lang)
@@ -1542,6 +1754,8 @@ class GameMixin:
             self._boss_pass(cid, lang, score, before["next_band"])
         res = {"score": score, "passed": passed, "right": right, "reply_fix": fix, "band_before": before["band"],
                "band_after": self.reader(lang)["band"]}
+        if pid:
+            res["reply_hit"] = bool(hit)
         self._boss_done_set(boss_id, {**res, "lang": lang, "questions": qs, "answers": picked, "reply_pts": pts,
                                       "next_before": before["next_band"], "chat_id": cid, "disputed": [],
                                       "at": round(time.time(), 3)})
@@ -1588,6 +1802,189 @@ class GameMixin:
         return {"score": r["score"], "passed": r["passed"], "right": r["right"], "reply_fix": r.get("reply_fix"),
                 "band_before": r.get("band_before"), "band_after": r.get("band_after"), "disputed": r["disputed"]}
 
+    # ---------- the quality test: one run measures the real model ----------
+
+    def quality_test_state(self):
+        """The last quality test (meta learn_quality_test, see quality_test), "running" true only while this pack runs
+        it; None when none ran."""
+        d = self.store.meta_get(self.QT_KEY)
+        if not isinstance(d, dict):
+            return None
+        return {**d, "running": self._qt is not None}
+
+    def _qt_save(self, **values):
+        with self.store.lock:
+            d = self.store.meta_get(self.QT_KEY)
+            self.store.meta_set(self.QT_KEY, {**(d if isinstance(d, dict) else {}), **values})
+
+    def quality_test_begin(self, chat_id, n=10, langs=None):
+        """The start of a quality test, no model call: the checks (a story chat with a language, no other test
+        running: a friendly error otherwise), the plan (n bosses per language and n quest rounds in the story's
+        language, taken in turn), the result reset to "running". The plan for quality_test_run."""
+        sid = chat_id if chat_id and (self.store.chat(chat_id) or {}).get("kind") in ("rp", "group") else None
+        if not sid:
+            raise self.Error("The quality test needs a story chat. Open one first.")
+        c = self.prompt.ctx(sid)
+        story = Lang.code(c["cards"])
+        if not story:
+            raise self.Error("This story has no language to learn (Style: target language).")
+        try:
+            n = max(1, min(self.QT_MAX, int(n)))
+        except (TypeError, ValueError):
+            raise self.Error("The number of rounds must be a number.")
+        have = [story] + (["en"] if story != "en" and Reader.en_on(c) else [])
+        langs = [x for x in dict.fromkeys(str(x).strip().lower() for x in langs) if x in have] if langs else have
+        if not langs:
+            raise self.Error("Those languages are not played in this story.")
+        items = [it for _ in range(n) for it in [("boss", x) for x in langs] + [("quest", story)]]
+        with self._qt_lock:
+            if self._qt is not None:
+                raise self.Error("A quality test is running already. Wait for it, or press Stop.")
+            self._qt = run = {"stop": threading.Event(), "chat_id": sid}
+        self.store.meta_set(self.QT_KEY, {"at": round(time.time(), 1), "n": n, "langs": langs, "chat_id": sid,
+                                          "running": True, "stopped": False, "done": 0, "total": len(items), "rows": [],
+                                          "summary": {}, "samples": []})
+        self._event(sid, {"type": "quality_test", "done": 0, "total": len(items)})
+        return {"chat_id": sid, "items": items, "run": run}
+
+    def quality_test(self, chat_id, n=10, langs=None, stop=None):
+        """Measure the real model in one go (one Molab session): n bosses per language (the story's, plus English with
+        the English track; `langs` chooses among them) and n quest rounds in the story's language. Each is made in the
+        background lane, one at a time, and thrown away: never an open boss, an active quest or XP, and its gates are
+        counted apart from the reader's quality line. Before each one it waits for the background slot (never during a
+        reply; a new turn cancels it and it runs again after that turn). stop, or quality_test_stop, ends it; what was
+        done stays. Only one test at a time (a friendly error). Events quality_test {done, total} ({..., finished,
+        stopped} at the end). The result, meta learn_quality_test: {"at", "n", "langs", "chat_id", "running",
+        "stopped", "done", "total", "rows": [a boss: {"kind": "boss", "lang", "step", "made", "tries", "level"
+        (reasons), "options", "match", "solve", "guess" (questions each check took out), "error", "seconds", "gates"};
+        a quest round: {"kind": "quest", "lang", "made", "candidates", "picked", "template", "title", "reasons",
+        "seconds", "gates"}], "summary": {lang: {"made", "failed", "avg_tries", "avg_seconds", "gates": {name: n},
+        "quests": {"rounds", "picked", "template", "none", "avg_candidates", "avg_seconds", "gates"}}}, "samples": [up
+        to 3 made bosses per language: {"lang", "from", "text", "tr", "tr_lang", "questions", "reply_prompt"}]}."""
+        return self.quality_test_run(self.quality_test_begin(chat_id, n, langs), stop)
+
+    def quality_test_run(self, plan, stop=None):
+        """Run a quality test that quality_test_begin started (see quality_test). Returns quality_test_state()."""
+        run, sid, total = plan["run"], plan["chat_id"], len(plan["items"])
+        rows, samples = [], []
+        try:
+            for kind, lang in plan["items"]:
+                if self.dead or run["stop"].is_set() or (stop is not None and stop.is_set()):
+                    break
+                row = self._qt_item(sid, kind, lang, run["stop"], stop)
+                if row is None:
+                    break
+                sample = row.pop("sample", None)
+                if sample and sum(1 for s in samples if s["lang"] == lang) < self.QT_SAMPLES:
+                    samples.append(sample)
+                rows.append(row)
+                self._qt_save(rows=rows, samples=samples, done=len(rows), summary=self._qt_summary(rows))
+                self._event(sid, {"type": "quality_test", "done": len(rows), "total": total})
+        finally:
+            stopped = len(rows) < total
+            self._qt_save(running=False, stopped=stopped, finished=round(time.time(), 1))
+            with self._qt_lock:
+                self._qt = None
+            self._event(sid, {"type": "quality_test", "done": len(rows), "total": total, "finished": True,
+                              "stopped": stopped})
+        return self.quality_test_state()
+
+    def quality_test_stop(self):
+        """Stop the running quality test: the request in flight is cancelled, what was done stays. The test's state
+        (no error when none runs)."""
+        run = self._qt
+        if run:
+            run["stop"].set()
+        return self.quality_test_state()
+
+    def _qt_item(self, sid, kind, lang, halt, stop=None):
+        """One boss or quest round of the quality test in the background slot, its gates counted apart (this thread's
+        gate sink). Its row, or None when the test was stopped."""
+        e = self.engine
+        mine = (halt,) + ((stop,) if stop is not None else ())
+        end = time.time() + self.WAIT_LIMIT
+        while True:
+            if self.dead or e.dead or any(x.is_set() for x in mine):
+                return None
+            if time.time() > end:
+                return {"kind": kind, "lang": lang, "made": False, "error": "The model was busy for too long.",
+                        "seconds": 0.0, "gates": {}}
+            if e.busy or e.importing or not e.try_bg():
+                time.sleep(0.5)
+                continue
+            cancel = AnyEvent(e.bg_cancel, self.halt, *mine)
+            self._gate_tls.sink = sink = {}
+            t0 = time.time()
+            try:
+                c = self.prompt.ctx(sid)
+                row = (self._qt_boss if kind == "boss" else self._qt_quest)(sid, c, lang, cancel)
+            except Exception as ex:
+                row = {"kind": kind, "lang": lang, "made": False,
+                       "error": str(ex) if isinstance(ex, self.Error) else f"{type(ex).__name__}: {str(ex)[:200]}"}
+            finally:
+                self._gate_tls.sink = None
+                e.end_bg()
+            if cancel.is_set():
+                if self.dead or any(x.is_set() for x in mine):
+                    return None
+                time.sleep(0.5)  # a new turn took the slot: this one again after it
+                continue
+            row.update(seconds=round(time.time() - t0, 1), gates=dict(sink))
+            if kind == "quest":
+                row["reasons"] = sorted(sink)
+            return row
+
+    def _qt_boss(self, sid, c, lang, stop):
+        rd, trace = self.reader(lang), {}
+        row = {"kind": "boss", "lang": lang, "step": rd["next_band"] or rd["band"]}
+        try:
+            data = self._boss_make(sid, c, lang, stop, lane=LLM.BACKGROUND, trace=trace)
+        except self.Error as ex:
+            data, row["error"] = None, str(ex)
+        row.update(made=bool(data), **{k: trace.get(k, 0) for k in ("tries", "options", "match", "solve", "guess")},
+                   level=list(trace.get("level") or []))
+        if data:
+            row["sample"] = {"lang": lang, **{k: data.get(k) for k in ("from", "text", "tr", "tr_lang", "questions",
+                                                                         "reply_prompt")}}
+        return row
+
+    def _qt_quest(self, sid, c, lang, stop):
+        info = {}
+        fields = self._quest_make(sid, c, lang, stop, LLM.BACKGROUND, info)
+        return {"kind": "quest", "lang": lang, "made": bool(fields), "candidates": int(info.get("candidates") or 0),
+                "picked": bool(info.get("picked")), "template": bool(info.get("template")),
+                "title": (fields or {}).get("title", "")}
+
+    @staticmethod
+    def _qt_summary(rows):
+        """The quality test's rows per language: bosses made and failed, average tries and seconds, gates; quest rounds
+        picked from the model, made from a phrase, none, average candidates and seconds, gates."""
+        def avg(xs, nd=1):
+            return round(sum(xs) / len(xs), nd) if xs else 0.0
+
+        def gates(rs):
+            out = {}
+            for r in rs:
+                for k, v in (r.get("gates") or {}).items():
+                    out[k] = out.get(k, 0) + int(v or 0)
+            return out
+        out = {}
+        for lang in dict.fromkeys(r["lang"] for r in rows):
+            bs = [r for r in rows if r["lang"] == lang and r["kind"] == "boss"]
+            qs = [r for r in rows if r["lang"] == lang and r["kind"] == "quest"]
+            s = {"made": sum(1 for r in bs if r.get("made")), "failed": sum(1 for r in bs if not r.get("made")),
+                 "avg_tries": avg([r.get("tries") or 0 for r in bs], 2), "avg_seconds": avg([r.get("seconds") or 0
+                                                                                            for r in bs]),
+                 "gates": gates(bs)}
+            if qs:
+                s["quests"] = {"rounds": len(qs), "picked": sum(1 for r in qs if r.get("picked")),
+                               "template": sum(1 for r in qs if r.get("template")),
+                               "none": sum(1 for r in qs if not r.get("made")),
+                               "avg_candidates": avg([r.get("candidates") or 0 for r in qs]),
+                               "avg_seconds": avg([r.get("seconds") or 0 for r in qs]), "gates": gates(qs)}
+            out[lang] = s
+        return out
+
     # ---------- badges and the whole picture ----------
 
     def _badge(self, chat_id, bid):
@@ -1613,8 +2010,8 @@ class GameMixin:
         """The page's game panel: {"chat_id", "on", "lang", "reader", "quests", "chunks", "boss": {"ready", "next_at",
         ...}, "badges", "daily": {"done_today", "due"}, "collection": {"total", "mastered"}, "quality": {gate: count}
         (what the quality gates caught), "bad": [{"kind", "text", "at"}] (what the reader marked bad, the last 20),
-        "readers": {lang: reader}, "bosses": {lang: boss status}, "en_on": the English track}. "reader" and "boss" are
-        the story language's."""
+        "readers": {lang: reader}, "bosses": {lang: boss status}, "en_on": the English track, "quality_test": the last
+        quality test or None}. "reader" and "boss" are the story language's."""
         chat = self.store.chat(chat_id) if chat_id else None
         c = self.prompt.ctx(chat_id) if chat else None
         on = bool(c) and Reader.game_on(c)
@@ -1630,4 +2027,5 @@ class GameMixin:
                 "chunks": self.chunks(chat_id) if on else [], "boss": self.boss_status(lang), "badges": self.badges(),
                 "daily": {"done_today": self._daily_done_today(), "due": due},
                 "collection": {"total": col["total"], "mastered": col["mastered"]}, "quality": self.quality(),
-                "bad": [x for x in self.store.meta_get("learn_bad") or [] if isinstance(x, dict)][-self.BAD_KEEP:]}
+                "bad": [x for x in self.store.meta_get("learn_bad") or [] if isinstance(x, dict)][-self.BAD_KEEP:],
+                "quality_test": self.quality_test_state()}

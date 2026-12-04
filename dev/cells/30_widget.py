@@ -601,7 +601,8 @@ class ChatApp:
                "daily": ("daily", {}), "daily_done": ("daily_done", {}), "boss": ("boss", {"lang": "lang"}),
                "boss_check": ("boss_result", {"id": "id"}), "quest_bad": ("quest", {"qid": "qid"}),
                "boss_dispute": ("boss_result", {"id": "id", "qi": "qi"}),
-               "rebuild_next": ("rebuild", {"lang": "lang"}), "rebuild_check": ("rebuild_result", {"id": "id"})}
+               "rebuild_next": ("rebuild", {"lang": "lang"}), "rebuild_check": ("rebuild_result", {"id": "id"}),
+               "quality_test": ("quality_test", {"rounds": "rounds"}), "quality_test_stop": ("quality_test", {})}
 
     def _answer_failure(self, action, payload, error, req=None):
         """A command the page waits on failed before it could answer (bad or missing fields): answer with the error."""
@@ -1440,6 +1441,31 @@ class ChatApp:
         rid = str(id)
         self._game_answer("rebuild_result", lambda cid: {**self.learner.rebuild_check(rid, order, chat_id=cid), "id": rid},
                           {"id": rid})
+
+    def c_quality_test(self, rounds=10):
+        """The quality test (Learner.quality_test): `rounds` bosses per language and as many quest rounds, made in the
+        background and thrown away ("n" is the page's message counter, so the count has another name here). Answers at
+        once as aux quality_test (the test's state, or {error, rounds} when it cannot start); progress comes as game
+        events quality_test {done, total}, each with a fresh game panel."""
+        req, cid = self._req, self._cur()
+        try:
+            plan = self.learner.quality_test_begin(cid, rounds)
+        except (LearnError, ValueError) as e:
+            self._toast(str(e), "warn")
+            return self._aux("quality_test", {"error": str(e), "rounds": rounds}, req, cid)
+        self._aux("quality_test", self.learner.quality_test_state(), req, cid)
+
+        def job():
+            try:
+                self.learner.quality_test_run(plan)
+            except Exception as e:
+                self._toast(f"The quality test stopped ({type(e).__name__}: {str(e)[:200]}).", "warn")
+            self._game_push()
+        ChatApp._spawn(job)
+
+    def c_quality_test_stop(self):
+        """Stop the quality test (aux quality_test with its state; the last progress event follows)."""
+        self._game_answer("quality_test", lambda cid: self.learner.quality_test_stop())
 
     # pamor
     def c_fame_suggest(self):

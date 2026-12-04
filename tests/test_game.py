@@ -431,7 +431,7 @@ def test_daily_five_once_a_day(engine, nb, learner, monkeypatch):
 BOSS = {"text": "Hallo, hier ist Frau Weber. Wir treffen uns morgen um neun in der Mensa. Bring bitte dein Buch mit. "
                 "Bis morgen!",
         "en": "Hi, it's Frau Weber. We meet tomorrow at nine in the Mensa. Please bring your book. See you!",
-        "questions": [{"q": "Where do you meet?", "options": ["In the Mensa", "At the library", "At the station", "At home"],
+        "questions": [{"q": "Where do you meet?", "options": ["In the canteen", "At the library", "At the station", "At home"],
                        "answer": 0},
                       {"q": "When?", "options": ["Tomorrow at nine", "Today at nine", "Tomorrow at ten", "On Friday"],
                        "answer": 0},
@@ -487,8 +487,9 @@ def test_boss_ready_score_pass_and_fail(engine, nb, fake, learner):
     assert thinking_off and "Frau Weber" in prompt and "reads at level A1" in prompt and "at A2:" in prompt
     assert len(fake["log"]) == n + 4  # written twice, then solved blind and guessed
     assert b["from"] == "Frau Weber" and b["kind"] == "voicemail" and b["lang"] == "de" and b["text"] == BOSS["text"]
-    assert [q["options"][q["answer"]] for q in b["questions"]] == ["In the Mensa", "Tomorrow at nine", "Your book"]
-    assert set(b) == {"id", "lang", "kind", "from", "text", "en", "questions", "reply_prompt"}
+    assert [q["options"][q["answer"]] for q in b["questions"]] == ["In the canteen", "Tomorrow at nine", "Your book"]
+    assert set(b) == {"id", "lang", "kind", "from", "text", "en", "tr", "tr_lang", "questions", "reply_prompt"}
+    assert b["tr"] == b["en"] == BOSS["en"] and b["tr_lang"] == "en"
     learner.events.clear()
     _answer(fake, {"corrected": "Ja, bis morgen!", "natural": "Alles klar, bis morgen!", "natural_tr": "Okay, see you!",
                    "natural_id": "Oke, sampai besok!", "why": []})
@@ -537,7 +538,7 @@ def test_badges_and_game_state(engine, nb, fake, learner, monkeypatch):
     assert next(b for b in badges if b["id"] == "words_50")["at"] and next(b for b in badges if b["id"] == "first_boss")["at"] is None
     state = learner.game_state(chat)
     assert set(state) == {"chat_id", "on", "lang", "reader", "quests", "chunks", "boss", "badges", "daily", "collection",
-                          "quality", "bad", "readers", "bosses", "en_on"}
+                          "quality", "bad", "readers", "bosses", "en_on", "quality_test"}
     assert state["on"] and state["lang"] == "de" and state["reader"]["band"] == "A0" and len(state["chunks"]) == 6
     assert state["collection"] == {"total": 50, "mastered": 0} and state["daily"] == {"done_today": False, "due": 5}
     assert state["boss"]["ready"] is False and state["quests"]["active"] == []

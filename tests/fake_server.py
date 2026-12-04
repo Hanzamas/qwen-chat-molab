@@ -12,7 +12,78 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 STATE = {"max_len": 200_000, "log": [], "script": [], "fail_next": False,
          # answers chosen by what the last message says, before the script: [{"has": text, "reply": {...} or
          # fn(last message text) -> {...}, "times": n (None: every time)}]; the first rule that matches answers
-         "match": []}
+         "match": [],
+         # game prompts answered without a script (opt in: True): the boss voicemail (German, or English with an
+         # Indonesian translation and two sentence structures), its blind solve (right) and guess check (wrong), and
+         # three quests
+         "game": False}
+
+# the game answers when STATE["game"] is on: questions whose options do not repeat the voicemail's words
+GAME_BOSS_DE = {
+    "text": "Hallo, hier ist Frau Weber. Wir treffen uns morgen um neun in der Mensa. Bring bitte dein Buch mit. Bis morgen!",
+    "en": "Hi, it's Frau Weber. We meet tomorrow at nine in the Mensa. Please bring your book. See you!",
+    "questions": [{"q": "Where do you meet?", "options": ["In the canteen", "At the library", "At the station", "At home"],
+                   "answer": 0},
+                  {"q": "When?", "options": ["Tomorrow at nine", "Today at nine", "Tomorrow at ten", "On Friday"], "answer": 0},
+                  {"q": "What should you bring?", "options": ["Your book", "A pen", "Coffee", "Your phone"], "answer": 0},
+                  {"q": "How does she end the message?", "options": ["See you tomorrow", "Good night", "Call me back",
+                                                                     "Thanks a lot"], "answer": 0},
+                  {"q": "Who is calling?", "options": ["Your teacher", "Your brother", "A doctor", "The landlord"],
+                   "answer": 0}],
+    "reply_prompt": "Answer her in German (a short phrase is fine)."}
+GAME_BOSS_EN = {
+    "text": "Hi, it's your teacher. If you finish the essay tonight, we'll check it together tomorrow. I'm going to wait "
+            "for you in room twelve, although I have a meeting at ten. Don't forget the blue book!",
+    "id": "Hai, ini gurumu. Kalau esainya kelar malam ini, besok kita cek bareng. Aku nunggu kamu di ruang dua belas, "
+          "walaupun aku ada rapat jam sepuluh. Jangan lupa buku birunya!",
+    "questions": [{"q": "When will you look at the work together?", "options": ["The next day", "This evening", "In an hour",
+                                                                              "Next week"], "answer": 0},
+                  {"q": "Where will the teacher be?", "options": ["In classroom number 12", "At the meeting", "In the library",
+                                                               "At home"], "answer": 0},
+                  {"q": "What else does the teacher have to do?", "options": ["Talk with other teachers at 10",
+                                                                              "Finish an essay", "Check a book",
+                                                                              "Wait in room twelve"], "answer": 0},
+                  {"q": "What colour is the book?", "options": ["Like the sky", "Red", "Green", "Black"], "answer": 0},
+                  {"q": "Who is calling?", "options": ["Your teacher", "Your brother", "A doctor", "The landlord"],
+                   "answer": 0}],
+    "reply_prompt": "Answer in English."}
+GAME_QUESTS = {"quests": [
+    {"title": "Order a coffee", "goal": "Order a coffee at the counter.", "hint_chunks": ["de_kaffee_bitte"],
+     "check": "Any order of a coffee counts.", "reward": "The barista smiles."},
+    {"title": "Ask for the bill", "goal": "Ask the barista for the bill.", "hint_chunks": ["de_zahlen_bitte"],
+     "check": "Any request for the bill counts.", "reward": "She brings it."},
+    {"title": "Say thanks", "goal": "Thank the barista for the coffee.", "hint_chunks": ["de_danke"],
+     "check": "Any thanks counts.", "reward": "She waves."}]}
+
+
+def _picks(text, right, wrong=False):
+    """Answers to a blind-solve or guess prompt (numbered questions, options "   0) ..."): the right option of each, or
+    the one after it."""
+    import re
+    out, cur = [], None
+    for line in text.split("\n"):
+        m = re.match(r"^\d+\. (.+)$", line)
+        if m:
+            cur = m.group(1).strip()
+            out.append(0)
+            continue
+        m = re.match(r"^\s+(\d)\) (.+)$", line)
+        if m and cur is not None and m.group(2).strip() == right.get(cur):
+            out[-1] = (int(m.group(1)) + (1 if wrong else 0)) % 4
+    return out
+
+
+def _game_reply(text):
+    right = {q["q"]: q["options"][q["answer"]] for b in (GAME_BOSS_DE, GAME_BOSS_EN) for q in b["questions"]}
+    if "leaves for the player in a roleplay story" in text:
+        return {"content": json.dumps(GAME_BOSS_EN if "is learning English" in text else GAME_BOSS_DE, ensure_ascii=False)}
+    if "answer each question about it" in text:
+        return {"content": json.dumps({"answers": _picks(text, right)})}
+    if "voicemail you cannot hear" in text:
+        return {"content": json.dumps({"answers": _picks(text, right, wrong=True)})}
+    if "Make three different small quests" in text:
+        return {"content": json.dumps(GAME_QUESTS)}
+    return None
 
 NARRATION = "\n\n".join(
     f"Paragraf {i} dimulai ketika Lotte membuka jendela dan udara dingin masuk ke kamar. "
@@ -66,6 +137,10 @@ def _reply(body):
     if STATE["script"]:
         return STATE["script"].pop(0)
     text = _last_text(msgs)
+    if STATE.get("game"):
+        hit = _game_reply(text)
+        if hit is not None:
+            return hit
     last_role = msgs[-1]["role"]
     user_texts = " ".join(_last_text([m]) for m in msgs if m["role"] == "user")
     if "Make action choices" in text:

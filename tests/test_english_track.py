@@ -6,6 +6,7 @@ import re
 
 import pytest
 
+import fake_server
 from test_game import GAME_KEYS, QUEST, _answer, _sent, boss_rules
 from test_lang import _german_story
 
@@ -437,17 +438,9 @@ def test_talk_xp_from_shadowing(engine, nb, learner):
 
 # ---------- the English boss ----------
 
-BOSS_EN = {"text": "Hi, it's Ms Hill. The class starts at nine tomorrow, not at ten. Please bring your blue book and a pen. "
-                   "See you in room twelve!",
-           "en": "Hi, it's Ms Hill. The class starts at nine tomorrow, not at ten. Please bring your blue book and a pen. "
-                 "See you in room twelve!",
-           "questions": [{"q": "When does the class start?", "options": ["At nine", "At ten", "At eight", "At noon"],
-                          "answer": 0},
-                         {"q": "What should you bring?", "options": ["A blue book and a pen", "A laptop", "Coffee",
-                                                                     "Nothing"], "answer": 0},
-                         {"q": "Which room?", "options": ["Room twelve", "Room two", "Room ten", "The library"],
-                          "answer": 0}],
-           "reply_prompt": "Answer her in English (a short phrase is fine)."}
+# an English boss above B1: two sentence structures, the meaning in Indonesian, questions that matching words cannot
+# answer (the fake server's own)
+BOSS_EN = fake_server.GAME_BOSS_EN
 
 
 def test_the_english_boss(engine, nb, fake, learner):
@@ -467,12 +460,15 @@ def test_the_english_boss(engine, nb, fake, learner):
     b = learner.boss(chat, lang="en")
     prompt, _ = _sent(fake, n)
     assert "learning English" in prompt and "reads at level B1" in prompt and "at B2:" in prompt
+    assert '"id": the same message in natural Indonesian' in prompt and "Use at least two of these structures" in prompt
     assert b["lang"] == "en" and b["text"] == BOSS_EN["text"] and len(b["questions"]) == 3
+    assert b["tr"] == BOSS_EN["id"] and b["tr_lang"] == "id" and b["reply_pattern"].startswith("en_")
     learner.events.clear()
     _answer(fake, {"corrected": "See you tomorrow!", "natural": "See you tomorrow!", "natural_tr": "",
                    "natural_id": "Sampai besok!", "why": []})
     res = learner.boss_check(b["id"], [q["answer"] for q in b["questions"]], "See you tomorrow!", chat_id=chat)
-    assert res["passed"] and res["score"] == 100 and res["reply_fix"]["lang"] == "en"
+    assert res["passed"] and res["score"] == 90 and res["reply_fix"]["lang"] == "en"  # English without the structure
+    assert res["reply_hit"] is False
     assert res["band_before"] == "B1" and res["band_after"] == "B2"
     rd = learner.reader("en")
     assert rd["band"] == "B2" and rd["unlocked"] == "B2" and learner.reader("de")["band"] == "A0"
