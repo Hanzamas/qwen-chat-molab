@@ -940,3 +940,23 @@ Alasan: meter pembaca naik 7-10 poin sehari (A0 → B1 dalam seminggu), padahal 
 - [x] XP "talk" dari skor shadowing ≥ 60 (maks 2.0 sehari per bahasa). Boss bahasa Inggris.
 - [ ] Belum: boss Inggris dari model asli, ketepatan pola terhadap kalimat Inggris asli pembaca, shadowing mengirim
       skor di browser asli, notebook belum dibuka interaktif.
+
+### Kualitas putaran 2: penilai pola, boss Inggris, Quality test (selesai; belum dites dengan model asli)
+
+- [x] Set uji 610 kalimat ala pembelajar Indonesia (campur bahasa, typo, grammar salah, kalimat jebakan), dilabel
+      menurut makna, untuk 38 pola. Regex disetel: dari presisi 0,84 / recall 0,85 jadi 1,00 / 1,00 di set itu
+      (disetel pada set yang sama, jadi angka aslinya lebih rendah; perlu set uji terpisah).
+- [x] Typo kata kunci dibetulkan dulu ("becuase", "Im", "dont"); kata asli ("thought") tidak diubah.
+- [x] Kalimat < 5 kata, salinan contoh, dan salinan dari 3 balasan cerita terakhir tidak dihitung.
+- [x] XP builder quest dua tahap: 0,75 saat struktur terdeteksi, 0,75 lagi saat koreksi bilang benar; kalau koreksi
+      membuang strukturnya: "Almost! The right form: …". Koreksi tidak datang → sisa XP tetap dibayar.
+- [x] "I did use it": satu cek model hanya saat diklik (maks 5 sehari); kalimat yang terlewat dikumpulkan
+      (`learn_pattern_misses`) dan bisa disalin dari Quality checks.
+- [x] Boss: soal yang bisa dijawab dengan mencocokkan kata dibuang (`boss_match`); boss Inggris B2/C1 wajib ≥2
+      struktur B1+; terjemahan boss Inggris dalam bahasa Indonesia ("Arti (Indonesia)").
+- [x] Balasan boss Inggris diminta memakai satu struktur, dinilai penilai pola (tanpa salinan contoh/voicemail):
+      struktur + benar 30, struktur 25, bahasa Inggris saja 20, lainnya 5.
+- [x] Quality test (tab Play → Quality checks): 10 boss per bahasa + 10 ronde quest di lane latar belakang, tanpa
+      menyimpan boss/quest/XP; tabel per bahasa, contoh boss, "Copy result".
+- [ ] Belum: jalankan Quality test di Molab dengan Qwen asli dan setel ambang/prompt dari hasilnya; set uji pola
+      terpisah (belum pernah dilihat saat menyetel regex).

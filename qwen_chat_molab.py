@@ -4019,7 +4019,7 @@ def _():
 
 
 @app.cell(hide_code=True)
-def _():
+def _(Freq, re):
     # The phrase kit of game mode (a data cell: the game, the reader's level and the story's checks all use it).
 
     # Scene words that make a group of phrases fit (matched against the latest reply, the player's message and the quest).
@@ -4283,29 +4283,65 @@ def _():
                    for lang, rows in (("de", _DE), ("en", _EN))}
 
     # Builder quests (English, no model call): sentence patterns from A2 to C1. A quest is done when an English sentence
-    # the reader wrote matches "re" (case-insensitive, generous: a near miss counts, a sentence without the pattern not).
+    # the reader wrote matches "re" (case-insensitive, after en_fix_keywords; one sentence at a time, so "^" is its start).
+    # A try with a grammar mistake counts ("If I would have went...", "He have been"): the correction judges the grammar. A
+    # fragment, a question about the same words or the keyword in another meaning ("so tired", "be used to") does not.
+    # tests/data/en_patterns_eval.json measures them (python dev/eval_patterns.py).
     _PART = (r"(?:\w{2,}ed|been|done|seen|gone|had|made|got|gotten|eaten|written|taken|given|known|met|found|left|lost|heard|"
              r"told|said|bought|brought|thought|forgotten|chosen|spoken|broken|driven|fallen|flown|grown|begun|drunk|come|"
              r"become|kept|slept|felt|sent|spent|built|read|won|understood|stood|paid|put|cut|hit|let|shut|set|caught|taught|"
-             r"fought|sold|held|worn|torn|woken|ridden|hidden|shown|thrown|drawn|stolen|hurt|born|beaten|frozen|run|led|fed)")
-    _PASSIVE_PART = _PART.replace("gone|", "").replace("been|", "").replace("had|", "").replace("come|", "").replace(
-        "become|", "")
+             r"fought|sold|held|worn|torn|woken|ridden|hidden|shown|thrown|drawn|stolen|hurt|born|beaten|frozen|run|led|fed|"
+             r"sat)")
+    _PASSIVE_PART = "(?:" + "|".join(w for w in _PART[3:-1].split("|")
+                                     if w not in ("gone", "been", "had", "come", "become", "sat")) + ")"
+    # A past tense where the participle belongs ("I have went"): a try that counts.
+    _ERR_PART = (r"(?:went|ate|saw|came|took|gave|wrote|did|ran|spoke|broke|drove|flew|swam|sang|drank|began|forgot|knew|"
+                 r"chose|stole)")
+    _PPART = "(?:" + _PART + "|" + _ERR_PART + ")"
+    # A base form where the participle belongs ("should have tell", "seems to have forget").
+    _BASE = (r"(?:tell|say|go|come|ask|call|do|see|know|take|bring|wait|listen|help|try|think|check|stay|leave|study|eat|"
+             r"buy|give|make|send|forget|lose|find|meet|win|write|speak|break|pay|finish|sleep|answer|wake|stop|close|open|"
+             r"clean|cook|learn|watch|look|use)")
+    # Words ending in -ed that are no participle.
+    _NOT_PART = (r"(?:talented|skilled|qualified|crooked|naked|wicked|sacred|beloved|indeed|need|speed|seed|bleed|feed|"
+                 r"breed|red|bed|wed|shed)")
     _ADJ_ED = (r"(?:tired|excited|interested|bored|worried|scared|married|surprised|pleased|confused|annoyed|frightened|"
                r"embarrassed|relaxed|disappointed|amazed|satisfied|shocked|supposed|used|tied|indeed|naked|wicked|sacred|"
                r"crowded|beloved|ashamed|talented|skilled|qualified|determined|exhausted|stressed|delighted|thrilled|"
                r"terrified|convinced|involved|need|speed|seed|bleed|feed|breed)")
+    # Base or past forms where the passive participle belongs ("was eat by", "were wrote by").
+    _PASSIVE_ERR = (r"(?:eat|write|make|take|give|break|steal|build|see|do|speak|drive|sell|buy|cook|clean|open|close|paint|"
+                    r"wash|fix|kill|bite|choose|find|send|teach|catch|throw|draw|wear|ride|forget|bring|pay|ate|wrote|took|"
+                    r"gave|broke|stole|saw|did|spoke|drove|bit|chose|threw|drew|forgot)")
     _WOULD = r"(?:would|could|might|['’]d)"
+    _IF_PAST = (r"(?:were|was|had|knew|could|did|went|lived|won|lost|got|came|saw|took|gave|found|felt|ate|ran|met|left|"
+                r"bought|spoke|wrote|would|\w{2,}ed)")
     _PAST = (r"(?:\w{2,}ed|was|were|went|saw|ate|came|took|got|made|said|told|found|met|left|bought|gave|had|did|knew|"
-             r"thought|heard|felt|ran|sat|stood|wrote|spoke|drank|slept|lost|brought|paid|sold)")
+             r"thought|heard|felt|ran|sat|stood|wrote|spoke|drank|slept|lost|brought|paid|sold|won|began|broke|drove|flew|"
+             r"fell|rode|sang|swam|threw|woke|wore|chose|forgot|hid|held|kept|led|meant|rang|sent|shook|spent|stole|taught|"
+             r"understood|bit|built|caught|fought|grew|could|couldn['’]t|didn['’]t|wasn['’]t|weren['’]t|hadn['’]t)")
+    _AGO = (r"(?:yesterday|(?:\w+|a\s+few|a\s+couple\s+of)\s+(?:seconds?|minutes?|hours?|days?|weeks?|months?|years?|time|"
+            r"while)\s+ago|last\s+(?:night|week|year|month|time|summer|winter|spring|autumn|weekend|morning|evening|monday|"
+            r"tuesday|wednesday|thursday|friday|saturday|sunday))")
     _MORE = (r"(?:more|less|fewer|better|worse|\w+ier|faster|bigger|smaller|harder|longer|sooner|later|higher|lower|older|"
-             r"stronger|louder|closer|further|richer|smarter)")
+             r"stronger|louder|closer|further|richer|smarter|younger|farther|fatter|thinner|darker|colder|warmer|hotter|"
+             r"cheaper|deeper|greater|quicker|slower|nearer|wider)")
+    # Verbs and words before "if", "when", "who"... that ask a question rather than join a clause ("I don't know if...").
+    _ASK_IN = (r"know|knows|knew|wonder|wondered|wondering|ask|asks|asked|tell\s+me|told\s+me|sure|idea|remember|"
+               r"understand|explain|guess|check|see|doubt")
+    # Words ending in -er before "than" that are no comparison.
+    _NO_COMP = (r"(?:rather|other|either|whether|neither|ever|never|over|under|after|order|water|corner|number|teacher|"
+                r"mother|father|brother|sister|daughter|dinner|summer|winter|letter|matter|answer|paper|weather|together|"
+                r"remember|whatever|however|whenever|wherever|whoever)")
+    _DET_PRON = r"(?:the|a|an|it|this|that|my|your|his|her|our|their|me|him|them|us)"
 
     _PATTERNS_EN = [
         # A2
         ("because", "A2", "A reason with because",
          "Write your next action as one English sentence that says why, with 'because'.",
          "I open the window because it is hot.",
-         r"\bbecause\b|\bcause\s+(?:i|you|he|she|we|they|it)\b"),
+         r"\bbecause\b|\bcause\s+(?:i|you|he|she|we|they|it|my|the|there|this)\b"
+         r"|\b(?:coz|cuz|cos|bcoz|bcuz|bcs|becoz)\s+\w+"),
         ("so", "A2", "A result with so",
          "Write one English sentence that joins a fact and its result with 'so'.",
          "It was late, so we took a taxi.",
@@ -4313,33 +4349,49 @@ def _():
         ("but", "A2", "A contrast with but",
          "Write one English sentence that joins two different ideas with 'but'.",
          "I like coffee, but I don't like tea.",
-         r"\w+[,;]?\s+but\s+\w+"),
+         r"^(?!.*\bnot\s+only\b).*?\b(?!(?:everyone|everybody|everything|anyone|anybody|anything|nobody|nothing|none|all|"
+         r"last|help|nowhere|anywhere)\b)\w+[,;]?\s+but\s+(?!also\b)\w+"),
         ("when", "A2", "A time clause with when",
          "Write one English sentence that says what happens when something else happens, with 'when'.",
          "When I see her, I always smile.",
-         r"\bwhen\s+(?:i|you|he|she|we|they|it|the|my|your|his|her|our|their|this|that|there|everyone)\s+\w+"),
+         r"^(?!.*\b(?:" + _ASK_IN + r"|since|say|said)\s+when\b)(?!\W*when\b.*\?\W*$).*?\bwhen\s+"
+         r"(?!(?:is|are|was|were|do|does|did|will|would|can|could|should|shall|may|might|must|have|has|had|not|to)\b)"
+         r"\w+\s+\w+"),
         ("there_is", "A2", "There is, there are",
          "Describe something in this scene with 'there is' or 'there are'.",
          "There are two cups on the table.",
-         r"\bthere\s+(?:is|are|was|were|['’]s|isn['’]t|aren['’]t|wasn['’]t|weren['’]t|will\s+be|might\s+be)\b"),
+         r"(?:^\W*|\b(?!(?:sit|sits|sat|sitting|stand|stands|stood|standing|live|lives|lived|wait|waits|waiting|stay|stays|"
+         r"stayed|over|out|up|down|back|in|from|right|go|goes|went|get|got|is|are|was|were|be|been|here)\b)\w+\W+)there"
+         r"(?:\s+(?:is|are|was|were|isn['’]t|aren['’]t|wasn['’]t|weren['’]t|will\s+be|might\s+be|won['’]t\s+be|has\s+been|"
+         r"have\s+been)\b|['’](?:s|re)\b)"
+         r"|\b(?:is|are|was|were|isn['’]t|aren['’]t)\s+there\s+(?:a|an|any|some|no|many|much|enough|two|three|\w+s)\b"
+         r"|\btheir\s+(?:is|are|was|were)\b"),
         ("would_like", "A2", "Would like to",
          "Say what you would like to do or have, with 'I'd like' or 'I want to'.",
          "I'd like to order a coffee, please.",
-         r"\b(?:['’]d|would)\s+(?:really\s+)?(?:like|love)\s+(?:to\s+)?\w+|\bwant(?:s|ed)?\s+to\s+\w+"),
+         r"\b(?:['’]d|would)\s+(?:really\s+|so\s+)?(?:like|love)\s+(?:to\s+)?\w+"
+         r"|\bwould\s+(?:you|he|she|they|we)\s+(?:like|love)\s+\w+|\bwant(?:s|ed)?\s+to\s+\w+|\bwanna\s+\w+"),
         ("have_to", "A2", "Have to",
          "Say something you or someone has to do, with 'have to' or 'must'.",
          "I have to go to class now.",
-         r"\b(?:have|has|had|['’]ve)\s+(?:got\s+)?to\s+\w+|\bmust\s+(?!have\b|['’]ve\b)\w+|\bneeds?\s+to\s+\w+"),
+         r"\b(?:have|has|had|['’]ve)\s+(?:got\s+)?to\s+\w+|\bgotta\s+\w+|\bneed(?:s|ed)?\s+to\s+\w+"
+         r"|\bmust(?:n['’]t|\s+not)?\s+(?!have\s+(?:not\s+|never\s+|already\s+|just\s+)?" + _PPART + r"\b|['’]ve\b"
+         r"|be\s+(?:so\s+|very\s+|really\s+)?(?:tired|exhausted|hungry|starving|thirsty|sleepy|joking|kidding|crazy|mad|"
+         r"new|mistaken|lost|lonely|sad|upset|worried|nervous|scared|cold|freezing|sick|bored|confused|the|a|an|my|your|"
+         r"his|her|their|our)\b)\w+"),
         ("past_time", "A2", "The past with a time word",
          "Tell something that happened, with 'yesterday', 'ago' or 'last ...'.",
          "I met him two days ago.",
-         r"\b" + _PAST + r"\b[^.!?]*?\b(?:yesterday|ago|last\s+(?:night|week|year|month|time|summer|winter|weekend|monday|"
-         r"friday|sunday))\b|\b(?:yesterday|last\s+(?:night|week|year|month|weekend))\b[^.!?]*?\b" + _PAST + r"\b"),
+         r"\b" + _PAST + r"\b[^.!?]*?\b" + _AGO + r"\b|\b" + _AGO + r"\b[^.!?]*?\b" + _PAST + r"\b"
+         r"|^\W*" + _AGO + r"\W+(?:i|you|he|she|we|they|it|my\s+\w+|the\s+\w+|\w+)\s+\w+"),
         ("polite", "A2", "A polite request",
          "Ask someone in this scene for something politely, with 'Could you' or 'Can you'.",
          "Could you help me with my bag, please?",
-         r"\b(?:could|can|would|will)\s+you\s+(?:please\s+)?(?!be\b)\w+[^.!]*\?|\bwould\s+you\s+mind\b"
-         r"|\b(?:could|can|may)\s+i\s+(?:please\s+)?(?:have|get|ask|borrow|sit|use|try|see|come)\b"),
+         r"(?:^\W*|[,;:]\s*|\b(?:please|so|and|but|then|now|also|maybe|hey|sorry|excuse\s+me|hi|hello)\s+)"
+         r"(?:could|can|would|will)\s+you\s+(?:please\s+|maybe\s+|possibly\s+)?(?!(?:be|believe|imagine|like|love|not)\b)\w+"
+         r"|\b(?:would|do)\s+you\s+mind\b"
+         r"|(?:^\W*|[,;:]\s*|\b(?:please|so|and|but|then|now|hey|sorry|excuse\s+me|hi|hello)\s+)(?:could|can|may)\s+i\s+"
+         r"(?:please\s+)?(?:have|get|ask|borrow|sit|use|try|see|come|take|order|pay|leave|join|speak|talk)\b"),
         ("too_enough", "A2", "Too and enough",
          "Write one English sentence with 'too ... to' or '... enough to'.",
          "The bag is too heavy to carry.",
@@ -4348,39 +4400,57 @@ def _():
         ("first_cond", "B1", "First conditional",
          "Write one English sentence with 'if' and 'will': what happens if something comes true.",
          "If it rains, we'll stay inside.",
-         r"\bif\s[^.!?]*?(?:\bwill|['’]ll|\bwon['’]t)\b|\b(?:will|won['’]t)\b[^.!?]*?\bif\s|['’]ll\b[^.!?]*?\bif\s"),
+         r"^(?!.*\b(?:" + _ASK_IN + r")\s+(?:if|whether)\b)(?:.*?\bif\s[^.!?]*?(?:\bwill|['’]ll|\bwon['’]t)\b"
+         r"|.*?\b(?:will|won['’]t)\b[^.!?]*?\bif\s|.*?['’]ll\b[^.!?]*?\bif\s)"),
         ("comparative", "B1", "A comparison",
          "Compare two things or people in one English sentence, with '...er than' or 'more ... than'.",
          "This café is cheaper than the one on the corner.",
-         r"\b(?!(?:rather|other|either|whether|neither)\b)(?:\w+er|more\s+\w+|less\s+\w+|better|worse)\s+than\b"
+         r"\b(?!" + _NO_COMP + r"\b)(?:\w+er|more\s+\w+|less\s+\w+|better|worse)\s+than\b"
+         r"|\b(?:more|less)\s+than\b(?!\s+(?:\d+|one|two|three|four|five|ten|a\s+(?:hundred|thousand|million))\b)"
          r"|\bas\s+(?!(?:well|soon|long|far|much|many|usual|always|if|though|for)\b)\w+\s+as\b"),
         ("going_to", "B1", "Going to",
          "Say what you are going to do next, with 'going to'.",
          "I'm going to ask her about the exam.",
-         r"\b(?:am|is|are|['’]m|['’]s|['’]re|was|were)\s+(?:not\s+|just\s+|really\s+|never\s+)?going\s+to\s+"
+         r"\b(?:(?:am|is|are|['’]m|['’]s|['’]re|was|were)\s+(?:not\s+|just\s+|really\s+|never\s+|also\s+|still\s+)?"
+         r"|(?:i|you|he|she|we|they)\s+)go(?:ing|in['’]?)\s+to\s+"
          r"(?!(?:the|a|an|my|your|his|her|its|our|their|this|that|these|those|school|work|bed|church|town|class)\b)"
          r"(?-i:[a-z])\w*|\bgonna\s+\w+"),
         ("present_perfect", "B1", "Present perfect",
          "Write one English sentence with 'have' + a past participle (I have seen, she has never been...).",
          "I have never seen this place before.",
+         r"(?<!\bwould\s)(?<!\bcould\s)(?<!\bshould\s)(?<!\bmight\s)(?<!\bmust\s)(?<!\bmay\s)(?<!\bto\s)(?<!\bnot\s)"
+         r"(?<!n['’]t\s)(?<!would)(?<!could)(?<!should)(?<!might)(?<!must)"
          r"\b(?:have|has|['’]ve|haven['’]t|hasn['’]t)\s+(?:never\s+|already\s+|just\s+|ever\s+|not\s+|always\s+|"
-         r"finally\s+|recently\s+)?" + _PART + r"\b|['’]s\s+(?:never\s+|already\s+|just\s+)?(?:been|gone|done|got|had)\b"),
+         r"finally\s+|recently\s+|really\s+|also\s+)?(?!(?:got|" + _NOT_PART[3:-1] + r")\b)" + _PPART + r"\b"
+         r"|['’]s\s+(?:never\s+|already\s+|just\s+)?(?:been|gone|done|had)\b"
+         r"|\b(?:have|has|haven['’]t|hasn['’]t)\s+(?:i|you|he|she|it|we|they)\s+(?:ever\s+|never\s+|already\s+|just\s+|"
+         r"really\s+)?(?!(?:got|" + _NOT_PART[3:-1] + r")\b)" + _PPART + r"\b"),
         ("used_to", "B1", "Used to",
          "Tell something that was true before but is not now, with 'used to'.",
          "I used to live in Jakarta.",
-         r"(?<!['’])\b(?!(?:am|is|are|was|were|be|been|being|get|gets|got|getting)\b)\w+\s+used\s+to\s+"
-         r"(?!(?:the|a|an|it|this|that|my|your|his|her|our|their|me|him|them|us)\b)\w+"
+         r"(?<!['’])\b(?!(?:am|is|are|was|were|be|been|being|get|gets|got|getting|not)\b)\w+\s+used\s+to\s+"
+         r"(?!" + _DET_PRON + r"\b)(?!\w{3,}ing\b)\w+"
+         r"|\b(?:i|you|he|she|we|they)\s+use\s+to\s+(?!" + _DET_PRON + r"\b)(?!\w{3,}ing\b)\w+"
+         r"|\bdid\s+(?:i|you|he|she|we|they)\s+used?\s+to\s+\w+"
          r"|\b(?:didn['’]t|did\s+not|never)\s+use\s+to\b"),
         ("relative", "B1", "A relative clause",
          "Describe a person or thing with 'who', 'which' or 'that'.",
          "That's the woman who sold me the ticket.",
-         r"\b\w+,?\s+(?:who|which|whom)\s+(?!(?:is|are|was|were|do|does|did)\s+(?:it|this|that|you|he|she|they)\b)\w+"
-         r"|\b(?:the|a|an|this|that|my|your|his|her|our|their|some|every|any)\s+\w+\s+that\s+"
-         r"(?:i|you|he|she|we|they|is|are|was|were|has|have|had|can|could|will|would|\w+s|\w+ed)\b"),
+         r"\b(?!(?:" + _ASK_IN + r"|tell|told|matter|forgot|forget|saw|show|care|mind|and|or|but|so)\b)\w+,?\s+"
+         r"(?:who|which|whom)\s+(?!(?:is|are|was|were|do|does|did)\s+(?:it|this|that|you|he|she|they)\b)\w+"
+         r"|(?<!\btold\s)(?<!\btell\s)(?<!\btells\s)(?<!\bshow\s)(?<!\bshowed\s)(?<!\bask\s)(?<!\basked\s)"
+         r"(?<!\bremind\s)(?<!\breminded\s)(?<!\bteach\s)(?<!\btaught\s)(?<!\bwarn\s)(?<!\bwarned\s)(?<!\bpromise\s)"
+         r"(?<!\bpromised\s)(?<!\bsuch\s)"
+         r"\b(?:the|a|an|this|that|my|your|his|her|our|their|some|every|any)\s+\w+\s+that\s+"
+         r"(?:i|you|he|she|we|they|is|are|was|were|has|have|had|can|could|will|would|\w+s|\w+ed)\b"
+         r"|\b(?:something|anything|everything|nothing|someone|anyone|everyone|somebody|anybody|everybody|nobody|people|"
+         r"one|thing|place|person)\s+that\s+(?:i|you|he|she|we|they|is|are|was|were|has|have|had|can|could|will|would|"
+         r"makes|made)\b"),
         ("although", "B1", "Although",
          "Write one English sentence with 'although' or 'even though'.",
          "Although I was tired, I went to the party.",
-         r"\balthough\b|\beven\s+though\b|\bthough\s+(?:i|you|he|she|we|they|it|the|my|there)\s+\w+"),
+         r"\balthough\b|\balt(?:ho|hou)\s+\w+|\beven\s+(?:though|tho|thou)\b"
+         r"|(?<!\bas\s)\b(?:though|tho)\s+(?:i|you|he|she|we|they|it|the|my|there|his|her|our|their|this|that)\s+\w+"),
         ("unless", "B1", "Unless",
          "Write one English sentence with 'unless'.",
          "I won't go unless you come with me.",
@@ -4388,24 +4458,25 @@ def _():
         ("second_cond", "B1", "Second conditional",
          "Imagine something that is not true now, with 'if' and 'would' (If I were..., I would...).",
          "If I were rich, I would buy this whole café.",
-         r"\bif\s+[^.!?]*?\b(?:were|was|had|knew|could|did|went|lived|\w{2,}ed)\b[^.!?]*?" + _WOULD
-         + r"(?:n['’]t|\s+not)?\s+(?!have\b|['’]ve\b)\w+"
-         r"|" + _WOULD + r"(?:n['’]t|\s+not)?\s+(?!have\b|['’]ve\b)\w+[^.!?]*?\bif\s+[^.!?]*?\b(?:were|was|had|knew|could|"
-         r"did|went|lived|\w{2,}ed)\b"),
+         r"\bif\s+[^.!?]*?\b" + _IF_PAST + r"\b[^.!?]*?" + _WOULD + r"(?:n['’]t|\s+not)?\s+(?!(?:have|not)\b|['’]ve\b)\w+"
+         r"|" + _WOULD + r"(?:n['’]t|\s+not)?\s+(?!(?:have|not)\b|['’]ve\b)\w+[^.!?]*?\bif\s+[^.!?]*?\b" + _IF_PAST
+         + r"\b"),
         ("passive", "B1", "The passive",
          "Write one English sentence about what is or was done to something (The door was opened...).",
          "The window was broken by the storm.",
          r"\b(?:am|is|are|was|were|be|been|being|get|gets|got)\s+(?:not\s+|being\s+|already\s+|just\s+|never\s+|also\s+|"
          r"always\s+)?(?!" + _ADJ_ED + r"\b)" + _PASSIVE_PART + r"\b"
          r"|['’](?:s|re|m)\s+(?:not\s+|being\s+|already\s+|just\s+|never\s+|also\s+|always\s+)?(?!" + _ADJ_ED + r"\b)"
-         + _PASSIVE_PART + r"\b"),
+         + _PASSIVE_PART + r"\b"
+         r"|\b(?:is|are|was|were|be|been)\s+used\s+to\s+(?!" + _DET_PRON + r"\b)(?!\w{3,}ing\b)\w+"
+         r"|\b(?:is|are|was|were|be|been|get|got)\s+" + _PASSIVE_ERR + r"\s+by\b"),
         ("reported", "B1", "Reported speech",
          "Tell what someone said, without quote marks (She said that she was...).",
          "She said that she was too busy.",
-         r"\b(?:said|told\s+\w+|explained|mentioned|promised|admitted|replied|answered|thought|knew|asked\s+(?:\w+\s+)?"
-         r"(?:if|whether))\s+(?:that\s+)?(?:i|you|he|she|we|they|it|there|the|his|her|my|our|their)\s+(?:\w+\s+)?"
-         r"(?:was|were|had|would|could|should|might|did|didn['’]t|wasn['’]t|weren['’]t|wanted|needed|liked|knew|"
-         r"\w{2,}ed)\b"),
+         r"\b(?:said(?!\s+to\s+(?:have|be)\b)|told\s+\w+(?:\s+\w+)?|explained|mentioned|promised|admitted|replied|answered"
+         r"|asked(?:\s+\w+){0,2}\s+(?:if|whether|where|when|why|how|what|who|which))\s+(?:that\s+)?(?:\w+\s+){1,3}?"
+         r"(?:was|were|had|would|could|should|might|did|didn['’]t|wasn['’]t|weren['’]t|wanted|needed|liked|knew|will|"
+         r"won['’]t|is|are|can|has|\w{2,}ed)\b"),
         ("rather", "B1", "I'd rather",
          "Say what you would prefer, with 'I'd rather' or 'I would prefer'.",
          "I'd rather walk than take the bus.",
@@ -4413,38 +4484,51 @@ def _():
         ("indirect_q", "B1", "An indirect question",
          "Ask something politely in a longer way (Do you know where...?).",
          "Do you know where the library is?",
-         r"\b(?:know|tell\s+me|wonder(?:ing)?|ask(?:ed)?|idea|sure|remember|explain)\s+(?:if|whether|where|when|why|how|"
-         r"what|who|which)\s+(?:i|you|he|she|we|they|it|the|this|that|there|my|your|his|her|our|their|\w+)\s+\w+"),
+         r"\b(?:know|tell\s+me|wonder(?:ing)?|ask(?:ed)?(?:\s+\w+){0,2}|idea|sure|remember|explain|understand)\s+"
+         r"(?:if|whether|where|when|why|how|what|who|which)\s+(?!to\b)"
+         r"(?:i|you|he|she|we|they|it|the|this|that|there|my|your|his|her|our|their|\w+)\s+\w+"),
         # B2
         ("third_cond", "B2", "Third conditional",
          "Imagine the past going another way, with 'if ... had' and 'would have'.",
          "If I had known, I would have come earlier.",
-         r"\bif\s+[^.!?]*?(?:\bhad|['’]d|\bhadn['’]t)\s+(?:not\s+|never\s+)?\w+[^.!?]*?\b(?:would|could|might|should)"
-         r"(?:n['’]t|\s+not)?(?:\s+have|['’]ve)\b"
-         r"|\b(?:would|could|might)(?:n['’]t|\s+not)?(?:\s+have|['’]ve)\s+\w+[^.!?]*?\bif\s+[^.!?]*?\b(?:had|hadn['’]t)\s+"),
+         r"\bif\s+[^.!?]*?(?:\bhad|['’]d|\bhadn['’]t|\bwould\s+have|\bwould['’]ve)\s+(?:not\s+|never\s+)?\w+[^.!?]*?"
+         r"\b(?:would|could|might|should)(?:n['’]t|\s+not)?(?:\s+have|['’]ve)\b"
+         r"|\b(?:would|could|might)(?:n['’]t|\s+not)?(?:\s+have|['’]ve)\s+\w+[^.!?]*?\bif\s+[^.!?]*?"
+         r"\b(?:had|hadn['’]t|would\s+have)\s+"),
         ("past_perfect", "B2", "Past perfect",
          "Tell what had already happened before something else, with 'had' + a past participle.",
          "When we arrived, the train had already left.",
-         r"\b(?:had|hadn['’]t)\s+(?:never\s+|already\s+|just\s+|not\s+|ever\s+|always\s+|only\s+|finally\s+)?"
-         + _PART + r"\b(?!\s+to\b)|['’]d\s+(?:never\s+|already\s+|just\s+)?(?:been|done|seen|gone|made|left|lost|forgotten|"
-         r"\w{2,}ed)\b(?!\s+to\b)"),
+         r"\b(?:had|hadn['’]t)\s+(?:never\s+|already\s+|just\s+|not\s+|ever\s+|always\s+|only\s+|finally\s+|really\s+|"
+         r"also\s+)?(?!(?:got|used)\s+to\b)(?!" + _NOT_PART + r"\b)" + _PPART + r"\b"
+         r"|['’]d\s+(?:never\s+|already\s+|just\s+)?(?:been|done|seen|gone|made|left|lost|forgotten|\w{2,}ed)\b"
+         r"(?!\s+to\b)"
+         r"|^\W*(?:had|hadn['’]t)\s+(?:i|you|he|she|we|they|it|the\s+\w+)\s+(?:never\s+|already\s+|just\s+|not\s+|"
+         r"ever\s+|only\s+)?" + _PPART + r"\b"
+         r"|\b(?:hardly|scarcely|barely|no\s+sooner|never|seldom|rarely)\s+had\s+(?:i|you|he|she|we|they|it|the\s+\w+)\s+"
+         r"(?:\w+\s+)?" + _PPART + r"\b"),
         ("whose_where", "B2", "Whose and where",
          "Describe a person or place with 'whose' or 'where' (the café where we met...).",
          "This is the café where we first met.",
-         r"\b\w+,?\s+whose\s+\w+"
-         r"|\b(?:the|a|an|this|that|my|your|his|her|our|their)\s+(?:\w+\s+)?\w+,?\s+where\s+(?:i|you|he|she|we|they|it|"
-         r"people|the|my|our|your|everyone|nobody|someone)\s+\w+"),
+         r"(?<!\bask\s)(?<!\basked\s)(?<!\basks\s)(?<!\btell\s)(?<!\btold\s)(?<!\bshow\s)(?<!\bshowed\s)"
+         r"\b(?!(?:" + _ASK_IN + r"|asks|tell|told|show|showed)\b)\w+,?\s+whose\s+\w+"
+         r"|(?<!\bask\s)(?<!\basked\s)(?<!\basks\s)(?<!\btell\s)(?<!\btold\s)(?<!\btells\s)"
+         r"\b(?:the|a|an|this|that|my|your|his|her|our|their)\s+(?:\w+\s+)?\w+,?\s+"
+         r"(?:where\s+(?:i|you|he|she|we|they|it|people|the|my|our|your|everyone|nobody|someone)"
+         r"|were\s+(?:i|you|he|she|we|they)(?!\s+(?:are|were|was|is)\b))\s+\w+"),
         ("wish", "B2", "I wish",
          "Say what you wish were different, with 'I wish' (I wish I had...).",
          "I wish I had more time.",
          r"\bwish(?:ed|es)?\s+(?:that\s+)?(?:i|you|he|she|we|they|it|there|the|my|our|people)\s+(?:\w+\s+)?"
-         r"(?:was|were|had|could|would|knew|did|didn['’]t|wasn['’]t|weren['’]t|hadn['’]t|couldn['’]t|wouldn['’]t|"
-         r"\w{2,}ed)\b|\bif\s+only\s+\w+"),
+         r"(?:was|were|had|could|would|knew|did|didn['’]t|wasn['’]t|weren['’]t|hadn['’]t|couldn['’]t|wouldn['’]t|went|"
+         r"saw|came|got|made|spoke|took|gave|found|felt|left|met|ran|sat|wrote|understood|lost|bought|brought|told|said|"
+         r"thought|heard|\w{2,}ed)\b"
+         r"|\bwish(?:ed|es)?\s+(?:that\s+)?(?:i|we)\s+(?:have|has|can|am|is|are|will)\b|\bif\s+only\s+\w+"),
         ("modal_perfect", "B2", "Should have, might have",
          "Talk about the past with 'should have', 'must have' or 'might have'.",
          "You should have told me earlier.",
-         r"\b(?:should|must|might|may|could|ought\s+to)(?:n['’]t|\s+not)?(?:\s+have|['’]ve)\s+(?:not\s+|never\s+)?"
-         + _PART + r"\b|\b(?:shoulda|coulda|musta)\s+\w+"),
+         r"\b(?:should|must|might|may|could|ought\s+to)(?:n['’]t|\s+not)?(?:\s+have|['’]ve|\s+of)\s+"
+         r"(?:not\s+|never\s+|already\s+)?(?:" + _PART + "|" + _ERR_PART + "|" + _BASE + r")\b"
+         r"|\b(?:shoulda|coulda|musta|mighta)\s+\w+"),
         ("not_only", "B2", "Not only ... but also",
          "Write one English sentence with 'not only ... but (also)'.",
          "She is not only smart but also very kind.",
@@ -4457,11 +4541,12 @@ def _():
         ("the_more", "B2", "The more ..., the more",
          "Write one English sentence with 'the more ..., the more' (or 'the better').",
          "The more I practise, the better I get.",
-         r"\bthe\s+" + _MORE + r"\b[^.!?]*?,?\s*\bthe\s+" + _MORE + r"\b"),
+         r"\bthe\s+" + _MORE + r"\b[^.!?]*?,?\s*\bthe\s+" + _MORE + r"\b"
+         r"|^\W*(?:more|less)\s+(?:i|you|he|she|we|they)\s+\w+[^.!?]*?\b(?:more|less)\s+(?:i|you|he|she|we|they)\b"),
         ("no_matter", "B2", "No matter what",
          "Write one English sentence with 'no matter what/how' or 'whatever'.",
          "No matter what happens, I'll stay with you.",
-         r"\bno\s+matter\s+(?:how|what|who|where|when|why|if|which)\b"
+         r"\bno\s+matt?er\s+(?:how|what|who|where|when|why|if|which)\b"
          r"|\b(?:whatever|whoever|wherever|whenever|however\s+(?:much|hard|long|many))\s+(?:i|you|he|she|we|they|it|the|"
          r"my|happens)\b"),
         # C1
@@ -4469,8 +4554,11 @@ def _():
          "Start one English sentence with an -ing or -ed clause (Walking to the door, I...).",
          "Walking to the door, I hear someone laugh.",
          r"^\W*(?:having\s+(?:not\s+)?\w+|(?:not\s+)?(?!(?:something|nothing|anything|everything|morning|evening|during|"
-         r"king|thing|ring|bring|sing|spring|string|wing|ceiling|building|darling|pudding|wedding|meeting|feeling|ending|"
-         r"beginning)\b)\w{3,}ing\b[^,.!?]{0,80},|" + _PART + r"\s+(?:by|in|with|from|at|for|after)\b[^,.!?]{0,80},)"),
+         r"king|thing|ring|bring|sing|spring|string|wing|ceiling|building|darling|pudding|wedding|meeting|ending|"
+         r"beginning|amazing|interesting|boring|exciting|surprising|annoying|embarrassing|disappointing|shocking|"
+         r"confusing|relaxing|charming|stunning|frightening|terrifying|tiring|according|including|regarding|concerning|"
+         r"excluding|following|pending)\b)\w{3,}ing\b[^,.!?]{0,80},|(?!" + _NOT_PART + r"\b)" + _PART
+         + r"\s+(?:by|in|with|from|at|for|after|of|on|into|about|over|under)\b[^,.!?]{0,80},)"),
         ("inversion", "C1", "Inversion",
          "Start one English sentence with 'Never have I...', 'Rarely do...' or 'Not only did...'.",
          "Never have I seen such a beautiful sunset.",
@@ -4481,9 +4569,11 @@ def _():
         ("cleft", "C1", "A cleft sentence",
          "Put weight on one part, with 'What I need is...' or 'It was ... who...'.",
          "What I really need is a strong coffee.",
-         r"^\W*(?:all\s+)?what\s+(?:i|you|he|she|we|they)\s+(?:\w+\s+){0,3}?(?:is|was)\b"
+         r"^\W*(?:all\s+)?what\s+(?:i|you|he|she|we|they)\s+(?:\w+\s+){0,4}?(?:is|was)\b"
          r"|\bit\s+(?:is|was|['’]s)\s+(?:not\s+)?(?:only\s+)?(?:the|my|your|his|her|our|their|this|that|you|him|me|us|them)"
-         r"\s+(?:\w+\s+){0,3}?(?:who|that)\s+(?!(?:is|was)\s+(?:so|too|very)\b)\w+"),
+         r"\s+(?:\w+\s+){0,3}?(?:who|that)\s+(?!(?:is|was)\s+(?:so|too|very)\b)\w+"
+         r"|\bit\s+(?:is|was|['’]s)\s+(?:not\s+)?(?:only\s+)?(?:in|at|on|from|because\s+of|after|before|during|with|for)\s+"
+         r"(?:\w+\s+){0,3}?that\s+(?:i|you|he|she|we|they|it|the|my)\b"),
         ("had_i", "C1", "Had I known...",
          "Start one English sentence with 'Had I...', 'Were I...' or 'Should you...' instead of 'if'.",
          "Had I known, I would have come earlier.",
@@ -4493,16 +4583,70 @@ def _():
          "Write one English sentence with 'seems to have' or 'is said to have' + a past participle.",
          "She seems to have forgotten our meeting.",
          r"\b(?:seems?|seemed|appears?|appeared|said|supposed|expected|believed|thought|known|likely|happy|glad|sorry|"
-         r"lucky|pretend(?:s|ed)?|claim(?:s|ed)?)\s+(?:not\s+)?to\s+have\s+(?:\w+\s+)?" + _PART + r"\b"),
+         r"lucky|pretend(?:s|ed)?|claim(?:s|ed)?)\s+(?:not\s+)?to\s+have\s+(?:not\s+|never\s+|already\s+|just\s+|"
+         r"really\s+|finally\s+|all\s+)?(?:" + _PART + "|" + _ERR_PART + "|" + _BASE + r")\b"),
         ("high_time", "C1", "It's high time",
          "Say that something should happen now, with 'It's (high) time we...'.",
          "It's high time we left this place.",
-         r"\bit(?:['’]s|\s+is|\s+was)\s+(?:high\s+|about\s+)?time\s+(?:i|we|you|he|she|they|somebody|someone|everyone)\s+"
+         r"\bit(?:['’]?s|\s+is|\s+was)\s+(?:high\s+|about\s+)?time\s+(?:i|we|you|he|she|they|somebody|someone|everyone)\s+"
          r"\w+"),
     ]
     GAME_PATTERNS = {"en": [{"id": f"en_{k}", "band": b, "title": t, "goal": g, "example": ex, "re": rx}
                             for k, b, t, g, ex, rx in _PATTERNS_EN]}
-    return GAME_CHUNKS, GAME_PATTERNS, GAME_TAGS
+
+    # Keyword typos the pattern judge forgives (en_fix_keywords): the keywords of the patterns with 5+ letters ("though"
+    # and "wish" are too short to guess safely).
+    _EN_KEYWORDS = ("because", "although", "unless", "which", "whose", "where", "there", "would", "could", "should", "might",
+                    "rather", "prefer", "enough", "going", "yesterday", "matter", "whatever", "whenever", "wherever",
+                    "however", "whoever", "seems")
+    # Real English words one edit from a keyword that the frequency list (Zipf 4.0 and up) leaves out: wordfreq gives them
+    # Zipf 3.0 to 4.0, so they are never "fixed" ("hose" stays "hose", "goin" stays "goin").
+    _EN_NEAR_REAL = frozenset("whore hose whos theres theyre ther mould gould shoulda wight mather prefers goin gong batter "
+                              "matte mater matteo fatter whomever stems seams deems".split())
+    # Contractions written without the apostrophe (always the contraction in a chat).
+    _EN_APOS = {"im": "i'm", "ive": "i've", "youre": "you're", "youve": "you've", "theyre": "they're", "theyve": "they've",
+                "weve": "we've", "dont": "don't", "doesnt": "doesn't", "didnt": "didn't", "cant": "can't", "wont": "won't",
+                "isnt": "isn't", "arent": "aren't", "wasnt": "wasn't", "werent": "weren't", "hasnt": "hasn't",
+                "havent": "haven't", "hadnt": "hadn't", "wouldnt": "wouldn't", "couldnt": "couldn't",
+                "shouldnt": "shouldn't", "theres": "there's", "thats": "that's", "whats": "what's"}
+
+
+    def _en_one_edit(a, b):
+        """a and b differ by one edit: a letter added, dropped or changed, or two neighbours swapped."""
+        if a == b or abs(len(a) - len(b)) > 1:
+            return False
+        if len(a) == len(b):
+            diff = [i for i in range(len(a)) if a[i] != b[i]]
+            return len(diff) == 1 or (len(diff) == 2 and diff[1] == diff[0] + 1 and a[diff[0]] == b[diff[1]]
+                                      and a[diff[1]] == b[diff[0]])
+        s, t = (a, b) if len(a) < len(b) else (b, a)
+        i = next((k for k in range(len(s)) if s[k] != t[k]), len(s))
+        return s[i:] == t[i + 1:]
+
+
+    def en_fix_keywords(text):
+        """A text with the keyword typos of the English pattern judge fixed (no model): a word one edit from a keyword of
+        the patterns ("becuase", "althought", "unles", "wich", "woud") becomes the keyword, and a contraction written
+        without its apostrophe gets it back ("Im", "dont", "theres"; "id" only before rather/like/love/prefer). A real word
+        is never changed ("thought", "were", "father": in the frequency list, Zipf 3.0 or more), nor a word one edit from
+        two keywords. The first letter keeps its case."""
+        def case(word, new):
+            return new[:1].upper() + new[1:] if word[:1].isupper() else new
+
+        def fix(m):
+            word = m.group(0)
+            w = word.lower()
+            if w in _EN_APOS:
+                return case(word, _EN_APOS[w])
+            if w == "id" and re.match(r"\s+(?:rather|like|love|prefer)\b", m.string[m.end():], re.I):
+                return case(word, "i'd")
+            if len(w) < 4 or w in _EN_KEYWORDS or w in _EN_NEAR_REAL or any(Freq.zipf(w, code) for code in Freq.LANGS):
+                return word
+            near = [k for k in _EN_KEYWORDS if _en_one_edit(w, k)]
+            return case(word, near[0]) if len(near) == 1 else word
+        return re.sub(r"[A-Za-z]+(?:['’][A-Za-z]+)?", fix, str(text or ""))
+
+    return GAME_CHUNKS, GAME_PATTERNS, GAME_TAGS, en_fix_keywords
 
 
 @app.cell(hide_code=True)
@@ -13166,6 +13310,10 @@ def _(
                 if not m or m["chat_id"] != chat_id or self._typed(m) != typed or (m.get("meta") or {}).get("correction"):
                     return
                 self.store.update_message(uid, meta={**(m.get("meta") or {}), "correction_error": str(error)[:300]})
+            try:
+                self.builder_settle(chat_id, uid, None)  # no correction: a builder quest's second half of XP anyway
+            except Exception:
+                pass
             self.engine.emit("history", chat_id)
 
         def _correction(self, lang, original, got):
@@ -13188,7 +13336,8 @@ def _(
 
         def correct(self, chat_id, uid, stop=None, expect=None):
             """Check the German or English of one player message; kept in its meta "correction". A correction with
-            mistakes adds a mistake card. Writing points: +2 when it was right, +1 when it had mistakes.
+            mistakes adds a mistake card. Writing points: +2 when it was right, +1 when it had mistakes. English builder
+            quests the message did get the second half of their XP, or the right form (builder_settle).
             An unusable answer is noted as "correction_error" (the page offers to try again); a stopped one is not.
             expect: the text the caller means (the message must still say it)."""
             m = self.store.msg(uid)
@@ -13219,6 +13368,12 @@ def _(
             self.skill_add(lang, "write", 2 if data["ok"] else 1, chat_id)
             if not data["ok"]:
                 self.engine.vocab_add(original[:500], data["corrected"], "; ".join(data["why"]), data["natural"], lang, "mistake")
+            try:
+                # builder quests this message did: the second half of their XP when the sentence is right, else its right
+                # form (the judge may come later: it looks for the correction itself)
+                self.builder_settle(chat_id, uid, data)
+            except Exception:
+                pass
             try:
                 if data["ok"] and self.game_on(chat_id, c):  # each language of the message that counts in this chat
                     inserted, names = (m.get("meta") or {}).get("inserted") or [], Reader.names(c["cards"])
@@ -13674,6 +13829,7 @@ def _(
     Lang,
     Reader,
     TXT,
+    en_fix_keywords,
     hashlib,
     json,
     math,
@@ -13715,19 +13871,37 @@ def _(
     "why": {{"quest id": "a short, warm reason in English"}}}} ("done" is an empty list when no quest is complete; "quote"
     copies the words of the message as written)."""
 
+    GAME_CLAIM = """A player who is learning English has this small goal in a roleplay story: use the structure "{title}".
+    {goal}
+    An example of it: "{example}"
+
+    English sentences the player wrote:
+    {sentences}
+
+    Does one of these sentences use this structure as a real clause? A grammar mistake or a typo is fine. The keyword alone
+    in another meaning, a question about the words, or a fragment without a verb does not count.
+    Return ONLY JSON: {{"used": true or false, "quote": "the sentence that uses it, copied exactly as written, or empty"}}"""
+
     GAME_BOSS = """Write a short voicemail that {who} leaves for the player in a roleplay story. The player is learning {lang}
     and reads at level {band}; write it one step harder, at {step}: {size}. It fits the story so far:
     {scene}
 
-    Return ONLY JSON: {{"text": "...", "en": "...", "questions": [{{"q": "...", "options": ["...", "...", "...", "..."],
+    Return ONLY JSON: {{"text": "...", "{tr}": "...", "questions": [{{"q": "...", "options": ["...", "...", "...", "..."],
     "answer": 0}}], "reply_prompt": "..."}}
     Rules:
     - "text": what {who} says, only in {lang}: 2-5 short sentences of natural spoken {lang}, the way people talk on a
-      voicemail, with the most common everyday words. No translation in it.
-    - "en": the same message in natural English.
+      voicemail, with the most common everyday words. No translation in it.{structures}
+    - "{tr}": the same message in natural {tr_lang}.{tr_style}
     - "questions": exactly 5 questions in simple English about what the message says. Each needs the message to answer (not
-      common sense) and has 4 short, different English options; "answer" is the index (0-3) of the one right option.
+      common sense) and has 4 short, different English options; "answer" is the index (0-3) of the one right option.{paraphrase}
     - "reply_prompt": one short English line that asks the player to answer {who} in {lang} (a short phrase is fine)."""
+
+    # the lines only an English boss gets (GAME_BOSS's slots stay empty for the other languages)
+    GAME_BOSS_EN = {
+        "structures": "\n  Use at least two of these structures naturally: {structs}.",
+        "tr_style": " Everyday Indonesian, the way people really talk, not word for word.",
+        "paraphrase": "\n  Questions and options use other words than the message (say it in other words); the wrong options also"
+                      "\n  use words from the message, so matching words does not find the answer."}
 
     GAME_BOSS_SOLVE = """Read this {lang} voicemail, then answer each question about it.
     The voicemail:
@@ -13788,8 +13962,19 @@ def _(
         # weekly practice. The reply scores right 30, an attempt in the language 25, anything else 5 (questions: 70).
         BOSS_DAYS, BOSS_RETRY_DAYS, BOSS_PASS = 7, 1, 70
         BOSS_REPLY = (30.0, 25.0, 5.0)
+        # an English boss's reply asks for a sentence structure: used and right 30, used 25, English without it 20, else 5
+        # (three right answers pass alone; two need the structure)
+        BOSS_REPLY_EN = (30.0, 25.0, 20.0, 5.0)
         # the English track (chat setting learn_game_en): builder quests from GAME_PATTERNS, Rebuild and talk XP
         PATTERN_RECENT, STRETCH = 5, 0.3   # patterns a new builder quest must not repeat; the chance of one band above
+        # the builder judge's gates: a sentence of at least 5 words, no near copy of the example (word Jaccard), no line of
+        # the last 3 story replies (share of its words found there, in order)
+        BUILDER_WORDS, BUILDER_COPY, BUILDER_STORY, BUILDER_REPLIES = 5, 0.6, 0.8, 3
+        # a builder quest gives half its XP at the hit and the other half when the message's correction says the sentence
+        # is right (or none comes: corrections off, failed, or not here after FIX_WAIT seconds)
+        FIX_WAIT = 120.0
+        # "I did use it": claims a day, and the sentences the patterns missed that are kept (meta learn_pattern_misses)
+        CLAIM_DAY, MISSES_KEEP = 5, 50
         REBUILD_XP, TALK_XP, DAY_CAP = 0.2, 0.2, 2.0   # a Rebuild right at once, a good shadowing; each at most 2.0 a day
         TALK_MIN = 60        # the shadowing score that gives talk XP
         REBUILD_WORDS, REBUILD_CHUNKS, REBUILD_OPEN, REBUILD_RECENT = (4, 14), (3, 7), 5, 20
@@ -13809,7 +13994,13 @@ def _(
                      "A2": "sentences of 5-10 words, everyday words, the Perfekt allowed",
                      "B1": "sentences of 8-15 words that may join two ideas", "B2": "natural speed with some idioms",
                      "C1": "like a native speaker, slang allowed"}
-        BOSS_SIZE_EN = {**BOSS_SIZE, "A2": "sentences of 5-10 words, everyday words, the past simple allowed"}
+        BOSS_SIZE_EN = {**BOSS_SIZE, "A2": "sentences of 5-10 words, everyday words, the past simple allowed",
+                        "B2": "sentences of 10-20 words at natural speed, with some idioms",
+                        "C1": "sentences of 12-25 words, like a native speaker, slang allowed"}
+        # an English boss above B1 (the frequency list stops at B1): the voicemail uses 2 sentence structures of band B1 or
+        # higher (5 are offered), and at most one sentence is longer than the band's
+        BOSS_EN_HIGH, BOSS_STRUCTS, BOSS_STRUCTS_NEED = ("B2", "C1"), 5, 2
+        MATCH_ZIPF = 6.0     # the word-match gate: words this common (the, und, yang) are no content words
         INTERNATIONAL = {"okay", "ok", "super", "hi", "cool", "wifi", "wlan", "bro", "deadline", "party"}
         # quality gates: the model's mistakes (a wrong answer key, text too hard, a quest done that was not) never reach the
         # reader; a failed gate means another try, then something safe (counted in meta learn_stats["gates"])
@@ -13823,6 +14014,9 @@ def _(
         GENERIC = {"say", "ask", "tell", "use", "try", "make", "get", "give", "someone", "something", "player", "character",
                    "scene", "story", "phrase", "word", "words", "german", "english", "indonesian", "deutsch", "small", "short",
                    "simple", "quest", "goal", "speak", "talk"}
+        # the quality test (one run measures the real model: bosses and quest rounds made and thrown away, meta
+        # learn_quality_test): at most this many per language, and the made bosses kept as samples per language
+        QT_KEY, QT_MAX, QT_SAMPLES = "learn_quality_test", 30, 3
 
         def _game_init(self):
             self.game_listeners = []  # fn(chat_id, event) for small celebrations (the widget's game_event)
@@ -13830,6 +14024,9 @@ def _(
             self._rarity_tries = {}   # card id -> failed rarity answers (given up after two)
             self._rarity_rev = None
             self._rng = random.Random()  # builder quests and Rebuild (tests seed it)
+            self._gate_tls = threading.local()  # .sink: {gate: count} that takes this thread's gates (the quality test)
+            self._qt_lock = threading.Lock()
+            self._qt = None           # the running quality test: {"stop": Event, "chat_id"}
             self.prompt.game_hooks.append(self._game_note)
 
         def _game_retire(self):
@@ -13922,7 +14119,13 @@ def _(
         # ---------- the quality log ----------
 
         def _gate(self, key, n=1):
-            """Count a decision of a quality gate (shown on the page as the quality line)."""
+            """Count a decision of a quality gate (shown on the page as the quality line). In the quality test's thread
+            the count goes to that test's own tally instead, never to the reader's line."""
+            sink = getattr(getattr(self, "_gate_tls", None), "sink", None)
+            if sink is not None:
+                if n:
+                    sink[key] = int(sink.get(key) or 0) + int(n)
+                return
             try:
                 Reader.gate(self.store, key, n)
             except Exception:
@@ -14285,6 +14488,7 @@ def _(
                 return False
             typed = self._typed(m)
             inserted, names = (m.get("meta") or {}).get("inserted") or [], Reader.names(c["cards"])
+            self._builder_settle_due(chat_id)  # a half still waiting after FIX_WAIT (its timer lost to a restart): given now
             n = self.own_words(typed, lang, inserted, names)
             if n:
                 self._gain(chat_id, lang, min(self.WORD_XP_MAX, self.WORD_XP * n), "own words")
@@ -14512,27 +14716,9 @@ def _(
                 if auto:
                     return None
                 raise self.Error("Two quests are running already. Finish or skip one first.")
-            label = Lang.LABEL.get(lang, lang)
-            rd = self.reader(lang)
-            kit = self.chunks(chat_id, 12)
-            scene = self._last_reply(chat_id)[-1500:]
-            recent = [x.get("title") for x in q["active"] + q["done"][-self.RECENT:] + q["recent"][-self.RECENT:]
-                      if x.get("title") and x.get("kind") != "builder"]
-            avoid = ("Not one of these (the player had them lately): " + "; ".join(dict.fromkeys(recent)) + "\n") \
-                if recent else ""
-            prompt = GAME_QUEST.format(lang=label, band=rd["band"], size=self.QUEST_SIZE.get(rd["band"], "a few sentences"),
-                                       scene=scene or "(the story is just starting)", avoid=avoid,
-                                       kit="\n".join(f"{ch['id']}: {ch['text']} = {ch['en']}" for ch in kit) or "-")
-            with LLM_CLIENT.lane(LLM.BACKGROUND if auto else LLM.ASKED):
-                got = self._ask_json(c, prompt, 1400, stop, temperature=0.7)
-            if self.dead or stop.is_set():
-                return None
-            fields = self._quest_pick(chat_id, lang, rd["band"], self._quest_cands(got), scene, Reader.names(c["cards"]))
+            fields = self._quest_make(chat_id, c, lang, stop, LLM.BACKGROUND if auto else LLM.ASKED)
             if not fields:
-                fields = self._quest_template(chat_id, lang, rd["band"])
-                if not fields:
-                    return None
-                self._gate("quest_template")
+                return None
             quest = {"id": "q" + secrets.token_hex(4), "lang": lang, "kind": "story", **fields,
                      "xp": self.QUEST_XP, "created": round(time.time(), 1), "turn": chat.get("head_id"), "done_at": None}
             with self.store.lock:  # read again: a quest may have started meanwhile
@@ -14544,6 +14730,39 @@ def _(
                 self._save_quests(chat_id, q)
             self._event(chat_id, {"type": "quest_new", "quest": quest})
             return quest
+
+        def _quest_make(self, chat_id, c, lang, stop, lane, info=None):
+            """A quest's fields for the current scene at the reader's band, not stored: the model offers three (one
+            request in `lane`), the best that passes the checks is taken, else a quest made from a phrase of the kit
+            (gate quest_template). None when cancelled or when no phrase fits either. info (a dict) gets "candidates" (how
+            many the model gave), "picked" (one of them passed) and "template"."""
+            q = self._quests(chat_id)
+            label = Lang.LABEL.get(lang, lang)
+            rd = self.reader(lang)
+            kit = self.chunks(chat_id, 12)
+            scene = self._last_reply(chat_id)[-1500:]
+            recent = [x.get("title") for x in q["active"] + q["done"][-self.RECENT:] + q["recent"][-self.RECENT:]
+                      if x.get("title") and x.get("kind") != "builder"]
+            avoid = ("Not one of these (the player had them lately): " + "; ".join(dict.fromkeys(recent)) + "\n") \
+                if recent else ""
+            prompt = GAME_QUEST.format(lang=label, band=rd["band"], size=self.QUEST_SIZE.get(rd["band"], "a few sentences"),
+                                       scene=scene or "(the story is just starting)", avoid=avoid,
+                                       kit="\n".join(f"{ch['id']}: {ch['text']} = {ch['en']}" for ch in kit) or "-")
+            with LLM_CLIENT.lane(lane):
+                got = self._ask_json(c, prompt, 1400, stop, temperature=0.7)
+            if self.dead or stop.is_set():
+                return None
+            cands = self._quest_cands(got)
+            fields = self._quest_pick(chat_id, lang, rd["band"], cands, scene, Reader.names(c["cards"]))
+            info = info if isinstance(info, dict) else {}
+            info.update(candidates=len(cands), picked=bool(fields), template=False)
+            if not fields:
+                fields = self._quest_template(chat_id, lang, rd["band"])
+                if not fields:
+                    return None
+                info["template"] = True
+                self._gate("quest_template")
+            return fields
 
         def _pattern_pick(self, recent=()):
             """A sentence pattern for a builder quest at the reader's English band (the lowest band's below it), one band
@@ -14597,23 +14816,288 @@ def _(
             self._event(chat_id, {"type": "quest_new", "quest": quest})
             return quest
 
+        @classmethod
+        def _builder_units(cls, text, inserted=()):
+            """The English sentences of a message as the reader wrote them (lang_sentences), a roleplay action between
+            asterisks apart from the words around it ("*sighs* Walking to the door, I ...")."""
+            out = []
+            for s in cls.lang_sentences(text, "en", inserted):
+                for part in re.split(r"\*+", s):
+                    part = part.strip(" _~-–—\"'“”„«»")
+                    if part and part not in out:
+                        out.append(part)
+            return out
+
+        @staticmethod
+        def _story_sents(text):
+            """The sentences of a story reply, and those of its quoted lines on their own."""
+            t = str(text or "")
+            return TXT.sentences(t) + [s for m in TXT.QUOTE.finditer(t) for s in TXT.sentences(m.group(1))]
+
+        @staticmethod
+        def _in_order(words, other):
+            """How many of `words` are in `other`, in order (the longest common subsequence)."""
+            prev = [0] * (len(other) + 1)
+            for a in words:
+                cur = [0]
+                for j, b in enumerate(other):
+                    cur.append(prev[j] + 1 if a == b else max(prev[j + 1], cur[j]))
+                prev = cur
+            return prev[-1]
+
+        @classmethod
+        def builder_match(cls, text, pat, story=(), inserted=()):
+            """The English builder judge for one pattern (no model): the first English sentence of a player message that
+            has the pattern once keyword typos are fixed (en_fix_keywords) and that the reader built: at least
+            BUILDER_WORDS words, not the quest's example or a near copy of it (word Jaccard BUILDER_COPY or more), not a
+            line of the story (BUILDER_STORY of its words, in order, in one sentence of `story`: the last replies' texts).
+            {"hit": the sentence as written or None, "gates": the gates that stopped a sentence with the pattern
+            ("builder_short", "builder_copy"), "fixed": the hit needed a typo fix}."""
+            ex = set(Freq.tokens(en_fix_keywords(pat.get("example") or "")))
+            lines = [Freq.tokens(s) for r in story or () for s in cls._story_sents(r)]
+            gates = []
+            for s in cls._builder_units(text, inserted):
+                fixed = en_fix_keywords(s)
+                if not re.search(pat["re"], fixed, re.I):
+                    continue
+                words = Freq.tokens(fixed)
+                ws = set(words)
+                if len(words) < cls.BUILDER_WORDS:
+                    gates.append("builder_short")
+                    continue
+                if (ex and len(ws & ex) / len(ws | ex) >= cls.BUILDER_COPY) or \
+                        any(cls._in_order(words, line) >= cls.BUILDER_STORY * len(words) for line in lines):
+                    gates.append("builder_copy")
+                    continue
+                return {"hit": s, "gates": gates, "fixed": not re.search(pat["re"], s, re.I)}
+            return {"hit": None, "gates": gates, "fixed": False}
+
+        def _builder_story(self, chat_id, before):
+            """The texts of the last BUILDER_REPLIES story replies before message `before` (the builder judge's copy
+            check)."""
+            try:
+                path = self.store.path(chat_id)
+            except Exception:
+                return []
+            ids = [m["id"] for m in path]
+            path = path[:ids.index(before)] if before in ids else path
+            return [m["content"] for m in path if m["role"] == "assistant" and (m.get("content") or "").strip()
+                    and not m.get("ooc")][-self.BUILDER_REPLIES:]
+
         def _builder_judge(self, chat_id, uid, typed, inserted=()):
             """The English builder quests a player message completes (no model call): one of its English sentences, as
-            the reader wrote it, has the quest's pattern. The quests done."""
+            the reader wrote it, has the quest's pattern (builder_match, against the last story replies; its gates are
+            counted). A quest done gives half its XP at once; the other half waits for the message's correction (A3:
+            builder_settle) when one will look at the sentence, else it comes at once too. The quests done."""
             active = [x for x in self._quests(chat_id)["active"] if x.get("kind") == "builder"]
             if not active:
                 return []
-            sents = self.lang_sentences(typed, "en", inserted)
             pats = {p["id"]: p for p in GAME_PATTERNS.get("en") or []}
-            done = []
+            story = self._builder_story(chat_id, uid)
+            done, wait = [], False
             for quest in active:
                 pat = pats.get(quest.get("pattern"))
-                hit = next((s for s in sents if pat and re.search(pat["re"], s, re.I)), None)
-                if hit:
-                    why = f'{quest["title"]}: you built it! "{self._clean(hit, 160)}"'
-                    if self._quest_done(chat_id, quest["id"], why, uid):
-                        done.append(quest["id"])
+                if not pat:
+                    continue
+                res = self.builder_match(typed, pat, story=story, inserted=inserted)
+                for g in res["gates"]:
+                    self._gate(g)
+                hit = res["hit"]
+                if not hit:
+                    continue
+                if res["fixed"]:
+                    self._gate("builder_typo_fixed")
+                xp = float(quest.get("xp") or self.QUEST_XP)
+                coming = self._fix_coming(chat_id, typed, hit)
+                why = f'{quest["title"]}: you built it! "{self._clean(hit, 160)}"'
+                pending = {"pending_fix": {"uid": uid, "sentence": hit, "xp": round(xp / 2, 3),
+                                           "at": int(time.time())}} if coming else None
+                if self._quest_done(chat_id, quest["id"], why, uid, xp=xp / 2 if coming else xp, extra=pending):
+                    done.append(quest["id"])
+                    wait = wait or coming
+            if wait:
+                self._fix_check(chat_id, uid)  # the correction may have come first
+                t = threading.Timer(self.FIX_WAIT, self._fix_timeout, args=(chat_id, uid))
+                t.daemon = True
+                t.start()
             return done
+
+        def _fix_coming(self, chat_id, typed, sentence):
+            """A correction will look at this English sentence of a player message: corrections are on in the chat
+            (learn_correct) and the text they check (foreign_part) holds the sentence."""
+            if not ((self.store.chat(chat_id) or {}).get("settings") or {}).get("learn_correct", True):
+                return False
+            try:
+                lang, original, langs = self.foreign_part(typed)
+            except Exception:
+                return False
+            return bool(lang) and "en" in langs and self.norm(sentence) in self.norm(original)
+
+        def _fix_check(self, chat_id, uid):
+            """Builder quests waiting on message `uid` settled now when its correction is there already (or failed)."""
+            meta = (self.store.msg(uid) or {}).get("meta") or {}
+            if isinstance(meta.get("correction"), dict):
+                self.builder_settle(chat_id, uid, meta["correction"])
+            elif meta.get("correction_error"):
+                self.builder_settle(chat_id, uid, None)
+
+        def _fix_timeout(self, chat_id, uid):
+            if self.dead:
+                return
+            try:
+                self._fix_check(chat_id, uid)
+                self.builder_settle(chat_id, uid, None)  # no correction in FIX_WAIT seconds: the other half anyway
+            except Exception:
+                pass  # the next player message settles it (_builder_settle_due)
+
+        def _builder_settle_due(self, chat_id):
+            """Builder quests still waiting for a correction after FIX_WAIT seconds (their timer was lost) settled now."""
+            try:
+                now = time.time()
+                uids = {x["pending_fix"].get("uid") for x in self._quests(chat_id)["done"]
+                        if isinstance(x.get("pending_fix"), dict)
+                        and now - float(x["pending_fix"].get("at") or 0) >= self.FIX_WAIT}
+                for uid in uids:
+                    self._fix_check(chat_id, uid)
+                    self.builder_settle(chat_id, uid, None)
+            except Exception:
+                pass  # bookkeeping never stops a turn
+
+        @classmethod
+        def _counterpart(cls, sentence, text):
+            """The sentence of `text` closest to `sentence` (most of its words, in order): a sentence's form in the
+            corrected message. "" when no sentence shares a word."""
+            words = Freq.tokens(sentence)
+            best, score = "", 0.0
+            for s in cls._story_sents(text):
+                for part in re.split(r"\*+", s):
+                    part = part.strip(" _~-–—\"'“”„«»")
+                    w = Freq.tokens(part)
+                    if w and words:
+                        sc = cls._in_order(words, w) / max(len(words), len(w))
+                        if sc > score:
+                            best, score = part, sc
+            return best
+
+        @classmethod
+        def builder_verdict(cls, pat, sentence, correction):
+            """(right, the right form) of a builder quest's sentence from its message's correction (no model): right when
+            the correction says ok, or the sentence's corrected or natural form still has the pattern; else the corrected
+            form. No correction (None): right, unchecked."""
+            if not isinstance(correction, dict) or correction.get("ok"):
+                return True, ""
+            forms = [cls._counterpart(sentence, correction.get(k) or "") for k in ("corrected", "natural")]
+            if pat and any(f and re.search(pat["re"], en_fix_keywords(f), re.I) for f in forms):
+                return True, ""
+            return False, forms[0] or cls._clean(correction.get("corrected"), 200)
+
+        def builder_settle(self, chat_id, uid, correction=None):
+            """The builder quests message `uid` did, once its correction is known (correction: its meta "correction"), or
+            once none will come (None): right → the other half of the XP, and a ✓ on "why" when the correction checked it;
+            almost right → no more XP, and "fix" is the right form ('Almost! The right form: "..."'). Each sends quest_fix
+            {qid, right, fix, checked, quest}. Settles each quest once (the correction and the judge come in either
+            order). Returns the quests settled."""
+            pats = {p["id"]: p for p in GAME_PATTERNS.get("en") or []}
+            out = []
+            with self.store.lock:
+                q = self._quests(chat_id)
+                for i, x in enumerate(q["done"]):
+                    pf = x.get("pending_fix")
+                    if not isinstance(pf, dict) or pf.get("uid") != uid:
+                        continue
+                    right, form = self.builder_verdict(pats.get(x.get("pattern")), str(pf.get("sentence") or ""),
+                                                       correction)
+                    checked = isinstance(correction, dict)
+                    x = {k: v for k, v in x.items() if k != "pending_fix"}
+                    if right and checked:
+                        x["why"] = (str(x.get("why") or "") + " ✓").strip()
+                    if not right:
+                        x["fix"] = f'Almost! The right form: "{self._clean(form, 200)}"'
+                    q["done"][i] = x
+                    out.append((x, right, checked, float(pf.get("xp") or 0)))
+                if out:
+                    self._save_quests(chat_id, q)
+            for x, right, checked, half in out:
+                if right and half > 0:
+                    self._gain(chat_id, x.get("lang") or "en", half, "quest")
+                self._event(chat_id, {"type": "quest_fix", "qid": x["id"], "right": right, "fix": x.get("fix", ""),
+                                      "checked": checked, "quest": x})
+            return [x for x, *_ in out]
+
+        # ---------- "I did use it": the reader claims a builder quest the patterns missed (one model call) ----------
+
+        def _own_english(self, chat_id, n=3):
+            """[(message id, its English sentences as the reader wrote them)] of the reader's last n messages."""
+            try:
+                path = self.store.path(chat_id)
+            except Exception:
+                return []
+            out = []
+            for m in [m for m in path if m["role"] == "user"][-n:]:
+                sents = self.lang_sentences(self._typed(m), "en", (m.get("meta") or {}).get("inserted") or [])
+                if sents:
+                    out.append((m["id"], sents))
+            return out
+
+        def quest_claim(self, chat_id, qid, stop=None):
+            """"I did use it" on an active builder quest: one model call (run it in the reader's lane) reads the English
+            sentences of the reader's last 3 messages (own words) and says whether one uses the structure; its quote must
+            be in them (_quote_ok). Used: the quest is done with its full XP (gate builder_claim_ok) and the sentence goes
+            to meta learn_pattern_misses (the last MISSES_KEEP: {"pattern", "sentence", "at"}) to improve the patterns.
+            Not used: a friendly line with the example (gate builder_claim_no). At most CLAIM_DAY claims a day.
+            {"used", "line", "quote", "quests"}, or None when cancelled."""
+            stop = stop or self.halt
+            quest = next((x for x in self._quests(chat_id)["active"] if x.get("id") == qid), None)
+            if not quest:
+                raise self.Error("That quest is no longer there.")
+            if quest.get("kind") != "builder":
+                raise self.Error("Only English sentence quests can be checked like this.")
+            day = self._today()
+            claims = self.store.meta_get("learn_claims") or {}
+            if not isinstance(claims, dict) or claims.get("day") != day:
+                claims = {"day": day, "n": 0}
+            if int(claims.get("n") or 0) >= self.CLAIM_DAY:
+                raise self.Error(f"You can ask {self.CLAIM_DAY} times a day. Try again tomorrow!")
+            example = quest.get("example") or ""
+            msgs = self._own_english(chat_id)
+            sents = [s for _, ss in msgs for s in ss]
+            if not sents:
+                return {"used": False, "quote": "", "quests": self.quests(chat_id),
+                        "line": f'No English sentence of yours yet. Try one like this: "{example}"'}
+            prompt = GAME_CLAIM.format(title=quest.get("title", ""), goal=quest.get("goal", ""), example=example,
+                                       sentences="\n".join(f"- {s}" for s in sents[-12:]))
+            with LLM_CLIENT.lane(LLM.ASKED):  # the reader waits for it
+                got = self._ask_json(self._ctx(chat_id), prompt, 200, stop, temperature=0.1)
+            if self.dead or stop.is_set():
+                return None
+            with self.store.lock:
+                claims = self.store.meta_get("learn_claims") or {}
+                if not isinstance(claims, dict) or claims.get("day") != day:
+                    claims = {"day": day, "n": 0}
+                claims["n"] = int(claims.get("n") or 0) + 1
+                self.store.meta_set("learn_claims", claims)
+            quote = self._clean(got.get("quote"), 300)
+            where = next(((uid, s) for uid, ss in msgs for s in ss if quote and self._quote_ok(quote, s, "en")), None)
+            if got.get("used") is not True or not where:
+                self._gate("builder_claim_no")
+                return {"used": False, "quote": "", "quests": self.quests(chat_id),
+                        "line": f'Not yet. Try a sentence like this one: "{example}"'}
+            uid, sentence = where
+            why = f'{quest["title"]}: you used it! "{self._clean(sentence, 160)}"'
+            if not self._quest_done(chat_id, qid, why, uid, xp=float(quest.get("xp") or self.QUEST_XP)):
+                raise self.Error("That quest is no longer there.")
+            self._gate("builder_claim_ok")
+            with self.store.lock:
+                rows = [x for x in self.store.meta_get("learn_pattern_misses") or [] if isinstance(x, dict)]
+                rows.append({"pattern": quest.get("pattern", ""), "sentence": sentence, "at": round(time.time(), 1)})
+                self.store.meta_set("learn_pattern_misses", rows[-self.MISSES_KEEP:])
+            return {"used": True, "quote": sentence, "quests": self.quests(chat_id),
+                    "line": f"You did! {quest['title']}: done."}
+
+        def pattern_misses(self):
+            """The sentences the builder patterns missed and the reader showed ("I did use it"): [{"pattern", "sentence",
+            "at"}], oldest first."""
+            return [x for x in self.store.meta_get("learn_pattern_misses") or [] if isinstance(x, dict)][-self.MISSES_KEEP:]
 
         def _drop_quest(self, chat_id, qid, kind):
             """An active quest out, remembered as skipped or bad (a new quest must not repeat it). Returns it."""
@@ -14703,14 +15187,16 @@ def _(
                 self._quest_done(chat_id, i, why.get(i, ""), uid)
             return {"done": kept, "why": why}
 
-        def _quest_done(self, chat_id, qid, why, uid):
+        def _quest_done(self, chat_id, qid, why, uid, xp=None, extra=None):
+            """An active quest done: moved to done (with `extra` fields), XP (its "xp", or `xp`), quest_done, badges. The
+            quest, or None when it is no longer active."""
             with self.store.lock:
                 q = self._quests(chat_id)
                 quest = next((x for x in q["active"] if x.get("id") == qid), None)
                 if not quest:
                     return None
                 q["active"] = [x for x in q["active"] if x.get("id") != qid]
-                quest = {**quest, "done_at": round(time.time(), 1), "why": why, "done_by": uid}
+                quest = {**quest, "done_at": round(time.time(), 1), "why": why, "done_by": uid, **(extra or {})}
                 q["done"].append(quest)
                 self._save_quests(chat_id, q)
                 stats = self.store.meta_get("learn_stats") or {}
@@ -14719,8 +15205,8 @@ def _(
             if quest.get("reward"):
                 self._add_note(chat_id, f"The player just reached a small goal ({quest['title']}). Let this happen in the story "
                                         f"now, naturally: {quest['reward']}", after=uid)
-            self._gain(chat_id, quest.get("lang") or self._game_lang(chat_id), float(quest.get("xp") or self.QUEST_XP),
-                       "quest")
+            self._gain(chat_id, quest.get("lang") or self._game_lang(chat_id),
+                       float(quest.get("xp") or self.QUEST_XP) if xp is None else float(xp), "quest")
             self._event(chat_id, {"type": "quest_done", "quest": quest, "why": why})
             self._badge(chat_id, "first_quest")
             if stats["quests"] >= 10:
@@ -14988,27 +15474,135 @@ def _(
             return (here or chars)[0]["name"]
 
         @classmethod
-        def _boss_words(cls, band):
-            """Most words in a sentence of the voicemail at this band (BOSS_SIZE "a-b words", with slack), or None."""
-            m = re.search(r"(\d+)-(\d+) words", cls.BOSS_SIZE.get(band, ""))
+        def _boss_words(cls, band, lang="de"):
+            """Most words in a sentence of the voicemail at this band (BOSS_SIZE, for English BOSS_SIZE_EN: "a-b words",
+            with slack), or None."""
+            m = re.search(r"(\d+)-(\d+) words", (cls.BOSS_SIZE_EN if lang == "en" else cls.BOSS_SIZE).get(band, ""))
             return int(m.group(2)) + cls.BOSS_SLACK if m else None
 
-        def _boss_level(self, data, lang, step, names=()):
+        # ---------- sentence structures (GAME_PATTERNS["en"]): the English boss ----------
+
+        @staticmethod
+        def _pattern_of(pattern_id):
+            """A sentence pattern of GAME_PATTERNS["en"] by its id (with or without "en_"), or None."""
+            pid = str(pattern_id or "")
+            pid = pid if pid.startswith("en_") else "en_" + pid
+            return next((p for p in GAME_PATTERNS.get("en") or [] if p["id"] == pid), None)
+
+        @classmethod
+        def _pattern_hit(cls, text, pattern_id):
+            """The first English sentence of `text` (lang_sentences: as written, translations in parentheses out) that has
+            the sentence pattern `pattern_id` of GAME_PATTERNS["en"] (its regex, case-insensitive, after keyword typos are
+            fixed: en_fix_keywords), or None. The builder judge's gates (length, copies) are not applied here."""
+            pat = cls._pattern_of(pattern_id)
+            if not pat:
+                return None
+            return next((s for s in cls.lang_sentences(text, "en") if re.search(pat["re"], en_fix_keywords(s), re.I)),
+                        None)
+
+        @classmethod
+        def _patterns_used(cls, text, low="B1"):
+            """The ids of the sentence patterns of band `low` or higher that the English sentences of `text` use."""
+            lo = Reader.order(low)
+            return [p["id"] for p in GAME_PATTERNS.get("en") or []
+                    if Reader.order(p["band"]) >= lo and cls._pattern_hit(text, p["id"])]
+
+        @staticmethod
+        def _pattern_cue(pat):
+            """How a reply prompt names a pattern: the words its goal quotes ("'although' or 'even though'", "'had' + a
+            past participle"), else its title in lower case ("the passive")."""
+            goal = str(pat.get("goal") or "")
+            qs = list(re.finditer(r"'(.+?)'(?=[\s,.:;)?!+]|$)", goal))
+            if not qs:
+                title = str(pat.get("title") or "")
+                return title[:1].lower() + title[1:]
+            span, end = goal[qs[0].start():qs[-1].end()], qs[-1].end()
+            if "(" in span or len(span) > 45:
+                span, end = qs[0].group(0), qs[0].end()
+            more = re.match(r"\s*\+\s*[^.(:]+", goal[end:])
+            return span + (" " + more.group(0).strip() if more else "")
+
+        def _boss_structs(self, step):
+            """The sentence structures an English boss is asked to use: up to five patterns from B1 up to the step band,
+            two of them the step band's when it has two. [] below B1."""
+            lo, hi = Reader.order("B1"), Reader.order(step)
+            pats = [p for p in GAME_PATTERNS.get("en") or [] if lo <= Reader.order(p["band"]) <= hi]
+            top, rest = [p for p in pats if p["band"] == step], [p for p in pats if p["band"] != step]
+            for x in (top, rest):
+                self._rng.shuffle(x)
+            return (top[:2] + rest + top[2:])[:self.BOSS_STRUCTS]
+
+        def _boss_reply_pattern(self, chat_id, step):
+            """The sentence pattern an English boss's reply asks for: one at the reader's English band or the step band,
+            not one of the chat's last five builder quests (unless those bands have no other)."""
+            pats = GAME_PATTERNS.get("en") or []
+            if not pats:
+                return None
+            bands = {self.reader("en")["band"], step}
+            recent = set(self._quests(chat_id)["recent_en"]) if chat_id else set()
+            lowest = min((p["band"] for p in pats), key=Reader.order)
+            for pool in ([p for p in pats if p["band"] in bands and p["id"] not in recent],
+                         [p for p in pats if p["band"] in bands],
+                         [p for p in pats if p["band"] == lowest and p["id"] not in recent],
+                         [p for p in pats if p["band"] == lowest]):
+                if pool:
+                    return self._rng.choice(pool)
+            return None
+
+        # ---------- the word-match gate: a question that matching words answers is no comprehension check ----------
+
+        @staticmethod
+        def _stem(word):
+            """A simple stem for the word-match gate: a final s, es, ed or ing goes when 3+ letters stay."""
+            for end in ("ing", "es", "ed", "s"):
+                if word.endswith(end) and len(word) - len(end) >= 3:
+                    return word[:-len(end)]
+            return word
+
+        @classmethod
+        def _match_words(cls, text, skip=()):
+            """The content words of a text for the word-match gate, stemmed: its words in lower case (Freq.tokens) without
+            stopwords, very common words (Zipf 6.0 or more in a list), the story's names (`skip`) and single letters."""
+            out = set()
+            for w in Freq.tokens(text):
+                if len(w) < 2 or w in TXT.ALL_STOP or w in skip or any(Freq.zipf(w, x) >= cls.MATCH_ZIPF for x in Freq.LANGS):
+                    continue
+                out.add(cls._stem(w))
+            return out
+
+        @classmethod
+        def _boss_match(cls, q, words, skip=()):
+            """How a question is answered by matching words, without the model: the option that shares the most content
+            words with the message (`words`: _match_words of the message). None when none shares one, or two share the
+            most."""
+            n = [len(cls._match_words(o, skip) & words) for o in q["options"]]
+            top = max(n, default=0)
+            return n.index(top) if top > 0 and n.count(top) == 1 else None
+
+        # ---------- the boss: making the voicemail ----------
+
+        def _boss_level(self, data, lang, step, names=(), structs=None):
             """The checks of a voicemail that need no model: in the language, sentences no longer than the band's (two
-            words of slack), 90% of its words among the band's most common ones (names and the phrase kit aside), an English
-            version. What is wrong, as rules for the next try ([] when it passes)."""
+            words of slack; an English boss above B1 may have one longer sentence), 90% of its words among the band's most
+            common ones up to B1 (names and the phrase kit aside), above B1 in English two sentence structures of band B1
+            or higher (`structs`: the ones the prompt offered, named in the reason), and the translation (Indonesian for an
+            English boss, else English). What is wrong, as rules for the next try ([] when it passes)."""
             why = []
             text = data["text"]
             if TXT.lang_of(text) != lang:
                 why.append(f"the message only in {Lang.LABEL.get(lang, lang)}")
-            most = self._boss_words(step)
-            if most and max((len(Freq.tokens(s)) for s in TXT.sentences(text)), default=0) > most:
+            high = lang == "en" and step in self.BOSS_EN_HIGH
+            most = self._boss_words(step, lang)
+            if most and sum(1 for s in TXT.sentences(text) if len(Freq.tokens(s)) > most) > (1 if high else 0):
                 why.append(f"sentences of at most {most - self.BOSS_SLACK} words")
             top = self.BOSS_TOP.get(step)
             if top and Freq.coverage(text, lang, top, skip=names, known=Reader.known(lang, step)) < self.BOSS_COVER:
                 why.append("only the most common everyday words")
-            if not data.get("en"):
-                why.append('"en": the message in English')
+            if high and len(self._patterns_used(text)) < self.BOSS_STRUCTS_NEED:
+                why.append("at least two of these structures: " + ", ".join(p["title"] for p in structs or
+                                                                             self._boss_structs(step)))
+            if not data.get("tr"):
+                why.append('"id": the message in Indonesian' if lang == "en" else '"en": the message in English')
             return why
 
         @staticmethod
@@ -15031,33 +15625,113 @@ def _(
                 out.append(a if a is not None and 0 <= a < 4 else None)
             return out
 
-        def _boss_verify(self, c, data, lang, stop):
-            """Two more requests check the questions. With the voicemail but not the key (the blind solve): a question
-            answered otherwise has a wrong key or is unclear, and is dropped. Without the voicemail (the guess check): one
-            answered right anyway is guessable, used only to fill up. The questions to show (up to 3, in their order), or
-            None when cancelled."""
-            qs = data["questions"]
+        def _boss_verify(self, c, data, lang, stop, names=(), seen=None):
+            """The questions' checks. First without the model (the word-match gate, boss_match): a question whose right
+            option is the one that shares the most words with the message is answered by matching words, and is dropped.
+            Then two requests. With the voicemail but not the key (the blind solve): a question answered otherwise has a
+            wrong key or is unclear, and is dropped. Without the voicemail (the guess check): one answered right anyway is
+            guessable, used only to fill up. The questions to show (up to 3, in their order), or None when cancelled.
+            seen (a dict) gets how many each check took out: "match", "solve", "guess" (guessable)."""
+            seen = seen if isinstance(seen, dict) else {}
+            words = self._match_words(data["text"], names)
+            qs = [q for q in data["questions"] if self._boss_match(q, words, names) != q["answer"]]
+            seen["match"] = len(data["questions"]) - len(qs)
+            self._gate("boss_match", seen["match"])
+            if len(qs) < self.BOSS_SHOW:
+                return qs
             solved = self._boss_answers(c, GAME_BOSS_SOLVE.format(lang=Lang.LABEL.get(lang, lang), text=data["text"],
                                                                   questions=self._boss_qtext(qs)), len(qs), stop)
             if solved is None:
                 return None
             self._gate("boss_wrong_key", sum(1 for q, a in zip(qs, solved) if a is not None and a != q["answer"]))
             kept = [q for q, a in zip(qs, solved) if a == q["answer"]]
+            seen["solve"] = len(qs) - len(kept)
             if len(kept) < self.BOSS_SHOW:
                 return kept
             guessed = self._boss_answers(c, GAME_BOSS_GUESS.format(questions=self._boss_qtext(kept)), len(kept), stop)
             if guessed is None:
                 return None
             easy = [a == q["answer"] for q, a in zip(kept, guessed)]
+            seen["guess"] = sum(easy)
             self._gate("boss_guessable", sum(easy))
             pick = sorted(range(len(kept)), key=lambda i: easy[i])[:self.BOSS_SHOW]  # stable: the hard ones first
             return [kept[i] for i in sorted(pick)]
 
+        def _boss_make(self, sid, c, lang, stop, lane=None, trace=None):
+            """A voicemail for the boss of `lang` from story chat `sid`, made and checked but not stored: {"from", "text",
+            "tr" (the translation), "tr_lang" ("en", or "id" for an English boss), "en" (not for English), "questions",
+            "reply_prompt"}, and for an English boss "reply_pattern" and "reply_example" (the structure its reply asks
+            for). The model writes 5 questions; the voicemail must pass the checks that need no model (_boss_level), then
+            the word-match gate, a blind solve and a guess check (_boss_verify) keep 3 sound questions. Otherwise it is
+            written again with the reasons (two tries at most), then a friendly error (boss_failed). None when cancelled.
+            lane: the requests' priority (LLM.ASKED by default). trace (a dict) gets "tries", "level" (the level check's
+            reasons) and per check how many questions it took out over all tries: "options", "match", "solve", "guess"."""
+            trace = trace if isinstance(trace, dict) else {}
+            for k in ("tries", "options", "match", "solve", "guess"):
+                trace.setdefault(k, 0)
+            trace.setdefault("level", [])
+            en, label, rd = lang == "en", Lang.LABEL.get(lang, lang), self.reader(lang)
+            step = rd["next_band"] or rd["band"]
+            who = self._boss_from(sid, c)
+            names = Reader.names(c["cards"])
+            structs = self._boss_structs(step) if en else []
+            extra = {"structures": "", "tr_style": "", "paraphrase": ""}
+            if en:
+                extra = {**GAME_BOSS_EN, "structures": GAME_BOSS_EN["structures"].format(
+                    structs="; ".join(f'{p["title"]} ("{p["example"]}")' for p in structs)) if structs else ""}
+            base = GAME_BOSS.format(who=who, lang=label, band=rd["band"], step=step,
+                                    size=(self.BOSS_SIZE_EN if en else self.BOSS_SIZE).get(step, "sentences of 3-6 words"),
+                                    scene=self._last_reply(sid)[-1200:] or "(the story is just starting)",
+                                    tr="id" if en else "en", tr_lang="Indonesian" if en else "English", **extra)
+            data, why = None, []
+            with LLM_CLIENT.lane(LLM.ASKED if lane is None else lane):
+                for attempt in range(self.BOSS_TRIES):
+                    prompt = base if not attempt else (base + "\nThe last try did not work. " + (
+                        "Keep to this: " + "; ".join(why) + ". " if why else "")
+                        + f"Exactly {self.BOSS_ASK} questions, 4 different options each.")
+                    trace["tries"] = attempt + 1
+                    got = self._ask_json(c, prompt, 2000, stop, temperature=0.7)
+                    if self.dead or stop.is_set():
+                        return None
+                    data, why = self._boss_parse(got, "id" if en else "en"), []
+                    if not data:
+                        continue
+                    dropped = data.pop("dropped", 0)
+                    trace["options"] += dropped
+                    self._gate("boss_options", dropped)
+                    why = self._boss_level(data, lang, step, names, structs)
+                    if why:
+                        trace["level"] += [w for w in why if w not in trace["level"]]
+                        self._gate("boss_level")
+                        continue
+                    seen = {}
+                    qs = self._boss_verify(c, data, lang, stop, names, seen)
+                    if qs is None:
+                        return None
+                    for k in ("match", "solve", "guess"):
+                        trace[k] += int(seen.get(k) or 0)
+                    if len(qs) >= self.BOSS_SHOW:
+                        data["questions"] = qs
+                        break
+                    why = (["questions and options in other words than the message, so matching words does not find the "
+                            "answer"] if seen.get("match") else []) + \
+                        (["questions the message answers clearly, each with exactly one right option"]
+                         if seen.get("solve") or not seen.get("match") else [])
+                else:
+                    self._gate("boss_failed")
+                    raise self.Error("The boss could not be made well this time. Try again in a minute.")
+            out = {"from": who, **data}
+            pat = self._boss_reply_pattern(sid, step) if en else None
+            if pat:
+                out.update(reply_pattern=pat["id"], reply_example=pat["example"],
+                           reply_prompt=f"Answer {who} in English, with {self._pattern_cue(pat)}.")
+            return out
+
         def boss(self, chat_id, stop=None, force=False, lang=None):
             """A short voicemail from a character of the story, one step above the reader's band, with 3 questions and a
-            reply to write (boss_check scores it). lang: the story's language (None) or English with the English track. The model writes 5 questions; the voicemail must pass the checks that
-            need no model (_boss_level), then a blind solve and a guess check (_boss_verify) keep 3 sound questions.
-            Otherwise it is written again (two tries at most), then a friendly error. None when cancelled."""
+            reply to write (boss_check scores it); _boss_make makes and checks it. lang: the story's language (None) or
+            English with the English track. Stored as an open boss (meta learn_boss_open, the last 3). None when
+            cancelled."""
             stop = stop or self.halt
             sid = self._story_chat(chat_id)
             if not sid:
@@ -15075,43 +15749,11 @@ def _(
                     when = f"in {h} hour{'s' if h != 1 else ''}" if h < 24 else f"in {d} day{'s' if d != 1 else ''}"
                     raise self.Error(f"The boss isn't ready yet: it is back {when}.")
                 raise self.Error("The boss isn't ready yet. Keep playing: it comes when your bar is full.")
-            label = Lang.LABEL.get(lang, lang)
             rd = self.reader(lang)
-            step = rd["next_band"] or rd["band"]
-            who = self._boss_from(sid, c)
-            names = Reader.names(c["cards"])
-            base = GAME_BOSS.format(who=who, lang=label, band=rd["band"], step=step,
-                                    size=(self.BOSS_SIZE_EN if lang == "en" else self.BOSS_SIZE).get(
-                                        step, "sentences of 3-6 words"),
-                                    scene=self._last_reply(sid)[-1200:] or "(the story is just starting)")
-            data, why = None, []
-            with LLM_CLIENT.lane(LLM.ASKED):
-                for attempt in range(self.BOSS_TRIES):
-                    prompt = base if not attempt else (base + "\nThe last try did not work. " + (
-                        "Keep to this: " + "; ".join(why) + ". " if why else "")
-                        + f"Exactly {self.BOSS_ASK} questions, 4 different options each.")
-                    got = self._ask_json(c, prompt, 2000, stop, temperature=0.7)
-                    if self.dead or stop.is_set():
-                        return None
-                    data, why = self._boss_parse(got), []
-                    if not data:
-                        continue
-                    self._gate("boss_options", data.pop("dropped", 0))
-                    why = self._boss_level(data, lang, step, names)
-                    if why:
-                        self._gate("boss_level")
-                        continue
-                    qs = self._boss_verify(c, data, lang, stop)
-                    if qs is None:
-                        return None
-                    if len(qs) >= self.BOSS_SHOW:
-                        data["questions"] = qs
-                        break
-                    why = ["questions the message answers clearly, each with exactly one right option"]
-                else:
-                    self._gate("boss_failed")
-                    raise self.Error("The boss could not be made well this time. Try again in a minute.")
-            boss = {"id": "b" + secrets.token_hex(4), "lang": lang, "kind": "voicemail", "from": who, **data}
+            data = self._boss_make(sid, c, lang, stop)
+            if data is None:
+                return None
+            boss = {"id": "b" + secrets.token_hex(4), "lang": lang, "kind": "voicemail", **data}
             with self.store.lock:
                 open_ = self.store.meta_get("learn_boss_open") or {}
                 open_[boss["id"]] = {**boss, "chat_id": sid, "band": rd["band"], "created": round(time.time(), 1)}
@@ -15120,9 +15762,10 @@ def _(
             return boss
 
         @classmethod
-        def _boss_parse(cls, got):
+        def _boss_parse(cls, got, tr="en"):
             """The voicemail in the model's answer with 3-5 sound questions (4 different options, a key in range; options
-            shuffled), "dropped": how many had repeated options. None when it is not usable."""
+            shuffled), "tr" (the translation from the field `tr`: "en", or "id" for an English boss; also as "en" when it
+            is English) and "tr_lang", "dropped": how many had repeated options. None when it is not usable."""
             text = re.sub(r"\s+", " ", str(got.get("text") or "")).strip()
             if not text:
                 return None
@@ -15147,10 +15790,13 @@ def _(
                 questions.append({"q": q, "options": [opts[i] for i in order], "answer": order.index(ans)})
             if len(questions) < cls.BOSS_SHOW:
                 return None
-            return {"text": text, "en": re.sub(r"\s+", " ", str(got.get("en") or "")).strip(),
-                    "questions": questions[:cls.BOSS_ASK], "dropped": dropped,
-                    "reply_prompt": re.sub(r"\s+", " ", str(got.get("reply_prompt") or "")).strip()
-                    or "Answer in a few words (a short phrase is fine)."}
+            trans = re.sub(r"\s+", " ", str(got.get(tr) or "")).strip()
+            out = {"text": text, "tr": trans, "tr_lang": tr, "questions": questions[:cls.BOSS_ASK], "dropped": dropped,
+                   "reply_prompt": re.sub(r"\s+", " ", str(got.get("reply_prompt") or "")).strip()
+                   or "Answer in a few words (a short phrase is fine)."}
+            if tr == "en":
+                out["en"] = trans  # the name older pages and stored bosses use
+            return out
 
         def _boss_pass(self, cid, lang, score, nxt):
             """What passing a boss does: the next band (`nxt`, the band above the one the reader had at the boss) is
@@ -15176,10 +15822,12 @@ def _(
 
         def boss_check(self, boss_id, answers, reply="", chat_id=None, stop=None):
             """Score a boss: the questions here (70 points), the reply through the correction (30: right 30, an attempt
-            in the language 25, anything else 5), so three right answers pass, and two with an attempt at a reply.
+            in the language 25, anything else 5), so three right answers pass, and two with an attempt at a reply. An
+            English boss's reply asks for a structure (reply_pattern, _pattern_hit): used and right 30, used 25, English
+            without it 20, anything else 5, so two right answers need the structure.
             {"score", "passed" (70 or more), "right": [bool], "reply_fix": the correction shape or None, "band_before",
-            "band_after"}. Passed: the next band (_boss_pass); failed: no penalty, the value stays, ready again a day later.
-            The result is kept for boss_dispute. None when cancelled."""
+            "band_after"} (+ "reply_hit": bool for a boss with a structure). Passed: the next band (_boss_pass); failed: no
+            penalty, the value stays, ready again a day later. The result is kept for boss_dispute. None when cancelled."""
             stop = stop or self.halt
             b = (self.store.meta_get("learn_boss_open") or {}).get(str(boss_id))
             if not b:
@@ -15196,15 +15844,25 @@ def _(
                 picked.append(a)
                 right.append(a == int(q["answer"]))
             reply = str(reply or "").strip()[:500]
-            fix, pts = None, 0.0
+            fix, pts, hit = None, 0.0, None
+            pid = b.get("reply_pattern") if lang == "en" else None
             if reply:
                 with LLM_CLIENT.lane(LLM.ASKED):
                     fix = self._check_text(b.get("chat_id") or chat_id, lang, reply, stop=stop)
                 if self.dead or stop.is_set():
                     return None
                 in_lang = self.own_words(reply, lang) > 0
-                pts = self.BOSS_REPLY[0] if in_lang and fix and fix["ok"] else self.BOSS_REPLY[1] if in_lang \
-                    else self.BOSS_REPLY[2]
+                ok = bool(fix and fix["ok"])
+                if pid:  # the English boss asked for a structure: used and right 30, used 25, English 20, else 5
+                    # the builder judge's gates: typos fixed, a real sentence, not the example or a line of the voicemail
+                    pat = self._pattern_of(pid)
+                    hit = in_lang and bool(pat) and bool(self.builder_match(reply, pat, story=[b.get("text") or ""])["hit"])
+                    R = self.BOSS_REPLY_EN
+                    pts = R[0] if hit and ok else R[1] if hit else R[2] if in_lang else R[3]
+                else:
+                    pts = self.BOSS_REPLY[0] if in_lang and ok else self.BOSS_REPLY[1] if in_lang else self.BOSS_REPLY[2]
+            elif pid:
+                hit = False
             score = int(round(70.0 * sum(right) / max(1, len(qs)) + pts))
             passed = score >= self.BOSS_PASS
             before = self.reader(lang)
@@ -15227,6 +15885,8 @@ def _(
                 self._boss_pass(cid, lang, score, before["next_band"])
             res = {"score": score, "passed": passed, "right": right, "reply_fix": fix, "band_before": before["band"],
                    "band_after": self.reader(lang)["band"]}
+            if pid:
+                res["reply_hit"] = bool(hit)
             self._boss_done_set(boss_id, {**res, "lang": lang, "questions": qs, "answers": picked, "reply_pts": pts,
                                           "next_before": before["next_band"], "chat_id": cid, "disputed": [],
                                           "at": round(time.time(), 3)})
@@ -15273,6 +15933,189 @@ def _(
             return {"score": r["score"], "passed": r["passed"], "right": r["right"], "reply_fix": r.get("reply_fix"),
                     "band_before": r.get("band_before"), "band_after": r.get("band_after"), "disputed": r["disputed"]}
 
+        # ---------- the quality test: one run measures the real model ----------
+
+        def quality_test_state(self):
+            """The last quality test (meta learn_quality_test, see quality_test), "running" true only while this pack runs
+            it; None when none ran."""
+            d = self.store.meta_get(self.QT_KEY)
+            if not isinstance(d, dict):
+                return None
+            return {**d, "running": self._qt is not None}
+
+        def _qt_save(self, **values):
+            with self.store.lock:
+                d = self.store.meta_get(self.QT_KEY)
+                self.store.meta_set(self.QT_KEY, {**(d if isinstance(d, dict) else {}), **values})
+
+        def quality_test_begin(self, chat_id, n=10, langs=None):
+            """The start of a quality test, no model call: the checks (a story chat with a language, no other test
+            running: a friendly error otherwise), the plan (n bosses per language and n quest rounds in the story's
+            language, taken in turn), the result reset to "running". The plan for quality_test_run."""
+            sid = chat_id if chat_id and (self.store.chat(chat_id) or {}).get("kind") in ("rp", "group") else None
+            if not sid:
+                raise self.Error("The quality test needs a story chat. Open one first.")
+            c = self.prompt.ctx(sid)
+            story = Lang.code(c["cards"])
+            if not story:
+                raise self.Error("This story has no language to learn (Style: target language).")
+            try:
+                n = max(1, min(self.QT_MAX, int(n)))
+            except (TypeError, ValueError):
+                raise self.Error("The number of rounds must be a number.")
+            have = [story] + (["en"] if story != "en" and Reader.en_on(c) else [])
+            langs = [x for x in dict.fromkeys(str(x).strip().lower() for x in langs) if x in have] if langs else have
+            if not langs:
+                raise self.Error("Those languages are not played in this story.")
+            items = [it for _ in range(n) for it in [("boss", x) for x in langs] + [("quest", story)]]
+            with self._qt_lock:
+                if self._qt is not None:
+                    raise self.Error("A quality test is running already. Wait for it, or press Stop.")
+                self._qt = run = {"stop": threading.Event(), "chat_id": sid}
+            self.store.meta_set(self.QT_KEY, {"at": round(time.time(), 1), "n": n, "langs": langs, "chat_id": sid,
+                                              "running": True, "stopped": False, "done": 0, "total": len(items), "rows": [],
+                                              "summary": {}, "samples": []})
+            self._event(sid, {"type": "quality_test", "done": 0, "total": len(items)})
+            return {"chat_id": sid, "items": items, "run": run}
+
+        def quality_test(self, chat_id, n=10, langs=None, stop=None):
+            """Measure the real model in one go (one Molab session): n bosses per language (the story's, plus English with
+            the English track; `langs` chooses among them) and n quest rounds in the story's language. Each is made in the
+            background lane, one at a time, and thrown away: never an open boss, an active quest or XP, and its gates are
+            counted apart from the reader's quality line. Before each one it waits for the background slot (never during a
+            reply; a new turn cancels it and it runs again after that turn). stop, or quality_test_stop, ends it; what was
+            done stays. Only one test at a time (a friendly error). Events quality_test {done, total} ({..., finished,
+            stopped} at the end). The result, meta learn_quality_test: {"at", "n", "langs", "chat_id", "running",
+            "stopped", "done", "total", "rows": [a boss: {"kind": "boss", "lang", "step", "made", "tries", "level"
+            (reasons), "options", "match", "solve", "guess" (questions each check took out), "error", "seconds", "gates"};
+            a quest round: {"kind": "quest", "lang", "made", "candidates", "picked", "template", "title", "reasons",
+            "seconds", "gates"}], "summary": {lang: {"made", "failed", "avg_tries", "avg_seconds", "gates": {name: n},
+            "quests": {"rounds", "picked", "template", "none", "avg_candidates", "avg_seconds", "gates"}}}, "samples": [up
+            to 3 made bosses per language: {"lang", "from", "text", "tr", "tr_lang", "questions", "reply_prompt"}]}."""
+            return self.quality_test_run(self.quality_test_begin(chat_id, n, langs), stop)
+
+        def quality_test_run(self, plan, stop=None):
+            """Run a quality test that quality_test_begin started (see quality_test). Returns quality_test_state()."""
+            run, sid, total = plan["run"], plan["chat_id"], len(plan["items"])
+            rows, samples = [], []
+            try:
+                for kind, lang in plan["items"]:
+                    if self.dead or run["stop"].is_set() or (stop is not None and stop.is_set()):
+                        break
+                    row = self._qt_item(sid, kind, lang, run["stop"], stop)
+                    if row is None:
+                        break
+                    sample = row.pop("sample", None)
+                    if sample and sum(1 for s in samples if s["lang"] == lang) < self.QT_SAMPLES:
+                        samples.append(sample)
+                    rows.append(row)
+                    self._qt_save(rows=rows, samples=samples, done=len(rows), summary=self._qt_summary(rows))
+                    self._event(sid, {"type": "quality_test", "done": len(rows), "total": total})
+            finally:
+                stopped = len(rows) < total
+                self._qt_save(running=False, stopped=stopped, finished=round(time.time(), 1))
+                with self._qt_lock:
+                    self._qt = None
+                self._event(sid, {"type": "quality_test", "done": len(rows), "total": total, "finished": True,
+                                  "stopped": stopped})
+            return self.quality_test_state()
+
+        def quality_test_stop(self):
+            """Stop the running quality test: the request in flight is cancelled, what was done stays. The test's state
+            (no error when none runs)."""
+            run = self._qt
+            if run:
+                run["stop"].set()
+            return self.quality_test_state()
+
+        def _qt_item(self, sid, kind, lang, halt, stop=None):
+            """One boss or quest round of the quality test in the background slot, its gates counted apart (this thread's
+            gate sink). Its row, or None when the test was stopped."""
+            e = self.engine
+            mine = (halt,) + ((stop,) if stop is not None else ())
+            end = time.time() + self.WAIT_LIMIT
+            while True:
+                if self.dead or e.dead or any(x.is_set() for x in mine):
+                    return None
+                if time.time() > end:
+                    return {"kind": kind, "lang": lang, "made": False, "error": "The model was busy for too long.",
+                            "seconds": 0.0, "gates": {}}
+                if e.busy or e.importing or not e.try_bg():
+                    time.sleep(0.5)
+                    continue
+                cancel = AnyEvent(e.bg_cancel, self.halt, *mine)
+                self._gate_tls.sink = sink = {}
+                t0 = time.time()
+                try:
+                    c = self.prompt.ctx(sid)
+                    row = (self._qt_boss if kind == "boss" else self._qt_quest)(sid, c, lang, cancel)
+                except Exception as ex:
+                    row = {"kind": kind, "lang": lang, "made": False,
+                           "error": str(ex) if isinstance(ex, self.Error) else f"{type(ex).__name__}: {str(ex)[:200]}"}
+                finally:
+                    self._gate_tls.sink = None
+                    e.end_bg()
+                if cancel.is_set():
+                    if self.dead or any(x.is_set() for x in mine):
+                        return None
+                    time.sleep(0.5)  # a new turn took the slot: this one again after it
+                    continue
+                row.update(seconds=round(time.time() - t0, 1), gates=dict(sink))
+                if kind == "quest":
+                    row["reasons"] = sorted(sink)
+                return row
+
+        def _qt_boss(self, sid, c, lang, stop):
+            rd, trace = self.reader(lang), {}
+            row = {"kind": "boss", "lang": lang, "step": rd["next_band"] or rd["band"]}
+            try:
+                data = self._boss_make(sid, c, lang, stop, lane=LLM.BACKGROUND, trace=trace)
+            except self.Error as ex:
+                data, row["error"] = None, str(ex)
+            row.update(made=bool(data), **{k: trace.get(k, 0) for k in ("tries", "options", "match", "solve", "guess")},
+                       level=list(trace.get("level") or []))
+            if data:
+                row["sample"] = {"lang": lang, **{k: data.get(k) for k in ("from", "text", "tr", "tr_lang", "questions",
+                                                                             "reply_prompt")}}
+            return row
+
+        def _qt_quest(self, sid, c, lang, stop):
+            info = {}
+            fields = self._quest_make(sid, c, lang, stop, LLM.BACKGROUND, info)
+            return {"kind": "quest", "lang": lang, "made": bool(fields), "candidates": int(info.get("candidates") or 0),
+                    "picked": bool(info.get("picked")), "template": bool(info.get("template")),
+                    "title": (fields or {}).get("title", "")}
+
+        @staticmethod
+        def _qt_summary(rows):
+            """The quality test's rows per language: bosses made and failed, average tries and seconds, gates; quest rounds
+            picked from the model, made from a phrase, none, average candidates and seconds, gates."""
+            def avg(xs, nd=1):
+                return round(sum(xs) / len(xs), nd) if xs else 0.0
+
+            def gates(rs):
+                out = {}
+                for r in rs:
+                    for k, v in (r.get("gates") or {}).items():
+                        out[k] = out.get(k, 0) + int(v or 0)
+                return out
+            out = {}
+            for lang in dict.fromkeys(r["lang"] for r in rows):
+                bs = [r for r in rows if r["lang"] == lang and r["kind"] == "boss"]
+                qs = [r for r in rows if r["lang"] == lang and r["kind"] == "quest"]
+                s = {"made": sum(1 for r in bs if r.get("made")), "failed": sum(1 for r in bs if not r.get("made")),
+                     "avg_tries": avg([r.get("tries") or 0 for r in bs], 2), "avg_seconds": avg([r.get("seconds") or 0
+                                                                                                for r in bs]),
+                     "gates": gates(bs)}
+                if qs:
+                    s["quests"] = {"rounds": len(qs), "picked": sum(1 for r in qs if r.get("picked")),
+                                   "template": sum(1 for r in qs if r.get("template")),
+                                   "none": sum(1 for r in qs if not r.get("made")),
+                                   "avg_candidates": avg([r.get("candidates") or 0 for r in qs]),
+                                   "avg_seconds": avg([r.get("seconds") or 0 for r in qs]), "gates": gates(qs)}
+                out[lang] = s
+            return out
+
         # ---------- badges and the whole picture ----------
 
         def _badge(self, chat_id, bid):
@@ -15298,8 +16141,9 @@ def _(
             """The page's game panel: {"chat_id", "on", "lang", "reader", "quests", "chunks", "boss": {"ready", "next_at",
             ...}, "badges", "daily": {"done_today", "due"}, "collection": {"total", "mastered"}, "quality": {gate: count}
             (what the quality gates caught), "bad": [{"kind", "text", "at"}] (what the reader marked bad, the last 20),
-            "readers": {lang: reader}, "bosses": {lang: boss status}, "en_on": the English track}. "reader" and "boss" are
-            the story language's."""
+            "readers": {lang: reader}, "bosses": {lang: boss status}, "en_on": the English track, "quality_test": the last
+            quality test or None, "misses": pattern_misses() (sentences the builder patterns missed)}. "reader" and "boss"
+            are the story language's."""
             chat = self.store.chat(chat_id) if chat_id else None
             c = self.prompt.ctx(chat_id) if chat else None
             on = bool(c) and Reader.game_on(c)
@@ -15315,7 +16159,8 @@ def _(
                     "chunks": self.chunks(chat_id) if on else [], "boss": self.boss_status(lang), "badges": self.badges(),
                     "daily": {"done_today": self._daily_done_today(), "due": due},
                     "collection": {"total": col["total"], "mastered": col["mastered"]}, "quality": self.quality(),
-                    "bad": [x for x in self.store.meta_get("learn_bad") or [] if isinstance(x, dict)][-self.BAD_KEEP:]}
+                    "bad": [x for x in self.store.meta_get("learn_bad") or [] if isinstance(x, dict)][-self.BAD_KEEP:],
+                    "quality_test": self.quality_test_state(), "misses": self.pattern_misses()}
 
     return (GameMixin,)
 
@@ -17526,7 +18371,7 @@ def _():
           const hints = (q.hint_chunks || []).map(chunkBy).filter(Boolean);
           return `<div class="qr-quest-row">${i ? `<b class="qr-quest-t2">${qLangBadge(q)}${esc(q.title)}</b>` : ""}<div class="qr-quest-goal">${esc(q.goal)}</div>${exampleHTML(q, "s")}
             ${hints.length ? `<div class="qr-quest-hints" role="group" aria-label="Phrases for this quest">${hints.map(chunkChip).join("")}</div>` : ""}
-            <div class="qr-quest-acts">${questBadBtn(q)}</div></div>`;
+            <div class="qr-quest-acts">${questClaimBtn(q)}${questBadBtn(q)}</div></div>`;
         }).join(""));
       }
       function renderPhrases() {
@@ -17564,6 +18409,10 @@ def _():
           case "level_up": cheer("qr-cheer-level", `Level up! ${L ? `${L} ` : ""}${ev.band || ""}`.trim(), BAND_NAMES[ev.band] ? `${BAND_NAMES[ev.band]} now. The story's ${L || "language"} grows with you.` : "", "trophy", true); break;
           case "quest_done": cheer("qr-cheer-quest", `Quest done: ${q.title || ""}`, ev.why || "Nice one.", "flag"); break;
           case "quest_new": cheer("qr-cheer-new", `New quest: ${q.title || ""}`, q.goal || "", "target"); break;
+          case "quest_fix":  // the correction looked at a builder quest's sentence (unchecked: the XP float says enough)
+            if (ev.right && ev.checked) cheer("qr-cheer-quest", "And it's right!", `${q.title || ""} ✓`, "check");
+            else if (!ev.right && ev.fix) cheer("qr-cheer-fix", `Almost! ${q.title || ""}`.trim(), String(ev.fix).replace(/^Almost! /, ""), "flag");
+            break;
           case "new_word": {
             const r = rarityOf(ev);
             if (r !== "rare" && r !== "epic") break;
@@ -17575,6 +18424,12 @@ def _():
           case "star": { const n = Math.max(0, Math.min(5, Number(ev.stars) || 0));
             cheer("qr-cheer-star", n >= 5 ? "Five stars!" : `Star ${n} of 5`, `${L ? `${L} ` : ""}${ev.band || ""}${n >= 5 ? ": the bar is full." : ". Keep going!"}`, "star"); break; }
           case "boss_ready": cheer("qr-cheer-boss", "Boss unlocked!", `Your ${L || "level"} bar is full. Beat the boss in Play to reach ${ev.next_band || "the next level"}.`, "phone", true); break;
+          case "quality_test": {  // progress, no celebration; the game panel follows
+            const t = qtOf(state.game);
+            if (t) { t.done = Number(ev.done) || 0; t.total = Number(ev.total) || t.total; if (ev.finished) { t.running = false; t.stopped = !!ev.stopped; } else t.running = true; }
+            if (ev.finished) { state.qtStop = false; toast(ev.stopped ? "The quality test stopped. What it made so far is in Quality checks." : "The quality test is done. See Quality checks."); }
+            renderPlay();
+            break; }
           case "xp":
             xpFloat(ev.gain);
             if (ev.reader && state.game) {
@@ -17639,9 +18494,13 @@ def _():
       // "Bad quest": the quest makes no sense or does not fit; it goes and a new one comes at once
       const questBadBtn = (q) => `<button type="button" class="qr-btn qr-sm qr-quest-bad" data-act="quest-bad" data-qid="${esc(q.id)}" ${state.questWait ? "disabled" : ""}
         title="This quest makes no sense or does not fit: get another one" aria-label="Bad quest: ${esc(q.title)}. Get another one">Bad quest</button>`;
+      // "I did use it": the reader says a builder quest's sentence is there and the check missed it (the model looks)
+      const questClaimBtn = (q) => (q && q.kind === "builder" ? `<button type="button" class="qr-linkbtn qr-quest-claim" data-act="quest-claim" data-qid="${esc(q.id)}" ${state.claimWait ? 'aria-disabled="true"' : ""}
+        title="You used it and the game missed it? Check your last messages" aria-label="I did use it: check my last messages for ${esc(q.title)}">${state.claimWait && state.claimQid === q.id ? "Checking…" : "I did use it"}</button>` : "");
       // what the quality checks caught (game_state quality), in words
       const GATE_TEXT = {
         boss_wrong_key: ["wrong answer key caught", "wrong answer keys caught"],
+        boss_match: ["boss question answered by matching words set aside", "boss questions answered by matching words set aside"],
         boss_guessable: ["guessable boss question set aside", "guessable boss questions set aside"],
         boss_options: ["boss question with repeated options dropped", "boss questions with repeated options dropped"],
         boss_level: ["voicemail too hard for the level, written again", "voicemails too hard for the level, written again"],
@@ -17655,6 +18514,11 @@ def _():
         rarity_list: ["word rarity taken from the word list", "word rarities taken from the word list"],
         hard_word_dropped: ["everyday word not shown as hard", "everyday words not shown as hard"],
         story_too_much_german: ["reply with too much {L} for your level", "replies with too much {L} for your level"],
+        builder_short: ["sentence too short to count for a quest", "sentences too short to count for a quest"],
+        builder_copy: ["copied sentence that did not count", "copied sentences that did not count"],
+        builder_typo_fixed: ["small typo in a quest word forgiven", "small typos in quest words forgiven"],
+        builder_claim_ok: ["quest the check missed, found when you asked", "quests the check missed, found when you asked"],
+        builder_claim_no: ["quest check you asked for, not found yet", "quest checks you asked for, not found yet"],
       };
       function gateText(k, n, L) {
         const lab = GATE_TEXT[k] || [String(k).replace(/_/g, " "), String(k).replace(/_/g, " ")];
@@ -17664,20 +18528,71 @@ def _():
         const q = g.quality && typeof g.quality === "object" ? g.quality : {}, L = LANG_NAMES[g.lang] || "German";
         const rows = Object.entries(q).map(([k, n]) => [k, Math.max(0, Math.round(Number(n) || 0))]).filter(([, n]) => n > 0)
           .sort((a, b) => b[1] - a[1]);
-        if (!rows.length) return "";
-        const line = rows.slice(0, 2).map(([k, n]) => gateText(k, n, L)).join(", ") + (rows.length > 2 ? "…" : "");
+        const t = qtOf(g), run = qtRunning(g), nm = missesOf(g).length;
+        const line = run ? `Quality test ${qtProgress(t)}` : rows.length ? rows.slice(0, 2).map(([k, n]) => gateText(k, n, L)).join(", ") + (rows.length > 2 ? "…" : "") : "Nothing caught yet";
         const bad = Array.isArray(g.bad) ? g.bad.filter((x) => x && typeof x === "object").slice(-5).reverse() : [];
         return `<details class="qr-gquality" data-key="g-quality" ${state.open.has("g-quality") ? "open" : ""}><summary>${icon("right", "qr-sum-i")}<b>Quality checks</b><span class="qr-muted">${esc(line)}</span></summary>
           <div class="qr-help">What the game caught before it reached you: a mistake of the model means another try or something simpler, never a penalty.</div>
-          <ul class="qr-gq-list">${rows.map(([k, n]) => `<li>${esc(gateText(k, n, L))}</li>`).join("")}</ul>
-          ${bad.length ? `<div class="qr-help">You marked lately:</div><ul class="qr-gq-list">${bad.map((x) => `<li>${x.kind === "quest" ? "Quest" : "Boss answer"}: ${esc(x.text || "")}</li>`).join("")}</ul>` : ""}</details>`;
+          ${rows.length ? `<ul class="qr-gq-list">${rows.map(([k, n]) => `<li>${esc(gateText(k, n, L))}</li>`).join("")}</ul>` : ""}
+          ${bad.length ? `<div class="qr-help">You marked lately:</div><ul class="qr-gq-list">${bad.map((x) => `<li>${x.kind === "quest" ? "Quest" : "Boss answer"}: ${esc(x.text || "")}</li>`).join("")}</ul>` : ""}
+          ${nm ? `<div class="qr-row qr-wrap qr-gq-miss"><span>${fmtN(nm)} ${nm === 1 ? "sentence" : "sentences"} the quest check missed</span>
+            <button type="button" class="qr-btn qr-sm" data-act="copy-misses" aria-label="Copy the ${fmtN(nm)} missed ${nm === 1 ? "sentence" : "sentences"} as JSON lines">Copy misses</button></div>` : ""}
+          ${qtHTML(g)}</details>`;
       }
+      // ---- the quality test: the real model makes bosses and quests in the background; nothing goes into the game ----
+      const QT_ROUNDS = 10;
+      const qtOf = (g) => (g && g.quality_test && typeof g.quality_test === "object" ? g.quality_test : null);
+      const qtRunning = (g) => { const t = qtOf(g); return !!(state.qtWait || (t && t.running)); };
+      const qtProgress = (t) => `${fmtN(Math.max(0, Number(t && t.done) || 0))}/${fmtN(Math.max(0, Number(t && t.total) || 0))}`;
+      const trLabel = (l) => (l === "id" ? "Arti (Indonesia)" : "In English");
+      const qtNum = (x) => esc(String(Number.isFinite(Number(x)) ? Number(x) : 0));
+      function qtTopGates(gs, L) {
+        const top = Object.entries(gs && typeof gs === "object" ? gs : {}).map(([k, n]) => [k, Math.max(0, Math.round(Number(n) || 0))])
+          .filter(([, n]) => n > 0).sort((a, b) => b[1] - a[1]).slice(0, 3);
+        return top.length ? top.map(([k, n]) => esc(gateText(k, n, L))).join("; ") : "None";
+      }
+      function qtTableHTML(lang, s) {
+        const L = LANG_NAMES[lang] || String(lang), Q = s.quests && typeof s.quests === "object" ? s.quests : null;
+        const row = (k, v) => `<tr><th scope="row">${k}</th><td>${v}</td></tr>`;
+        return `<table class="qr-qt-t"><caption>${esc(L)}</caption><tbody>
+          ${row("Bosses made", qtNum(s.made))}${row("Failed", qtNum(s.failed))}${row("Avg tries", qtNum(s.avg_tries))}${row("Avg seconds", qtNum(s.avg_seconds))}
+          ${row("Top checks", qtTopGates(s.gates, L))}
+          ${Q ? row("Quests", `${qtNum(Q.rounds)} rounds: ${qtNum(Q.picked)} from the model, ${qtNum(Q.template)} from a phrase, ${qtNum(Q.none)} none; ${qtNum(Q.avg_candidates)} ideas and ${qtNum(Q.avg_seconds)} s each`)
+            + row("Quest checks", qtTopGates(Q.gates, L)) : ""}</tbody></table>`;
+      }
+      function qtSampleHTML(x) {
+        const lang = x.lang === "en" ? "en" : "de", trl = x.tr_lang === "id" ? "id" : "en";
+        const qs = Array.isArray(x.questions) ? x.questions.filter((q) => q && typeof q === "object") : [];
+        return `<div class="qr-qt-sb"><div class="qr-qt-sh"><span class="qr-badge">${lang.toUpperCase()}</span> <b>${esc(x.from || "Someone")}</b></div>
+          <div class="qr-qt-st" lang="${lang}">${esc(x.text || "")}</div>
+          ${x.tr ? `<div class="qr-qt-tr"><span class="qr-qt-k">${trLabel(trl)}</span> <span lang="${trl}">${esc(x.tr)}</span></div>` : ""}
+          <ol class="qr-qt-q">${qs.map((q) => `<li><span lang="${lang}">${esc(q.q || "")}</span><ul>${(Array.isArray(q.options) ? q.options : []).map((o, j) =>
+            (j === q.answer ? `<li class="ok"><b>${esc(o)}</b><span class="qr-sr"> (right answer)</span></li>` : `<li>${esc(o)}</li>`)).join("")}</ul></li>`).join("")}</ol>
+          ${x.reply_prompt ? `<div class="qr-muted">Reply: ${esc(x.reply_prompt)}</div>` : ""}</div>`;
+      }
+      function qtHTML(g) {
+        const t = qtOf(g), run = qtRunning(g), starting = state.qtWait && !(t && t.running);
+        const rows = t && Array.isArray(t.rows) ? t.rows : [];
+        const sum = t && t.summary && typeof t.summary === "object" ? Object.entries(t.summary).filter(([, s]) => s && typeof s === "object") : [];
+        const samples = t && Array.isArray(t.samples) ? t.samples.filter((x) => x && typeof x === "object") : [];
+        const ctl = run
+          ? `<span class="qr-qt-prog" role="status">${starting ? "Starting the quality test…" : `Testing… ${qtProgress(t)}`}</span>
+            <button type="button" class="qr-btn qr-sm" data-act="qt-stop" aria-disabled="${!!state.qtStop}">${state.qtStop ? "Stopping…" : "Stop"}</button>`
+          : `<button type="button" class="qr-btn qr-sm" data-act="qt-run">Run quality test</button>`;
+        const last = !run && t && t.total ? `<div class="qr-muted" role="status">${t.stopped ? `Stopped after ${qtProgress(t)}.` : `Done: ${qtProgress(t)}.`}</div>` : "";
+        return `<div class="qr-qt"><div class="qr-gsec-h"><b>Quality test</b></div>
+          <div class="qr-help">The model makes ${QT_ROUNDS} bosses and ${QT_ROUNDS} quests to show how well it does. It uses the model for a few minutes; the chat stays usable. Nothing goes into your game.</div>
+          <div class="qr-row qr-wrap qr-qt-ctl">${ctl}${rows.length ? `<button type="button" class="qr-btn qr-sm" data-act="qt-copy">${icon("copy")}Copy result</button>` : ""}</div>
+          ${last}${sum.map(([lang, s]) => qtTableHTML(lang, s)).join("")}
+          ${samples.length ? `<details class="qr-qt-s" data-key="qt-samples" ${state.open.has("qt-samples") ? "open" : ""}><summary>Sample bosses (${samples.length})</summary>${samples.map(qtSampleHTML).join("")}</details>` : ""}</div>`;
+      }
+      const missesOf = (g) => (g && Array.isArray(g.misses) ? g.misses.filter((x) => x && typeof x === "object") : []);
       function questsHTML(g) {
         const Q = g.quests || {}, act = Q.active || [], done = Q.done || [];
         const rows = act.map((q) => {
           const hints = (q.hint_chunks || []).map(chunkBy).filter(Boolean);
           return `<div class="qr-gquest" data-lang="${qLangOf(q)}"><div class="qr-gquest-top">${icon("flag")}${qLangBadge(q)}<b>${esc(q.title)}</b>
-              <button type="button" class="qr-btn qr-sm" data-act="quest-skip" data-qid="${esc(q.id)}" aria-label="Skip the quest ${esc(q.title)}">Skip</button>${questBadBtn(q)}</div>
+              ${questClaimBtn(q)}<button type="button" class="qr-btn qr-sm" data-act="quest-skip" data-qid="${esc(q.id)}" aria-label="Skip the quest ${esc(q.title)}">Skip</button>${questBadBtn(q)}</div>
             <div class="qr-gquest-goal">${esc(q.goal)}</div>${exampleHTML(q, "p")}${hints.length ? `<div class="qr-quest-hints" role="group" aria-label="Phrases for this quest">${hints.map(chunkChip).join("")}</div>` : ""}</div>`;
         }).join("");
         const full = act.length >= 2, langs = gameLangs(g), enBusy = act.some((q) => q.lang === "en");
@@ -17691,7 +18606,7 @@ def _():
           ${rows || '<div class="qr-muted">No quest right now. The story offers one every few turns, or ask for one.</div>'}
           <div class="qr-row qr-wrap">${langs.map(newBtn).join("")}</div>
           ${done.length ? `<details class="qr-gdone" data-key="g-done" ${state.open.has("g-done") ? "open" : ""}><summary>Done lately</summary>${done.map((q) =>
-            `<div class="qr-gdone-row">${icon("check")}<span><b>${esc(q.title)}</b>${q.why ? `<small>${esc(q.why)}</small>` : ""}</span></div>`).join("")}</details>` : ""}</div>`;
+            `<div class="qr-gdone-row" data-qid="${esc(q.id)}">${icon("check")}<span><b>${esc(q.title)}</b>${q.why ? `<small>${esc(q.why)}</small>` : ""}${q.fix ? `<small class="qr-gdone-fix" lang="en">${esc(q.fix)}</small>` : ""}</span></div>`).join("")}</details>` : ""}</div>`;
       }
       function dailyHTML(g) {
         const info = g.daily || {}, D = state.daily;
@@ -17796,10 +18711,12 @@ def _():
         if (drawer.hidden || state.tab !== "learn") return;
         const box = dbody.querySelector(".qr-play"), want = !!(get("chat").id && storyChat());
         if (!box || !want) { if (want !== !!box) keepFocus(renderDrawer); return; }
-        const k = focusSel || focusKey(rootActive());
+        let k = focusSel || focusKey(rootActive());
         redraw(box, playInner);
+        if (QT_SWAP[k] && !box.querySelector(k)) k = QT_SWAP[k];  // the quality test started or ended under the focus
         refocus(k, box);
       }
+      const QT_SWAP = { '[data-act="qt-run"]': '[data-act="qt-stop"]', '[data-act="qt-stop"]': '[data-act="qt-run"]' };
       function renderGame() { renderQuest(); renderPhrases(); renderPlay(); wantColl(); }
       // ---- the daily five (the deck's review cards, five a day) ----
       function dailyStart(d) {
@@ -17809,6 +18726,9 @@ def _():
         renderPlay('.qr-daily-card summary');
       }
       // ---- the boss: a voicemail from a character ----
+      // its translation: "tr" in "tr_lang" (Indonesian for an English boss); an older boss has only "en"
+      const bossTr = (d) => String(d.tr ?? d.en ?? "");
+      const bossTrLang = (d) => (d.tr_lang === "id" ? "id" : "en");
       function bossHTML() {
         const B = state.boss, d = B.d, lang = d.lang === "en" ? "en" : "de";
         const qs = Array.isArray(d.questions) ? d.questions : [];
@@ -17829,7 +18749,8 @@ def _():
                   aria-label="Question ${i + 1}: my answer is right">${B.disputing === i ? "Saving…" : "This answer is right"}</button>` : ""}</span></li>`; }).join("")}</ol>
             ${fix ? `<details class="qr-corr ${fix.ok ? "ok" : "fix"} qr-boss-fix" data-key="boss-fix"><summary>${fix.ok ? `${icon("check")}<span>Your reply looks right</span>` : `${icon("edit")}<span>See a better way to say your reply</span>`}</summary>
               <div class="qr-corr-body"><div class="qr-corr-row"><span class="qr-corr-k">You wrote</span><span lang="${lang}">${esc(fix.original || B.reply || "")}</span></div>${corrBody(fix, "boss", 0)}</div></details>` : ""}
-            <details class="qr-boss-tr"><summary>Show the voicemail with its translation</summary><div class="qr-boss-text" lang="${lang}">${esc(d.text)}</div>${d.en ? `<div class="qr-muted">${esc(d.en)}</div>` : ""}</details>
+            ${d.reply_pattern && r.reply_hit != null ? `<p class="qr-muted qr-boss-hit">${r.reply_hit ? "Your reply used the structure. Nice!" : "Next time, try the structure in your reply: it counts extra."}</p>` : ""}
+            <details class="qr-boss-tr"><summary>Show the voicemail with its translation</summary><div class="qr-boss-text" lang="${lang}">${esc(d.text)}</div>${bossTr(d) ? `<div class="qr-boss-trl"><span class="qr-qt-k">${trLabel(bossTrLang(d))}</span> <span lang="${bossTrLang(d)}">${esc(bossTr(d))}</span></div>` : ""}</details>
             <div class="qr-row"><button type="button" class="qr-btn qr-sm" data-act="boss-play" aria-label="Play the voicemail again">${icon("volume")}Play again</button>
               <button type="button" class="qr-btn qr-primary" data-act="close-modal">Close</button></div></div>`;
         }
@@ -17841,6 +18762,7 @@ def _():
           ${qs.map((q, i) => `<fieldset class="qr-bq"><legend>${i + 1}. ${esc(q.q)}</legend>${(q.options || []).map((o, j) =>
             `<label class="qr-check"><input type="radio" name="qr-bq-${i}" value="${j}"> <span>${esc(o)}</span></label>`).join("")}</fieldset>`).join("")}
           <label class="qr-boss-rl">${esc(d.reply_prompt || "Answer in a few words.")}<textarea class="qr-boss-reply" rows="2" lang="${lang}" aria-label="Your reply"></textarea></label>
+          ${d.reply_example ? `<details class="qr-qex qr-boss-ex" data-key="boss-ex"><summary>Show example</summary><div class="qr-qex-t" lang="en">${esc(d.reply_example)}</div></details>` : ""}
           <div class="qr-boss-err qr-muted" role="status"></div>
           <div class="qr-row"><button type="button" class="qr-btn qr-primary" data-act="boss-submit">${icon("send")}Submit</button></div></div>`;
       }
@@ -18549,6 +19471,13 @@ def _():
             const L = LANG_NAMES[lang] || "German";
             ask("reader_adjust", "game", { lang, direction: dir });
             toast(dir === "easier" ? `Got it: simpler ${L} from the next reply.` : `Got it: a bit more ${L} from the next reply.`); break; }
+          case "qt-run": { if (qtRunning(state.game) || !guard("qt-run", 1500)) break;
+            state.qtStop = false; state.qtWait = ask("quality_test", "quality_test", { rounds: QT_ROUNDS }); state.open.add("g-quality"); renderPlay('[data-act="qt-stop"]');
+            clearTimeout(state.qtTimer); state.qtTimer = setTimeout(() => { if (state.qtWait) { state.qtWait = 0; renderPlay(); failToast("The quality test did not start. Try again."); } }, 30000); break; }
+          case "qt-stop": if (state.qtStop) break;
+            state.qtStop = true; ask("quality_test_stop", "quality_test"); renderPlay('[data-act="qt-stop"]'); break;
+          case "qt-copy": { const t = qtOf(state.game); if (!t) break;
+            copyText(JSON.stringify(t, null, 2)).then((ok) => (ok ? toast("Copied.") : toast("Could not copy here. Select the text and press Ctrl+C.", "warn"))); break; }
           case "quest-new": { if (state.questWait) break; const lang = ["de", "en"].includes(btn.dataset.lang) ? btn.dataset.lang : gameLang();
             state.questLang = lang; state.questWait = ask("quest_new", "quest", { lang }); renderPlay(); }
             clearTimeout(state.questTimer); state.questTimer = setTimeout(() => { if (state.questWait) { state.questWait = 0; renderPlay(); } }, 90000); break;
@@ -18575,6 +19504,14 @@ def _():
             const order = act === "rb-check" ? R.line.slice() : [...R.line, ...[...Array(n).keys()].filter((i) => !R.line.includes(i))];
             R.reveal = act === "rb-show"; R.err = ""; R.checking = ask("rebuild_check", "rebuild_result", { id: R.d.id, order }); renderPlay();
             clearTimeout(state.rbTimer); state.rbTimer = setTimeout(() => { if (state.rb === R && R.checking) { R.checking = 0; renderPlay(); failToast("No answer came back. Try again."); } }, 30000); break; }
+          case "quest-claim": { const qid = btn.dataset.qid; if (!qid || state.claimWait || !guard(`claim-${qid}`, 3000)) break;
+            state.claimQid = qid; state.claimWait = ask("quest_claim", "quest_claim", { qid });
+            const sel = `${btn.closest(".qr-quest") ? ".qr-quest" : ".qr-play"} [data-act="quest-claim"][data-qid="${qid}"]`;
+            renderGame();
+            { const nb = $(sel); if (nb && rootActive() !== nb) nb.focus({ preventScroll: true }); }
+            clearTimeout(state.claimTimer); state.claimTimer = setTimeout(() => { if (state.claimWait) { state.claimWait = 0; renderGame(); failToast("No answer came back. Try again."); } }, 90000); break; }
+          case "copy-misses": { const ms = missesOf(state.game);
+            copyText(ms.map((x) => JSON.stringify(x)).join("\n")).then((ok) => (ok ? toast(`Copied ${fmtN(ms.length)} ${ms.length === 1 ? "line" : "lines"}.`) : toast("Could not copy here. Select the text and press Ctrl+C.", "warn"))); break; }
           case "quest-skip": { const qid = btn.dataset.qid; if (!qid || !guard(`skip-${qid}`, 3000)) break;
             ask("quest_skip", "game", { qid }); break; }
           case "quest-bad": { const qid = btn.dataset.qid; if (!qid || state.questWait || !guard(`bad-${qid}`, 3000)) break;
@@ -18721,6 +19658,20 @@ def _():
           renderGame();
         }
         else if (a.kind === "game_event") onGameEvent(d || {});
+        else if (a.kind === "quality_test") {  // the start or the stop: the test's state, or {error}
+          state.qtWait = 0; clearTimeout(state.qtTimer);
+          if (failed) { state.qtStop = false; failToast(String(d.error)); renderPlay(); return; }
+          if (state.game && d && typeof d === "object") state.game.quality_test = d;
+          if (!d || !d.running) state.qtStop = false;
+          renderPlay();
+        }
+        else if (a.kind === "quest_claim") {
+          if (!state.claimWait) return;
+          state.claimWait = 0; clearTimeout(state.claimTimer);
+          if (failed) failToast(String(d.error));
+          else if (d && !d.used && d.line) toast(String(d.line), "info", true);  // done: the quest_done celebration says it
+          renderGame();
+        }
         else if (a.kind === "quest") {
           if (!state.questWait) return;
           state.questWait = 0; clearTimeout(state.questTimer);
@@ -18987,6 +19938,7 @@ def _():
           state.hw = null; state.ch = null; state.sessWait = null; state.swWait = null; state.woModal = null; state.modalQueue = [];
           // game mode: the panel comes with the chat (the server sends it when the game is on there)
           state.game = null; state.coll = null; state.collWait = false; state.daily = null; state.dailyWait = 0; state.questWait = 0; state.bossWait = 0;
+          state.claimWait = 0; clearTimeout(state.claimTimer);
           if (prev === undefined) askGame();  // a page (re)loaded: ask, the chat was opened before it was there
           for (const [k, w] of [...state.sttWait]) { clearTimeout(w.timer); state.sttWait.delete(k); w.onState("idle"); }
           renderHw();
@@ -19568,7 +20520,11 @@ def _(UI_APP_JS, UI_BASE_JS, UI_PURIFY_JS):
     .qr-quest-goal, .qr-gquest-goal { color:var(--muted); overflow-wrap:anywhere; }
     .qr-quest-t2 { display:block; }
     .qr-quest-hints { display:flex; flex-wrap:wrap; gap:5px; margin-top:5px; }
-    .qr-quest-acts { display:flex; justify-content:flex-end; margin-top:4px; }
+    .qr-quest-acts { display:flex; justify-content:flex-end; align-items:center; gap:10px; margin-top:4px; }
+    .qr-quest-claim { margin-top:0; padding:4px 2px; min-height:28px; flex:none; }
+    .qr-quest-claim[aria-disabled="true"] { opacity:.6; text-decoration:none; cursor:default; }
+    .qr-gdone-row small.qr-gdone-fix { color:var(--text); }
+    .qr-gq-miss { align-items:center; gap:8px; margin:4px 0 8px; }
     .qr-quest-acts .qr-btn.qr-sm { padding:2px 8px; font-size:12px; }
     .qr-gquest-top .qr-btn { flex:none; }
     .qr-gquality { margin:10px 0; font-size:13px; }
@@ -19577,6 +20533,22 @@ def _(UI_APP_JS, UI_BASE_JS, UI_PURIFY_JS):
     .qr-gquality > summary::-webkit-details-marker { display:none; }
     .qr-gq-list { margin:4px 0 8px; padding-left:18px; }
     .qr-gq-list li { padding:2px 0; overflow-wrap:anywhere; }
+    .qr-qt { margin-top:10px; padding-top:8px; border-top:1px solid var(--line); }
+    .qr-qt-ctl { gap:8px; align-items:center; margin:6px 0; }
+    .qr-qt-prog { font-weight:600; }
+    .qr-qt-t { width:100%; border-collapse:collapse; margin:8px 0; table-layout:fixed; }
+    .qr-qt-t caption { text-align:left; font-weight:600; padding:2px 0; }
+    .qr-qt-t th, .qr-qt-t td { text-align:left; vertical-align:top; padding:3px 6px 3px 0; border-bottom:1px solid color-mix(in srgb, var(--line) 60%, transparent); overflow-wrap:anywhere; }
+    .qr-qt-t th { width:34%; font-weight:normal; color:var(--muted); }
+    .qr-qt-s { margin:6px 0; }
+    .qr-qt-s > summary { cursor:pointer; padding:4px 0; }
+    .qr-qt-sb { padding:8px 0; border-bottom:1px solid color-mix(in srgb, var(--line) 60%, transparent); overflow-wrap:anywhere; }
+    .qr-qt-st { margin:4px 0; padding:6px 8px; background:var(--raise); border-radius:8px; }
+    .qr-qt-tr, .qr-boss-trl { margin:4px 0; color:var(--muted); overflow-wrap:anywhere; }
+    .qr-qt-k { font-size:12px; font-weight:600; color:var(--text); margin-right:4px; }
+    .qr-qt-q { margin:4px 0; padding-left:18px; }
+    .qr-qt-q ul { margin:2px 0 4px; padding-left:16px; }
+    .qr-qt-q li.ok b { color:var(--ok); }
     .qr-phrases { max-width:800px; margin:0 auto 6px; display:flex; gap:6px; align-items:center; overflow-x:auto; overscroll-behavior-x:contain;
       scrollbar-width:thin; padding-bottom:2px; }
     .qr-phr-k { display:inline-flex; align-items:center; gap:4px; flex:none; font-size:12px; color:var(--muted); }
@@ -19725,6 +20697,8 @@ def _(UI_APP_JS, UI_BASE_JS, UI_PURIFY_JS):
     .qr-boss-fix { max-width:none; align-self:auto; margin:6px 0; }
     .qr-boss-tr { margin:8px 0; font-size:13.5px; }
     .qr-boss-tr summary { cursor:pointer; }
+    .qr-boss-ex { margin:6px 0 0; }
+    .qr-boss-hit { margin:4px 0; }
     @media (max-width: 760px) {
       .qr-cheers { top:56px; }
       .qr-xp { right:16px; bottom:52px; }
@@ -20402,8 +21376,10 @@ def _(
                    "quest_skip": ("game", {"qid": "qid"}), "collection": ("collection", {"lang": "lang"}),
                    "daily": ("daily", {}), "daily_done": ("daily_done", {}), "boss": ("boss", {"lang": "lang"}),
                    "boss_check": ("boss_result", {"id": "id"}), "quest_bad": ("quest", {"qid": "qid"}),
+                   "quest_claim": ("quest_claim", {"qid": "qid"}),
                    "boss_dispute": ("boss_result", {"id": "id", "qi": "qi"}),
-                   "rebuild_next": ("rebuild", {"lang": "lang"}), "rebuild_check": ("rebuild_result", {"id": "id"})}
+                   "rebuild_next": ("rebuild", {"lang": "lang"}), "rebuild_check": ("rebuild_result", {"id": "id"}),
+                   "quality_test": ("quality_test", {"rounds": "rounds"}), "quality_test_stop": ("quality_test", {})}
 
         def _answer_failure(self, action, payload, error, req=None):
             """A command the page waits on failed before it could answer (bad or missing fields): answer with the error."""
@@ -21199,6 +22175,29 @@ def _(
                 self._game_push()
             ChatApp._spawn(job)
 
+        def c_quest_claim(self, qid):
+            """"I did use it" on an English builder quest: the model reads the reader's last messages (the reader's lane).
+            The answer goes as aux quest_claim ({qid, used, line, quote}, or {error, qid}); the game panel follows fresh."""
+            cid, req, qid = self._cur(), self._req, str(qid)
+            fail = "Couldn't check that. Try again in a minute."
+
+            def job():
+                try:
+                    res = self.learner.quest_claim(cid, qid)
+                except Exception as e:
+                    text = str(e) if isinstance(e, LearnError) else f"{fail} ({type(e).__name__}: {str(e)[:200]})"
+                    self._toast(text, "warn")
+                    self._aux("quest_claim", {"error": text, "qid": qid}, req, cid)
+                else:
+                    if res:
+                        self._aux("quest_claim", {"qid": qid, "used": bool(res.get("used")), "line": res.get("line", ""),
+                                                  "quote": res.get("quote", "")}, req, cid)
+                    else:
+                        self._toast(fail, "warn")
+                        self._aux("quest_claim", {"error": fail, "qid": qid}, req, cid)
+                self._game_push()
+            ChatApp._spawn(job)
+
         def c_collection(self, lang=None):
             cid = self._cur()
             lang = lang or self.learner._game_lang(cid) or "de"
@@ -21242,6 +22241,31 @@ def _(
             rid = str(id)
             self._game_answer("rebuild_result", lambda cid: {**self.learner.rebuild_check(rid, order, chat_id=cid), "id": rid},
                               {"id": rid})
+
+        def c_quality_test(self, rounds=10):
+            """The quality test (Learner.quality_test): `rounds` bosses per language and as many quest rounds, made in the
+            background and thrown away ("n" is the page's message counter, so the count has another name here). Answers at
+            once as aux quality_test (the test's state, or {error, rounds} when it cannot start); progress comes as game
+            events quality_test {done, total}, each with a fresh game panel."""
+            req, cid = self._req, self._cur()
+            try:
+                plan = self.learner.quality_test_begin(cid, rounds)
+            except (LearnError, ValueError) as e:
+                self._toast(str(e), "warn")
+                return self._aux("quality_test", {"error": str(e), "rounds": rounds}, req, cid)
+            self._aux("quality_test", self.learner.quality_test_state(), req, cid)
+
+            def job():
+                try:
+                    self.learner.quality_test_run(plan)
+                except Exception as e:
+                    self._toast(f"The quality test stopped ({type(e).__name__}: {str(e)[:200]}).", "warn")
+                self._game_push()
+            ChatApp._spawn(job)
+
+        def c_quality_test_stop(self):
+            """Stop the quality test (aux quality_test with its state; the last progress event follows)."""
+            self._game_answer("quality_test", lambda cid: self.learner.quality_test_stop())
 
         # pamor
         def c_fame_suggest(self):
