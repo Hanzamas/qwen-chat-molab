@@ -86,6 +86,9 @@ _Q4_AS_EXP = {"architectures": ["Qwen4ExpForConditionalGeneration"], "model_type
 # Qwen4Tokenizer and Qwen4VLProcessor are Python files in the repo (same bytes as Qwen's own FP8 repo, pinned above).
 _Q4_COMMON = dict(
     backend="vllm", family="qwen", repo=_Q4_REPO[0], revision=_Q4_REPO[1], allow=_Q4_ALLOW, config_patch=_Q4_AS_EXP,
+    # Qwen4Tokenizer formats chats in Python (encoding_qwen4.py); vLLM needs a Jinja template, which the repo ships
+    # in tokenizer-compat/ (reasoning_effort, enable_thinking, preserve_thinking, <function=...> tool calls).
+    chat_template="tokenizer-compat/chat_template.jinja",
     size_gb=60, vllm_args=["--trust-remote-code"], max_ctx=1048576, yarn_max=1048576, yarn_exp=False,
     reasoning_parser="qwen3", tool_parser="qwen3_coder", sampling=_QWEN_SAMPLING,
     thinking=("off", "low", "high", "xhigh"), vision=True)
@@ -94,6 +97,7 @@ _Q4_COMMON = dict(
 # mtp: "heads" = MTP layers inside the GGUF/checkpoint, "draft" = separate drafter, None = off.
 # allow: file patterns to download from a vLLM repo (default: the whole repo).
 # config_patch: keys merged into the downloaded config.json (the original kept as config.orig.json).
+# chat_template: a Jinja template file inside the vLLM repo, for --chat-template.
 # max_ctx = native context; yarn_max = limit with YaRN; yarn_exp = YaRN without an official recipe.
 PRESETS = {
     "Qwen4 35B-A3B Uncensored FP8 · vLLM": dict(_Q4_COMMON, mtp="heads"),

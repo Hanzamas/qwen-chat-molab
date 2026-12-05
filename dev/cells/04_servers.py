@@ -360,6 +360,8 @@ class ServerManager:
                "--kv-cache-dtype", p.get("kv_dtype") or ("fp8" if yarn else "auto")]
         if p.get("quantization"):
             cmd += ["--quantization", p["quantization"]]
+        if p.get("chat_template"):
+            cmd += ["--chat-template", str(Path(files["model"]) / p["chat_template"])]
         cmd += list(p.get("vllm_args") or [])
         if yarn and p["family"] == "qwen":
             # YaRN override from the Qwen3.8 model card: factor 4.0 for 1M, 2.0 for ~524K.

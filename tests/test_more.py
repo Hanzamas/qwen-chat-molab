@@ -185,6 +185,7 @@ def test_qwen4_fp8_vllm_cmd_trusts_repo_code_and_uses_mtp_heads(nb):
     SM.state["embed"] = False
     cmd = SM._vllm_cmd(p, {"model": "/m"}, 1000000, True)
     assert "--trust-remote-code" in cmd and "--hf-overrides" not in cmd  # 1M is native: no YaRN
+    assert cmd[cmd.index("--chat-template") + 1].replace("\\", "/") == "/m/tokenizer-compat/chat_template.jinja"
     assert cmd[cmd.index("--reasoning-parser") + 1] == "qwen3" and cmd[cmd.index("--tool-call-parser") + 1] == "qwen3_coder"
     assert json.loads(cmd[cmd.index("--speculative-config") + 1]) == {"method": "mtp", "num_speculative_tokens": 3}
     assert cmd[cmd.index("--kv-cache-dtype") + 1] == "auto"
