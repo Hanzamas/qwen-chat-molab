@@ -182,6 +182,9 @@ class Engine(EngineView):
         self.emit("busy", True)
         try:
             fn(*args)
+        except urllib.error.HTTPError as e:  # side jobs (draft, studio, ...): say why the server refused
+            self.emit("toast", {"text": f"The server rejected the request (HTTP {e.code}): "
+                                        f"{e.read().decode('utf-8', 'replace')[:400]}", "kind": "error"})
         except Exception as e:
             self.emit("toast", {"text": f"{type(e).__name__}: {e}", "kind": "error"})
         finally:

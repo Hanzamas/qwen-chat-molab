@@ -55,8 +55,8 @@ def _(mo):
     from pathlib import Path as _Path
 
     # Most of the notebook's code: core/qcm_core.json in the repo, at this commit, with this sha256 (line ends as LF).
-    _COMMIT = 'd083d07bd505f68ee0be1c08abc3b02a906c3d01'
-    _SHA256 = 'ec07ce08d3c393026bc44e52bcc577fedf6f76d5708c77e030eb30ef3d5bab30'
+    _COMMIT = ''
+    _SHA256 = 'e133dafc27070ce1cac7fafbc1a05e77c340dbeab37be19da59b3069db431b9d'
     _URL = f"https://raw.githubusercontent.com/Hanzamas/qwen-chat-molab/{_COMMIT}/core/qcm_core.json"
 
 
