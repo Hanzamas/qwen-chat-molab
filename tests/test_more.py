@@ -194,6 +194,50 @@ def test_qwen4_fp8_vllm_cmd_trusts_repo_code_and_uses_mtp_heads(nb):
     assert nb["thinking_kwargs"](p, "medium")["reasoning_effort"] == "high"  # Qwen4 has no "medium"
 
 
+def test_qwen4_rp_gguf_gets_mtp_head_lora_and_four_slots(nb, monkeypatch):
+    SM, P = nb["SERVERS"], nb["PRESETS"]
+    name = "Qwen4 35B-A3B RP-Uncensored Q8_0 + multilingual fix · llama.cpp"
+    p = P[name]
+    fetched, launched = [], []
+    monkeypatch.setattr(SM, "installed", lambda: True)
+    monkeypatch.setattr(SM, "fetch", lambda repo, rev, fn=None, log=None, allow=None: fetched.append(fn) or f"/f/{fn}")
+    monkeypatch.setattr(SM, "_launch", lambda p, files, ctx, mtp: launched.append((files, ctx, mtp)))
+    monkeypatch.setattr(SM, "_watch", lambda *a: None)
+    monkeypatch.setattr(SM, "stop", lambda keep_embed=False: None)
+    SM.start(name, 1048576, mtp=True)
+    assert fetched == ["Qwen4-35B-A3B-RP-Uncensored-Q8_0.gguf", "mmproj-Qwen4-35B-A3B-Q8_0.gguf",
+                       "qwen4-35b-a3b-multilingual-fix.gguf", "mtp-Qwen4-35B-A3B-Q8_0.gguf"]
+    files, ctx, mtp = launched[0]
+    cmd = SM._llama_cmd(p, files, ctx, mtp)
+    arg = lambda k: cmd[cmd.index(k) + 1]
+    assert arg("-np") == "4" and "-kvu" in cmd and "--no-cache-idle-slots" in cmd
+    assert arg("-c") == "1048576" and "--rope-scaling" not in cmd
+    assert arg("--lora") == "/f/qwen4-35b-a3b-multilingual-fix.gguf" and arg("--mmproj") == "/f/mmproj-Qwen4-35B-A3B-Q8_0.gguf"
+    assert arg("--spec-type") == "draft-mtp" and arg("-md") == "/f/mtp-Qwen4-35B-A3B-Q8_0.gguf"
+    assert arg("--spec-draft-n-max") == "1"
+    # the other llama.cpp presets keep one slot, no shared pool, 3 draft tokens
+    dg = P["Dark-Gemistry 31B HB16-Q8_0 · llama.cpp"]
+    other = SM._llama_cmd(dg, {"model": "/m", "draft": "/d"}, 131072, True)
+    assert other[other.index("-np") + 1] == "1" and "-kvu" not in other and "--lora" not in other
+    assert other[other.index("--spec-draft-n-max") + 1] == "3"
+
+
+def test_llama_slots_keep_the_story_in_slot_zero(nb, monkeypatch):
+    LLM = nb["LLM"]
+    llm = nb["LLM_CLIENT"]
+    monkeypatch.setattr(llm.servers, "preset", lambda: nb["PRESETS"]["Qwen4 35B-A3B RP-Uncensored Q8_0 + multilingual fix · llama.cpp"])
+    assert llm.slot() == 0  # no lane: the story's
+    with llm.lane(LLM.ASKED):
+        assert llm.slot() == 1
+    with llm.lane(LLM.BACKGROUND):
+        assert [llm.slot() for _ in range(4)] in ([2, 3, 2, 3], [3, 2, 3, 2])
+    monkeypatch.setattr(llm.servers, "preset", lambda: nb["PRESETS"]["Dark-Gemistry 31B HB16-Q8_0 · llama.cpp"])
+    with llm.lane(LLM.BACKGROUND):
+        assert llm.slot() is None  # one slot: llama.cpp picks
+    monkeypatch.setattr(llm.servers, "preset", lambda: nb["PRESETS"]["Qwen4 35B-A3B Uncensored FP8 · vLLM"])
+    assert llm.slot() is None
+
+
 def test_qwen4_download_skips_ggufs_and_config_is_renamed_once(nb, tmp_path, monkeypatch):
     SM, CFG, Sys, P = nb["ServerManager"], nb["CFG"], nb["Sys"], nb["PRESETS"]
     p = P["Qwen4 35B-A3B Uncensored FP8 · vLLM"]

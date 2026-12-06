@@ -321,6 +321,8 @@ class ServerManager:
                 files = {"model": self.fetch(p["repo"], p["revision"], p["file"], log=log)}
                 if p.get("mmproj"):
                     files["mmproj"] = self.fetch(p["mmproj"][0], p["mmproj"][2], p["mmproj"][1], log=log)
+                if p.get("lora"):
+                    files["lora"] = self.fetch(p["lora"][0], p["lora"][2], p["lora"][1], log=log)
                 if self.state["mtp"] and p.get("mtp") == "draft":
                     files["draft"] = self.fetch(p["draft_gguf"][0], p["draft_gguf"][2], p["draft_gguf"][1], log=log)
             if embed:
@@ -377,21 +379,29 @@ class ServerManager:
         return cmd
 
     def _llama_cmd(self, p, files, ctx, mtp):
-        # One slot (-np 1): llama.cpp has no request priorities, and a second slot would push the story's cached
-        # prompt out of the KV cache (a long story would then be read again from the start on the next turn).
+        # One slot (-np 1) by default: llama.cpp has no request priorities, and with split slots a second one would
+        # take KV space from the story's cached prompt. A preset with slots > 1 gets one KV pool shared by every slot
+        # (-kvu): the story can still use all of -c, and side jobs run beside it instead of waiting. LLM.slot pins each
+        # lane to its slots. --no-cache-idle-slots: else an idle slot is moved to the RAM prompt cache (8 GB) and
+        # cleared whenever another slot starts, and a long story would be read again from the start.
+        slots = int(p.get("slots") or 1)
         cmd = [str(self.llama_bin()), "-m", str(files["model"]), "--alias", CFG.SERVED_NAME,
                "--host", "127.0.0.1", "--port", str(CFG.LLAMA_PORT), "--api-key", CFG.API_KEY,
-               "-c", str(ctx), "-ngl", "999", "-np", "1", "-fa", "on", "--jinja", "--reasoning-format", "deepseek",
+               "-c", str(ctx), "-ngl", "999", "-np", str(slots),
+               *(["-kvu", "--no-cache-idle-slots"] if slots > 1 else []),
+               "-fa", "on", "--jinja", "--reasoning-format", "deepseek",
                "-ctk", "q8_0", "-ctv", "q8_0", "--metrics"]
         if files.get("mmproj"):
             cmd += ["--mmproj", str(files["mmproj"])]
+        if files.get("lora"):
+            cmd += ["--lora", str(files["lora"])]
         if ctx > p["max_ctx"]:
             cmd += ["--rope-scaling", "yarn", "--rope-scale", "4" if ctx > 524288 else "2", "--yarn-orig-ctx", "262144"]
         if mtp and p.get("mtp") == "heads":
             cmd += ["--spec-type", "draft-mtp", "--spec-draft-n-max", "2", "-ctkd", "q8_0", "-ctvd", "q8_0"]
         elif mtp and p.get("mtp") == "draft" and files.get("draft"):
             cmd += ["--spec-type", "draft-mtp", "-md", str(files["draft"]), "-ngld", "all",
-                    "--spec-draft-n-max", "3", "-ctkd", "q8_0", "-ctvd", "q8_0"]
+                    "--spec-draft-n-max", str(p.get("spec_n", 3)), "-ctkd", "q8_0", "-ctvd", "q8_0"]
         return cmd
 
     def _launch(self, p, files, ctx, mtp):
@@ -399,7 +409,8 @@ class ServerManager:
         # what a restart after a crash starts again from (paths only); priority and parallel for LLM.chat and the UI
         self.state.update(files={k: str(v) for k, v in files.items() if v},
                           priority=backend == "vllm" and bool(self.state.get("priority")),
-                          parallel=min(CFG.PARALLEL, self.state.get("parallel_cap") or CFG.PARALLEL) if backend == "vllm" else 1)
+                          parallel=min(CFG.PARALLEL, self.state.get("parallel_cap") or CFG.PARALLEL) if backend == "vllm"
+                          else int(p.get("slots") or 1))
         if backend == "vllm":
             cmd = self._vllm_cmd(p, files, ctx, mtp, priority=self.state["priority"], parallel=self.state["parallel"])
             env = {**os.environ, "VLLM_ALLOW_LONG_MAX_MODEL_LEN": "1", "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",

@@ -1011,7 +1011,27 @@ Alasan: meter pembaca naik 7-10 poin sehari (A0 → B1 dalam seminggu), padahal 
       set uji. Regex tidak pernah berubah sendiri saat main.
 - [ ] Belum: jalankan Bench di Molab dengan Qwen asli (angka waktu asli, apakah v2 memang lebih sering lolos).
 
-### Catatan: llama.cpp dengan dua slot (belum dikerjakan)
+### Qwen4 RP-Uncensored Q8_0 GGUF di llama.cpp, 4 slot (selesai di kode; belum dites di Molab/GPU)
+
+Preset **Qwen4 35B-A3B RP-Uncensored Q8_0 + multilingual fix · llama.cpp**:
+- Model: `master-is-six/Qwen4-35B-A3B-RP-Uncensored-GGUF` @ `8f54e39d`, `Qwen4-35B-A3B-RP-Uncensored-Q8_0.gguf`
+  (59.1 GB). Heretic di layer 4-39 (KL 0.0036) + fine-tune RP/anti-slop. Template chat ada di GGUF (reasoning_effort).
+- GGUF-nya tanpa lapisan MTP (`block_count` 41, tensor hanya `blk.0-39`) dan tanpa mmproj. Dari
+  `ggml-org/Qwen4-35B-A3B-GGUF` @ `d41263c4`: `mtp-Qwen4-35B-A3B-Q8_0.gguf` (2 GB) sebagai drafter (`-md`,
+  `--spec-type draft-mtp`) dan `mmproj-Qwen4-35B-A3B-Q8_0.gguf` (vision tower master-is-six tidak diubah).
+- `--spec-draft-n-max 1`: dengan 2+ token draft, MTP qwen4exp bisa crash di tengah balasan (CUDA illegal memory access,
+  llama.cpp #33673); 1 token jalan bersih di sana (acceptance 87%). Acceptance head resmi di model fine-tune belum diukur.
+- LoRA `LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA` @ `2e357d56` (`--lora`, rank 29, hanya `output.weight`): menahan
+  token Hanzi/Inggris/aksara lain yang bocor, termasuk Indonesia dan Jerman/Belanda. LoRA tidak menempel ke head MTP, jadi
+  acceptance bisa turun sedikit; hasil tetap dicek model utama.
+- 4 slot (`slots=4` → `-np 4 -kvu --no-cache-idle-slots`): satu kolam KV untuk semua slot (cerita tetap bisa pakai
+  seluruh `-c`), slot menganggur tidak dipindah ke cache RAM. `LLM.slot` mengirim `id_slot`: lane STORY → 0, ASKED → 1,
+  BACKGROUND → 2/3 bergantian.
+- llama.cpp naik ke `b13024` (fix MTP qwen4exp #33702 dan #33778). Berlaku untuk semua preset llama.cpp.
+- Belum dites: muat atau tidak 1M × 4 slot di GPU Molab (kalau tidak, `-ot per_layer_token_embd=CPU` memindah tabel
+  n-gram ke CPU).
+
+### Catatan: llama.cpp dengan dua slot (dikerjakan untuk preset di atas: 4 slot, `id_slot` per lane)
 
 Sekarang llama.cpp jalan dengan satu slot (`-np 1`): kuis, koreksi, terjemahan, dan Bench antre di belakang cerita, dan
 cerita juga ikut antre kalau request background masuk duluan (llama.cpp tidak punya prioritas). vLLM tidak kena masalah
@@ -1027,7 +1047,7 @@ Qwen4 GGUF Q8_0 + MTP), perbaikannya:
 - MTP (`--spec-type draft-mtp`) tetap jalan dengan beberapa slot (draft-nya di-batch untuk slot yang aktif).
 - Sisa kekurangan: tanpa prioritas, prefill panjang di slot background (misalnya giliran cerita Bench) bisa membuat token
   cerita tersendat sebentar.
-- Butuh llama.cpp ≥ b12973 untuk Qwen4 (`qwen4exp`); notebook masih `b12757`. Belum dites di Molab.
+- Butuh llama.cpp ≥ b12973 untuk Qwen4 (`qwen4exp`); notebook sekarang `b13024`.
 
 ### Qwen4 35B-A3B Uncensored FP8 di vLLM (selesai di kode; belum dites di Molab/GPU)
 

@@ -16,7 +16,7 @@ CFG = SimpleNamespace(
     # QCHAT_BASE_URL points the chat at another OpenAI-compatible server (tests use a fake one).
     BASE_URL=os.environ.get("QCHAT_BASE_URL", ""),
     # Requests vLLM serves at once (the story reply, what the reader asked for, background work); it schedules them by
-    # priority, so the story goes first. llama.cpp keeps one slot (see _llama_cmd).
+    # priority, so the story goes first. llama.cpp keeps one slot unless the preset sets slots (see _llama_cmd).
     PARALLEL=max(1, int(os.environ.get("QCHAT_PARALLEL", "4"))),
     VENV=Path.home() / "vllm-env",
     # vLLM per GPU driver: 0.34.0 is on PyPI for CUDA 13 only (driver 580+); older drivers keep 0.32.0, the last
@@ -24,12 +24,13 @@ CFG = SimpleNamespace(
     VLLM_VERSIONS={"cu130": "0.34.0", "cu129": "0.32.0"},
     VLLM_VERSION="0.34.0",
     LLAMA_DIR=Path.home() / "llama.cpp",
-    LLAMA_TAG="b12757",
+    # b13024 (2026-12-06): has the qwen4exp MTP fixes (#33702 eh_proj, #33778 hidden norm, +6 pt draft acceptance).
+    LLAMA_TAG="b13024",
     LLAMA_ASSETS={
-        "llama-b12757-bin-ubuntu-cuda-13.5-x64.tar.gz":
-            "15f610dc4e643a725972db99ca2283f2fe7e126d41c9be259247b155c80895cc",
-        "cudart-llama-b12757-bin-ubuntu-cuda-13.5-x64.tar.gz":
-            "94c0023cd24eeebe806f62fb401a6586c31496f4bb2acc8e283275ec7d64e48f",
+        "llama-b13024-bin-ubuntu-cuda-13.5-x64.tar.gz":
+            "bcb6c1956abc15b694744899d4e93e710612b306618e8a6003cc7eb2df7a7524",
+        "cudart-llama-b13024-bin-ubuntu-cuda-13.5-x64.tar.gz":
+            "63cd9d0b854cb1567f96db2c84f343be5f97c7c72f32fa1dc18c2a9518b5b7cf",
     },
     MODEL_DIR=Path.home() / "models",
     PIP_PINS={
@@ -93,14 +94,36 @@ _Q4_COMMON = dict(
     reasoning_parser="qwen3", tool_parser="qwen3_coder", sampling=_QWEN_SAMPLING,
     thinking=("off", "low", "high", "xhigh"), vision=True)
 
+# Official Qwen4 GGUF side files: the MTP head (drafter) and the vision projector.
+_Q4_GGUF = ("ggml-org/Qwen4-35B-A3B-GGUF", "d41263c4956a3c8eaec6b6f3b7139b0f82fb7f2e")
+# LPFchan Multilingual-Fix v2.0: a rank-29 LoRA on output.weight only (no training, KL 0.0014). It stops Hanzi, English
+# and cross-script tokens leaking into other languages, Indonesian (sea_latin) and German/Dutch (eu_latin) included.
+_Q4_LPF = ("LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA", "qwen4-35b-a3b-multilingual-fix.gguf",
+           "2e357d56a904ee2d6783a4b8cd46f570ec66b23a")
+
 # family decides the chat template switches: "qwen" reads reasoning_effort, "gemma" reads enable_thinking.
 # mtp: "heads" = MTP layers inside the GGUF/checkpoint, "draft" = separate drafter, None = off.
 # allow: file patterns to download from a vLLM repo (default: the whole repo).
 # config_patch: keys merged into the downloaded config.json (the original kept as config.orig.json).
 # chat_template: a Jinja template file inside the vLLM repo, for --chat-template.
+# llama.cpp only: lora = (repo, file, revision) of a GGUF LoRA; slots = parallel requests (default 1);
+# spec_n = draft tokens per step (default 3).
 # max_ctx = native context; yarn_max = limit with YaRN; yarn_exp = YaRN without an official recipe.
 PRESETS = {
     "Qwen4 35B-A3B Uncensored FP8 · vLLM": dict(_Q4_COMMON, mtp="heads"),
+    # master-is-six RP-Uncensored: Heretic on layers 4-39 (KL 0.0036) plus an RP / anti-slop fine-tune. Its GGUF has no
+    # MTP layer (block_count 41, tensors blk.0-39 only) and no mmproj; its vision tower is the base one, untouched, so
+    # the official MTP head and mmproj are loaded beside it.
+    "Qwen4 35B-A3B RP-Uncensored Q8_0 + multilingual fix · llama.cpp": dict(
+        backend="llama", family="qwen", repo="master-is-six/Qwen4-35B-A3B-RP-Uncensored-GGUF",
+        revision="8f54e39dabdd321e01593c146213aa7499554dbf", file="Qwen4-35B-A3B-RP-Uncensored-Q8_0.gguf",
+        size_gb=62, mmproj=(_Q4_GGUF[0], "mmproj-Qwen4-35B-A3B-Q8_0.gguf", _Q4_GGUF[1]), lora=_Q4_LPF,
+        mtp="draft", draft_gguf=(_Q4_GGUF[0], "mtp-Qwen4-35B-A3B-Q8_0.gguf", _Q4_GGUF[1]),
+        # qwen4exp MTP with 2+ draft tokens can hit a CUDA illegal memory access mid-reply (llama.cpp #33673);
+        # 1 draft token ran clean there, at 87% acceptance.
+        spec_n=1, slots=4,
+        max_ctx=1048576, yarn_max=1048576, yarn_exp=False, sampling=_QWEN_SAMPLING,
+        thinking=("off", "low", "high", "xhigh"), vision=True),
     "Huihui Qwen3.8 27B abliterated FP8 · vLLM": dict(
         backend="vllm", family="qwen", repo="munekazu/Huihui-Qwen3.8-27B-abliterated-FP8",
         revision="badcb1961b646b3bdf1fc9ebdd9727826a55a48f", size_gb=31, mtp="heads",

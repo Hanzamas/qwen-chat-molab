@@ -117,8 +117,8 @@ def test_vllm_command_serves_several_requests_by_priority(nb, srv):
     plain = m._vllm_cmd(p, {"model": "/m"}, 131072, True, priority=False)
     assert "--scheduling-policy" not in plain and _arg(plain, "--max-num-seqs") == "4"
     assert [x for x in cmd if x not in ("--scheduling-policy", "priority")] == plain
-    # llama.cpp keeps its one slot
-    lp = next(p for p in P.values() if p["backend"] == "llama")
+    # llama.cpp keeps its one slot, unless the preset asks for more (test_qwen4_rp_gguf_gets_mtp_head_lora_and_four_slots)
+    lp = next(p for p in P.values() if p["backend"] == "llama" and not p.get("slots"))
     assert _arg(m._llama_cmd(lp, {"model": "/m"}, 131072, True), "-np") == "1"
 
 

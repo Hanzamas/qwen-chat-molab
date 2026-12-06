@@ -146,6 +146,23 @@ class LLM:
         p = self.servers.preset() or {}
         return p.get("backend") == "vllm" and bool(self.servers.state.get("priority"))
 
+    def slot(self):
+        """llama.cpp started with several slots: the slot the current thread's request goes to (id_slot). The story
+        lane keeps slot 0, so the story's cached prompt is never replaced by unrelated work (its other requests share
+        the history and only redo the tail); what the reader asked for gets slot 1, background work the others in turn.
+        A busy slot makes the request wait for it. None: the server picks (vLLM, or llama.cpp with one slot)."""
+        p = self.servers.preset() or {}
+        n = int(p.get("slots") or 1)
+        if p.get("backend") != "llama" or n < 2:
+            return None
+        lane = self.priority()
+        if lane == self.STORY:
+            return 0
+        if lane == self.ASKED or n == 2:
+            return 1
+        self._bg_slot = (getattr(self, "_bg_slot", -1) + 1) % (n - 2)
+        return 2 + self._bg_slot
+
     def _hdr(self):
         return {"Content-Type": "application/json", "Authorization": f"Bearer {CFG.API_KEY}"}
 
@@ -223,6 +240,8 @@ class LLM:
         LLM.spec_safe(body, cur, self.servers.state.get("mtp"))
         if self.scheduled():
             body["priority"] = self.priority()
+        if (slot := self.slot()) is not None:
+            body["id_slot"] = slot
         req = urllib.request.Request(cur["base_url"] + "/chat/completions", data=json.dumps(body).encode(), headers=self._hdr())
         acc = {"content": "", "reasoning": "", "calls": {}, "usage": None, "finish": None, "t_think": None, "t_answer": None}
         resp = urllib.request.urlopen(req, timeout=timeout)
