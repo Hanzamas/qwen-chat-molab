@@ -6,8 +6,8 @@ class Sys:
     WRAPPERS = ("Engine core initialization failed", "Frontend process failed", "EngineCore failed to start")
 
     @staticmethod
-    def run_live(cmd, title, log=None, env=None):
-        """Run a shell command, streaming its last lines to `log(title, text, done)`. Returns the exit code."""
+    def run_live(cmd, title, log=None, env=None, keep=30):
+        """Run a shell command, streaming its last `keep` lines to `log(title, text, done)`. Returns the exit code."""
         log = log or Sys.cell_log
         proc = subprocess.Popen(cmd, shell=True, executable="/bin/bash", stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
@@ -17,14 +17,14 @@ class Sys:
             for line in proc.stdout:
                 lines.append(line.rstrip("\n"))
                 if time.time() - last > 0.5:
-                    log(title, "\n".join(lines[-30:]), None)
+                    log(title, "\n".join(lines[-keep:]), None)
                     last = time.time()
             code = proc.wait()
         finally:
             # An interrupted cell must not leave the command running in the background.
             if proc.poll() is None:
                 os.killpg(proc.pid, signal.SIGTERM)
-        log(title, "\n".join(lines[-30:]), code)
+        log(title, "\n".join(lines[-keep:]), code)
         return code
 
     @staticmethod

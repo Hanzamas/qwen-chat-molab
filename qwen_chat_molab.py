@@ -55,8 +55,8 @@ def _(mo):
     from pathlib import Path as _Path
 
     # Most of the notebook's code: core/qcm_core.json in the repo, at this commit, with this sha256 (line ends as LF).
-    _COMMIT = '659da66da29c6ead0b0dfc5ec0089c5cb98f94b2'
-    _SHA256 = '2da08a05413315ac89a1407c5b9d6ce1d718d97398f2f159906490e8bd8116d1'
+    _COMMIT = ''
+    _SHA256 = '990493ffbaf9f22d16639977b6fc01d6573233a57233457b0cbbdcc6dbad7ef1'
     _URL = f"https://raw.githubusercontent.com/Hanzamas/qwen-chat-molab/{_COMMIT}/core/qcm_core.json"
 
 
@@ -2412,7 +2412,8 @@ def _(mo):
 @app.cell(hide_code=True)
 def _(Sys, dbg_btn, dbg_cmd, mo):
     mo.stop(not dbg_btn.value)
-    Sys.run_live(dbg_cmd.value, "Shell")
+    # the exit code is in the output's title; returned as the cell's value it would replace the output
+    _code = Sys.run_live(dbg_cmd.value, "Shell", keep=400)
 
 
 if __name__ == "__main__":
