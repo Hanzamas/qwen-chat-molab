@@ -726,8 +726,8 @@ def test_card_imports_odd_files(nb):
 
 def test_thinking_level_fallback(nb):
     tk, P = nb["thinking_kwargs"], nb["PRESETS"]
-    gemma = next(p for p in P.values() if p["family"] == "gemma")
     qwen = next(p for p in P.values() if p["family"] == "qwen" and "off" in p["thinking"])
+    gemma = dict(qwen, family="gemma", thinking=("off", "on"))  # no Gemma preset left; the code path stays
     assert tk(gemma, "high")["enable_thinking"] is True
     assert tk(qwen, "on")["reasoning_effort"] == "high"
     assert tk(qwen, "off")["enable_thinking"] is False
