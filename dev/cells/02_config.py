@@ -68,6 +68,13 @@ _DG_SAMPLING = {"temperature": 1.0, "top_p": 0.95, "top_k": 0, "min_p": 0.05,
 _B2_SAMPLING = {"temperature": 1.0, "top_p": 0.95, "top_k": 64, "min_p": 0.05,
                 "presence_penalty": 0.0, "frequency_penalty": 0.0, "repetition_penalty": 1.0}
 
+# master-is-six RP-Uncensored card (SillyTavern settings): temp 0.85, min_p 0.05, top_p 0.95, repetition penalty 1.05.
+# Plus DRY (llama.cpp only; 0.8 / 1.75 / 2 are its usual RP values): it penalises repeating a sequence the story already
+# has, which the plain repetition penalty (single tokens) does not catch.
+_RP_SAMPLING = {"temperature": 0.85, "top_p": 0.95, "top_k": 0, "min_p": 0.05,
+                "presence_penalty": 0.0, "frequency_penalty": 0.0, "repetition_penalty": 1.05,
+                "dry_multiplier": 0.8, "dry_base": 1.75, "dry_allowed_length": 2}
+
 _G4_MMPROJ = ("ggml-org/gemma-4-31B-it-GGUF", "mmproj-gemma-4-31B-it-BF16.gguf",
               "f39d380138390ea246513ff0f087352f3cfc3a1b")
 _G4_DRAFT_GGUF = ("AtomicChat/gemma-4-31B-it-assistant-GGUF", "gemma-4-31B-it-assistant.Q8_0.gguf",
@@ -122,7 +129,7 @@ PRESETS = {
         # qwen4exp MTP with 2+ draft tokens can hit a CUDA illegal memory access mid-reply (llama.cpp #33673);
         # 1 draft token ran clean there, at 87% acceptance.
         spec_n=1, slots=4,
-        max_ctx=1048576, yarn_max=1048576, yarn_exp=False, sampling=_QWEN_SAMPLING,
+        max_ctx=1048576, yarn_max=1048576, yarn_exp=False, sampling=_RP_SAMPLING,
         thinking=("off", "low", "high", "xhigh"), vision=True),
     "Huihui Qwen3.8 27B abliterated FP8 · vLLM": dict(
         backend="vllm", family="qwen", repo="munekazu/Huihui-Qwen3.8-27B-abliterated-FP8",

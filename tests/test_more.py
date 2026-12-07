@@ -215,6 +215,10 @@ def test_qwen4_rp_gguf_gets_mtp_head_lora_and_four_slots(nb, monkeypatch):
     assert arg("--lora") == "/f/qwen4-35b-a3b-multilingual-fix.gguf" and arg("--mmproj") == "/f/mmproj-Qwen4-35B-A3B-Q8_0.gguf"
     assert arg("--spec-type") == "draft-mtp" and arg("-md") == "/f/mtp-Qwen4-35B-A3B-Q8_0.gguf"
     assert arg("--spec-draft-n-max") == "1"
+    # the RP card's sampler, plus DRY against repeated phrases (llama.cpp reads repetition_penalty as an alias)
+    smp = p["sampling"]
+    assert (smp["temperature"], smp["min_p"], smp["top_k"], smp["repetition_penalty"]) == (0.85, 0.05, 0, 1.05)
+    assert smp["dry_multiplier"] > 0 and smp["dry_allowed_length"] == 2
     # the other llama.cpp presets keep one slot, no shared pool, 3 draft tokens
     dg = P["Dark-Gemistry 31B HB16-Q8_0 · llama.cpp"]
     other = SM._llama_cmd(dg, {"model": "/m", "draft": "/d"}, 131072, True)
