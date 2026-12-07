@@ -66,6 +66,48 @@ def _make_proxy(upstream, ctx_len):
     return Proxy
 
 
+# Merges a PEFT LoRA on lm_head into a safetensors checkpoint: W = W0 + alpha/r * B @ A. Runs with the vLLM venv's
+# Python (torch, safetensors). W0 is kept once as .lm_head.orig and every merge starts from it, so running it again,
+# or with another LoRA revision, gives the same file. Args: model dir, LoRA dir, tag (the LoRA revision).
+_MERGE_LM_HEAD = r"""
+import json, os, sys
+from pathlib import Path
+import torch
+from safetensors import safe_open
+from safetensors.torch import load_file, save_file
+
+model, lora, tag = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
+done = model / ".lm-lora"
+if done.exists() and done.read_text() == tag:
+    print("lm_head already has LoRA", tag[:12])
+    sys.exit(0)
+shard = model / json.loads((model / "model.safetensors.index.json").read_text())["weight_map"]["lm_head.weight"]
+orig = model / ".lm_head.orig"
+if not orig.exists():
+    with safe_open(str(shard), "pt") as f:
+        w0 = f.get_tensor("lm_head.weight")
+    save_file({"lm_head.weight": w0}, str(orig) + ".tmp")
+    os.replace(str(orig) + ".tmp", orig)
+cfg = json.loads((lora / "adapter_config.json").read_text())
+ad = load_file(str(lora / "adapter_model.safetensors"))
+a = next(v for k, v in ad.items() if k.endswith("lm_head.lora_A.weight")).float()
+b = next(v for k, v in ad.items() if k.endswith("lm_head.lora_B.weight")).float()
+scale = cfg["lora_alpha"] / (cfg["r"] ** 0.5 if cfg.get("use_rslora") else cfg["r"])
+w = load_file(str(orig))["lm_head.weight"]
+assert tuple(w.shape) == (b.shape[0], a.shape[1]), (tuple(w.shape), tuple(b.shape), tuple(a.shape))
+for i in range(0, w.shape[0], 16384):  # in row blocks: a float32 copy of the whole head would be 2 GB more
+    w[i:i + 16384] = (w[i:i + 16384].float() + scale * (b[i:i + 16384] @ a)).to(w.dtype)
+with safe_open(str(shard), "pt") as f:
+    meta = f.metadata()
+    tensors = {k: f.get_tensor(k) for k in f.keys()}
+tensors["lm_head.weight"] = w
+save_file(tensors, str(shard) + ".tmp", metadata=meta)
+os.replace(str(shard) + ".tmp", shard)
+done.write_text(tag)
+print("lm_head merged with LoRA", tag[:12], "rank", a.shape[0], "scale", scale, "in", shard.name)
+"""
+
+
 class ServerManager:
     """Install, start and stop the model server (vLLM or llama.cpp) and the embedder.
     Used by the control cells and by the chat's model switcher."""
@@ -209,12 +251,15 @@ class ServerManager:
             "Kernel packages + Camoufox + Playwright", log)
         if code != 0:
             raise RuntimeError("Installing the kernel packages failed. See the log above.")
-        CFG.VLLM_VERSION = CFG.VLLM_VERSIONS["cu129" if driver < 580 else "cu130"]
+        CFG.VLLM_VERSION = CFG.VLLM_VERSIONS["cu129" if driver < 580 else "cu132"]
         CFG.VLLM_OK = CFG.VENV / f".install-ok-{CFG.VLLM_VERSION}"
         if not CFG.VLLM_OK.exists():
+            # The nightly wheel comes from the index of its commit; uv puts that index before PyPI for vllm.
             pkg = (f'"https://github.com/vllm-project/vllm/releases/download/v{CFG.VLLM_VERSION}/'
                    f'vllm-{CFG.VLLM_VERSION}+cu129-cp38-abi3-manylinux_2_28_x86_64.whl" --torch-backend=cu129'
-                   if driver < 580 else f"vllm=={CFG.VLLM_VERSION} --torch-backend=cu130")
+                   if driver < 580 else
+                   f"'vllm=={CFG.VLLM_VERSION}' --extra-index-url https://wheels.vllm.ai/{CFG.VLLM_COMMIT} "
+                   "--torch-backend=cu132")
             code = Sys.run_live(
                 f"set -e; uv venv --allow-existing {CFG.VENV}; uv pip install --python {CFG.VENV}/bin/python {pkg}; "
                 f"{CFG.VLLM_BIN} download-kernels || echo 'download-kernels skipped'",
@@ -284,6 +329,16 @@ class ServerManager:
             return base
         cfg.write_text(json.dumps(merge(json.loads(orig.read_text(encoding="utf-8")), patch), indent=2), encoding="utf-8")
 
+    @staticmethod
+    def merge_lm_head(model_dir, lora_dir, tag, log=None):
+        """Merge a PEFT LoRA on lm_head into the checkpoint in model_dir (see _MERGE_LM_HEAD); tag is its revision."""
+        script = CFG.WORK / "merge_lm_head.py"
+        script.write_text(_MERGE_LM_HEAD)
+        code = Sys.run_live(f"{CFG.VENV}/bin/python -I {script} '{model_dir}' '{lora_dir}' '{tag}'",
+                            "Merge the LoRA into lm_head", log)
+        if code != 0:
+            raise RuntimeError("Merging the LoRA into lm_head failed. See the log above.")
+
     # ---------- start / stop ----------
 
     def start(self, name, ctx, mtp=True, embed=False, log=None, embed_model=None):
@@ -315,6 +370,10 @@ class ServerManager:
                 files = {"model": self.fetch(p["repo"], p["revision"], log=log, allow=p.get("allow"))}
                 if p.get("config_patch"):
                     self.patch_config(files["model"], p["config_patch"])
+                if p.get("lm_lora"):
+                    repo, rev, folder = p["lm_lora"]
+                    lora = self.fetch(repo, rev, log=log, allow=(f"{folder}/*",)) / folder
+                    self.merge_lm_head(files["model"], lora, rev, log=log)
                 if self.state["mtp"] and p.get("mtp") == "draft":
                     files["draft"] = self.fetch(*p["draft_hf"], log=log)
             else:
@@ -372,7 +431,8 @@ class ServerManager:
                     "factor": 4.0 if ctx > 524288 else 2.0, "original_max_position_embeddings": 262144}
             cmd += ["--hf-overrides", json.dumps({"text_config": {"rope_parameters": rope}})]
         if mtp and p.get("mtp") == "heads":
-            cmd += ["--speculative-config", json.dumps({"method": "mtp", "num_speculative_tokens": 3})]
+            cmd += ["--speculative-config",
+                    json.dumps({"method": "mtp", "num_speculative_tokens": 3, **(p.get("spec_extra") or {})})]
         elif mtp and p.get("mtp") == "draft" and files.get("draft"):
             # gemma4_assistant drafter: vLLM maps it to gemma4_mtp, it reads the target's KV cache.
             cmd += ["--speculative-config", json.dumps({"model": str(files["draft"]), "num_speculative_tokens": 3})]

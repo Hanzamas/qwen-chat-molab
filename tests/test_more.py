@@ -167,36 +167,46 @@ def test_server_failure_diagnosis(nb, tmp_path):
     assert SM.SPEC_ERROR.search("ValueError: speculative config for draft model is invalid")
 
 
-def test_dark_gemistry_vllm_cmd_uses_marlin_and_mtp(nb):
+OBL = "Qwen4 35B-A3B OBLITERATED FP8 + multilingual fix · vLLM"
+RP = "Qwen4 35B-A3B RP-Uncensored Q8_0 + multilingual fix · llama.cpp"
+
+
+def test_only_the_two_qwen4_presets_are_left(nb):
+    assert list(nb["PRESETS"]) == [OBL, RP]
+
+
+def test_vllm_draft_model_goes_into_the_speculative_config(nb):
     SM, P = nb["SERVERS"], nb["PRESETS"]
-    p = P["Dark-Gemistry 31B FP8 (W8A16) · vLLM"]
+    p = dict(P[OBL], mtp="draft", spec_extra=None)
     SM.state["embed"] = False
     cmd = SM._vllm_cmd(p, {"model": "/m", "draft": "/d"}, 262144, True)
-    i = cmd.index("--kernel-config")
-    assert json.loads(cmd[i + 1]) == {"linear_backend_per_quant": {"w8a16_fp8": "marlin"}}
     spec = json.loads(cmd[cmd.index("--speculative-config") + 1])
-    assert spec["model"] == "/d" and spec["num_speculative_tokens"] == 3
-    assert "--tool-call-parser" in cmd and cmd[cmd.index("--tool-call-parser") + 1] == "gemma4"
+    assert spec == {"model": "/d", "num_speculative_tokens": 3}
 
 
-def test_qwen4_fp8_vllm_cmd_trusts_repo_code_and_uses_mtp_heads(nb):
+def test_qwen4_obliterated_vllm_cmd_follows_the_qwen4_recipe(nb):
     SM, P = nb["SERVERS"], nb["PRESETS"]
-    p = P["Qwen4 35B-A3B Uncensored FP8 · vLLM"]
+    p = P[OBL]
     SM.state["embed"] = False
-    cmd = SM._vllm_cmd(p, {"model": "/m"}, 1000000, True)
+    cmd = SM._vllm_cmd(p, {"model": "/m"}, 1048576, True)
+    arg = lambda k: cmd[cmd.index(k) + 1]
     assert "--trust-remote-code" in cmd and "--hf-overrides" not in cmd  # 1M is native: no YaRN
-    assert cmd[cmd.index("--chat-template") + 1].replace("\\", "/") == "/m/tokenizer-compat/chat_template.jinja"
-    assert cmd[cmd.index("--reasoning-parser") + 1] == "qwen3" and cmd[cmd.index("--tool-call-parser") + 1] == "qwen3_coder"
-    assert json.loads(cmd[cmd.index("--speculative-config") + 1]) == {"method": "mtp", "num_speculative_tokens": 3}
-    assert cmd[cmd.index("--kv-cache-dtype") + 1] == "auto"
-    kw = json.loads(cmd[cmd.index("--default-chat-template-kwargs") + 1])
+    assert "--chat-template" not in cmd  # native Qwen4 in vLLM: the repo's own template
+    assert arg("--reasoning-parser") == "qwen4" and arg("--tool-call-parser") == "qwen4"
+    assert json.loads(arg("--speculative-config")) == {"method": "mtp", "num_speculative_tokens": 3,
+                                                       "index_share_for_mtp_iteration": True}
+    assert arg("--kv-cache-dtype") == "nvfp4" and arg("--attention-config.indexer_kv_dtype") == "fp8"
+    assert "--disable-flashinfer-autotune" in cmd and arg("--max-model-len") == "1048576"
+    kw = json.loads(arg("--default-chat-template-kwargs"))
     assert kw["reasoning_effort"] == "xhigh"
     assert nb["thinking_kwargs"](p, "medium")["reasoning_effort"] == "high"  # Qwen4 has no "medium"
+    smp = p["sampling"]
+    assert (smp["temperature"], smp["min_p"], smp["top_k"]) == (0.7, 0.08, 0)  # the card's sampler
 
 
 def test_qwen4_rp_gguf_gets_mtp_head_lora_and_four_slots(nb, monkeypatch):
     SM, P = nb["SERVERS"], nb["PRESETS"]
-    name = "Qwen4 35B-A3B RP-Uncensored Q8_0 + multilingual fix · llama.cpp"
+    name = RP
     p = P[name]
     fetched, launched = [], []
     monkeypatch.setattr(SM, "installed", lambda: True)
@@ -219,9 +229,9 @@ def test_qwen4_rp_gguf_gets_mtp_head_lora_and_four_slots(nb, monkeypatch):
     smp = p["sampling"]
     assert (smp["temperature"], smp["min_p"], smp["top_k"], smp["repetition_penalty"]) == (0.85, 0.05, 0, 1.05)
     assert smp["dry_multiplier"] > 0 and smp["dry_allowed_length"] == 2
-    # the other llama.cpp presets keep one slot, no shared pool, 3 draft tokens
-    dg = P["Dark-Gemistry 31B HB16-Q8_0 · llama.cpp"]
-    other = SM._llama_cmd(dg, {"model": "/m", "draft": "/d"}, 131072, True)
+    # a llama.cpp preset without slots, spec_n or lora keeps one slot, no shared pool, 3 draft tokens
+    plain = {k: v for k, v in p.items() if k not in ("slots", "spec_n", "lora")}
+    other = SM._llama_cmd(plain, {"model": "/m", "draft": "/d"}, 131072, True)
     assert other[other.index("-np") + 1] == "1" and "-kvu" not in other and "--lora" not in other
     assert other[other.index("--spec-draft-n-max") + 1] == "3"
 
@@ -229,30 +239,30 @@ def test_qwen4_rp_gguf_gets_mtp_head_lora_and_four_slots(nb, monkeypatch):
 def test_llama_slots_keep_the_story_in_slot_zero(nb, monkeypatch):
     LLM = nb["LLM"]
     llm = nb["LLM_CLIENT"]
-    monkeypatch.setattr(llm.servers, "preset", lambda: nb["PRESETS"]["Qwen4 35B-A3B RP-Uncensored Q8_0 + multilingual fix · llama.cpp"])
+    monkeypatch.setattr(llm.servers, "preset", lambda: nb["PRESETS"][RP])
     assert llm.slot() == 0  # no lane: the story's
     with llm.lane(LLM.ASKED):
         assert llm.slot() == 1
     with llm.lane(LLM.BACKGROUND):
         assert [llm.slot() for _ in range(4)] in ([2, 3, 2, 3], [3, 2, 3, 2])
-    monkeypatch.setattr(llm.servers, "preset", lambda: nb["PRESETS"]["Dark-Gemistry 31B HB16-Q8_0 · llama.cpp"])
+    monkeypatch.setattr(llm.servers, "preset", lambda: dict(nb["PRESETS"][RP], slots=None))
     with llm.lane(LLM.BACKGROUND):
         assert llm.slot() is None  # one slot: llama.cpp picks
-    monkeypatch.setattr(llm.servers, "preset", lambda: nb["PRESETS"]["Qwen4 35B-A3B Uncensored FP8 · vLLM"])
+    monkeypatch.setattr(llm.servers, "preset", lambda: nb["PRESETS"][OBL])
     assert llm.slot() is None
 
 
-def test_qwen4_download_skips_ggufs_and_config_is_renamed_once(nb, tmp_path, monkeypatch):
+def test_qwen4_download_takes_only_what_vllm_reads_and_marks_it(nb, tmp_path, monkeypatch):
     SM, CFG, Sys, P = nb["ServerManager"], nb["CFG"], nb["Sys"], nb["PRESETS"]
-    p = P["Qwen4 35B-A3B Uncensored FP8 · vLLM"]
+    p = P[OBL]
     import fnmatch
-    files = ["Qwen4-35B-A3B-Q8_0.gguf", "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
-             "mmproj-Qwen4-35B-A3B-BF16.gguf", "mtp-Qwen4-35B-A3B-Q8_0.gguf", "edit.safetensors",
-             "model-00001-of-00033.safetensors", "model.safetensors.index.json", "config.json", "tokenization_qwen4.py",
-             "processing_qwen4.py", "tiktoken.model", "tokenizer-compat/tokenizer.json", "tokenizer_config.json"]
+    files = ["README.md", ".gitattributes", "chat_template.jinja", "config.json", "configuration.json",
+             "encoding_qwen4.py", "model-00001-of-00019.safetensors", "model.safetensors.index.json",
+             "processing_qwen4.py", "tiktoken.model", "tokenization_qwen4.py", "tokenizer-compat/tokenizer.json",
+             "tokenizer-compat/chat_template.jinja", "tokenizer_config.json"]
     got = [f for f in files if any(fnmatch.fnmatch(f, a) for a in p["allow"])]
-    assert not any(f.endswith(".gguf") for f in got) and "edit.safetensors" not in got
-    assert len(got) == 8
+    assert "README.md" not in got and ".gitattributes" not in got
+    assert {"chat_template.jinja", "model-00001-of-00019.safetensors", "tiktoken.model", "encoding_qwen4.py"} <= set(got)
     monkeypatch.setattr(CFG, "MODEL_DIR", tmp_path)
     ran = []
     monkeypatch.setattr(Sys, "run_live", lambda cmd, title, log=None: ran.append(cmd) or 0)
@@ -264,23 +274,48 @@ def test_qwen4_download_skips_ggufs_and_config_is_renamed_once(nb, tmp_path, mon
     assert len(ran) == 1  # marker: not downloaded again
     m.fetch(p["repo"], p["revision"])
     assert len(ran) == 2  # the whole repo is another download
-    (path / "config.json").write_text(json.dumps({
-        "architectures": ["Qwen4MoeForConditionalGeneration"], "model_type": "qwen4_moe",
-        "text_config": {"model_type": "qwen4_moe_text", "hidden_size": 2048},
-        "vision_config": {"model_type": "qwen4_moe_vision", "depth": 27}}))
+    # config_patch (no preset uses it now): every patch starts from the downloaded config
+    (path / "config.json").write_text(json.dumps({"model_type": "qwen4_moe", "text_config": {"model_type": "t", "n": 1}}))
     for _ in range(2):
-        SM.patch_config(path, p["config_patch"])
-        c = json.loads((path / "config.json").read_text())
-        assert c["architectures"] == ["Qwen4ExpForConditionalGeneration"] and c["model_type"] == "qwen4_exp"
-        assert c["text_config"] == {"model_type": "qwen4_exp_text", "hidden_size": 2048}
-        assert c["vision_config"] == {"model_type": "qwen4_exp", "depth": 27}
+        SM.patch_config(path, {"model_type": "x", "text_config": {"model_type": "x_text"}})
+        assert json.loads((path / "config.json").read_text()) == {"model_type": "x", "text_config": {"model_type": "x_text", "n": 1}}
     assert json.loads((path / "config.orig.json").read_text())["model_type"] == "qwen4_moe"
+
+
+def test_qwen4_vllm_start_merges_the_multilingual_fix_into_lm_head(nb, tmp_path, monkeypatch):
+    SM, CFG, Sys, P = nb["SERVERS"], nb["CFG"], nb["Sys"], nb["PRESETS"]
+    fetched, merged, launched = [], [], []
+    monkeypatch.setattr(SM, "installed", lambda: True)
+    monkeypatch.setattr(SM, "fetch", lambda repo, rev, fn=None, log=None, allow=None:
+                        fetched.append((repo, rev, fn, allow)) or tmp_path / repo.replace("/", "__"))
+    monkeypatch.setattr(SM, "merge_lm_head", lambda model, lora, tag, log=None: merged.append((model, lora, tag)))
+    monkeypatch.setattr(SM, "_launch", lambda p, files, ctx, mtp: launched.append(files))
+    monkeypatch.setattr(SM, "_watch", lambda *a: None)
+    monkeypatch.setattr(SM, "stop", lambda keep_embed=False: None)
+    SM.start(OBL, 1048576, mtp=True)
+    lpf = P[RP]["lora"]  # the llama.cpp preset loads the GGUF copy of the same LoRA revision
+    assert fetched[1] == (lpf[0], lpf[2], None, ("peft/*",))
+    model, lora, tag = merged[0]
+    assert model == launched[0]["model"] and lora == tmp_path / lpf[0].replace("/", "__") / "peft"
+    assert tag == lpf[2] == "1ae19f23ff965c646e8b751315ee23dc52221f7a"  # v3.1
+    # the merge itself runs with the vLLM venv's Python (torch); its script is written to the work folder
+    ran = []
+    monkeypatch.setattr(CFG, "WORK", tmp_path)
+    monkeypatch.setattr(Sys, "run_live", lambda cmd, title, log=None: ran.append(cmd) or 0)
+    nb["ServerManager"].merge_lm_head("/m", "/l", "abc")
+    assert ran[0].startswith(f"{CFG.VENV}/bin/python -I ") and ran[0].endswith(" '/m' '/l' 'abc'")
+    script = (tmp_path / "merge_lm_head.py").read_text()
+    assert "lm_head.lora_A.weight" in script and ".lm_head.orig" in script and "os.replace" in script
+    compile(script, "merge_lm_head.py", "exec")
 
 
 def test_vllm_version_follows_the_driver(nb):
     CFG = nb["CFG"]
-    assert CFG.VLLM_VERSIONS == {"cu130": "0.34.0", "cu129": "0.32.0"}
-    assert {ok.name for ok in CFG.VLLM_OKS} == {".install-ok-0.34.0", ".install-ok-0.32.0"}
+    # native Qwen4 is only in nightly builds: the wheel of one pinned main commit (CUDA 13.2); a venv with 0.34.0
+    # from before no longer counts as installed
+    assert CFG.VLLM_VERSIONS == {"cu132": "0.35.0rc1.dev371+gdf69cd933", "cu129": "0.32.0"}
+    assert CFG.VLLM_COMMIT.startswith("df69cd933") and len(CFG.VLLM_COMMIT) == 40
+    assert {ok.name for ok in CFG.VLLM_OKS} == {".install-ok-0.35.0rc1.dev371+gdf69cd933", ".install-ok-0.32.0"}
 
 
 def test_llama_install_skips_github_api_and_checks_sha(nb):
@@ -1057,7 +1092,7 @@ def test_continue_on_an_older_turn_branches(engine, nb, fake):
 def test_message_metadata_and_quant(nb, engine):
     q = nb["quant_of"]
     P = nb["PRESETS"]
-    assert q(P["Dark-Gemistry 31B FP8 (W8A16) · vLLM"]) in ("W8A16", "FP8")
+    assert q(P[OBL]) == "FP8"
     assert q(next(p for n, p in P.items() if "Q8_0" in n)) == "Q8_0"
     chat = engine.new_chat("chat", "meta")
     engine.send(chat, "Halo")

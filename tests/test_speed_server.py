@@ -71,6 +71,7 @@ def srv(nb, tmp_path, monkeypatch):
                 (dest / "config.json").write_text('{"model_type": "x", "text_config": {"model_type": "x_text", "n": 1}}')
         return dest / (filename or "")
     monkeypatch.setattr(SM, "fetch", fetch)
+    monkeypatch.setattr(SM, "merge_lm_head", staticmethod(lambda *a, **kw: None))  # needs the vLLM venv's torch
     launched = []
     real_popen = subprocess.Popen
 
@@ -118,7 +119,7 @@ def test_vllm_command_serves_several_requests_by_priority(nb, srv):
     assert "--scheduling-policy" not in plain and _arg(plain, "--max-num-seqs") == "4"
     assert [x for x in cmd if x not in ("--scheduling-policy", "priority")] == plain
     # llama.cpp keeps its one slot, unless the preset asks for more (test_qwen4_rp_gguf_gets_mtp_head_lora_and_four_slots)
-    lp = next(p for p in P.values() if p["backend"] == "llama" and not p.get("slots"))
+    lp = dict(next(p for p in P.values() if p["backend"] == "llama"), slots=None)
     assert _arg(m._llama_cmd(lp, {"model": "/m"}, 131072, True), "-np") == "1"
 
 
@@ -257,7 +258,7 @@ def test_status_sees_the_crash_first_and_restarts_once(nb, srv):
     assert len(launched) == 2 and len(m.state["restarts"]) == 1
 
 
-def test_no_restart_after_stop_or_a_model_switch(nb, srv):
+def test_no_restart_after_stop_or_a_model_switch(nb, srv, monkeypatch):
     m, launched, health = srv
     name = _vllm(nb)
     m.start(name, 131072, mtp=True)
@@ -268,7 +269,8 @@ def test_no_restart_after_stop_or_a_model_switch(nb, srv):
     assert launched[0].code == -15 and len(launched) == 1 and m.status()["phase"] == "idle"
     m.start(name, 131072, mtp=True)
     assert _wait(lambda: m.state["phase"] == "ready")
-    other = next(n for n, p in nb["PRESETS"].items() if p["backend"] == "vllm" and n != name)
+    other = name + " (copy)"  # a second vLLM preset
+    monkeypatch.setitem(nb["PRESETS"], other, dict(nb["PRESETS"][name], repo="x/other"))
     m.start(other, 131072, mtp=True)  # switching models stops the first one
     assert _wait(lambda: m.state["phase"] == "ready")
     time.sleep(0.3)

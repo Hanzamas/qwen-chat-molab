@@ -20,12 +20,8 @@ backup otomatis tiap beberapa menit kalau ada perubahan), atau pakai tombol **Si
 
 | preset | backend | konteks | catatan |
 |---|---|---|---|
-| Huihui Qwen3.8 27B abliterated FP8 | vLLM | 262K native, YaRN sampai 1M | MTP |
-| Dark-Gemistry 31B FP8 (W8A16) | vLLM | 262K | MTP dengan drafter `google/gemma-4-31B-it-assistant` |
-| Dark-Gemistry 31B BF16 → FP8 saat dimuat | vLLM | 262K | idem, unduh ~65 GB |
-| Dark-Gemistry 31B HB16-Q8_0 / Q6_K | llama.cpp | 262K, 512K eksperimental | drafter GGUF, mmproj Gemma 4 |
-| Qwen3.8 27B heretic-ara Q8_0 | llama.cpp | YaRN sampai 1M | MTP |
-| Qwen3.8 40B Heretic Build2 i1-Q6_K | llama.cpp | YaRN sampai 1M | MTP, hanya mode thinking |
+| Qwen4 35B-A3B OBLITERATED FP8 + multilingual fix | vLLM nightly | 1M native | MTP, KV NVFP4, LoRA LPF v3.1 digabung ke `lm_head` |
+| Qwen4 35B-A3B RP-Uncensored Q8_0 + multilingual fix | llama.cpp | 1M native | head MTP resmi, 4 slot, LoRA LPF v3.1 (`--lora`) |
 
 Semua bobot dikunci ke revisi commit Hugging Face, llama.cpp ke tag rilis, paket Python ke versi tertentu.
 Kalau MTP/drafter membuat server gagal start, server otomatis dijalankan ulang tanpa MTP.
@@ -74,9 +70,9 @@ Rencana lengkap ada di `dev/PLAN.md`.
 
 Semua tes jalan dengan server palsu. Uji pertama di molab:
 
-1. Run all → Install → pilih **Huihui Qwen3.8 27B abliterated FP8 · vLLM**, konteks 512K → Start → kirim satu pesan.
-2. Laci → Model: ganti ke **Dark-Gemistry 31B FP8 (W8A16) · vLLM** → cek apakah MTP tetap nyala (status server) dan
-   gaya bahasanya sama dengan versi GGUF.
-3. Ganti ke **Dark-Gemistry 31B HB16-Q8_0 · llama.cpp** → cek log: apakah drafter assistant diterima `--spec-type draft-mtp`.
+1. Run all → Install (vLLM nightly dari wheel commit `df69cd93`) → pilih **Qwen4 35B-A3B OBLITERATED FP8 + multilingual
+   fix · vLLM**, konteks 1M → Start → cek log: "Merge the LoRA into lm_head" selesai, `GPU KV cache size`, MTP jalan.
+2. Laci → Model: ganti ke **Qwen4 35B-A3B RP-Uncensored Q8_0 + multilingual fix · llama.cpp** → cek log: `--lora`,
+   drafter MTP diterima, VRAM muat untuk 1M × 4 slot.
 4. Studio → susun satu cerita kecil → Mulai RP dengan kartu GM format game → kirim beberapa giliran.
 5. Compact manual di chat yang sudah panjang → cek ringkasan dan "Lihat prompt".

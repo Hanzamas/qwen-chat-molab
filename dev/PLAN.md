@@ -1089,3 +1089,36 @@ Belum pasti (cek di Molab):
   '{"cpu_offload": false}'` (kalau vLLM ini kenal) menaruhnya di VRAM (60 GB bobot + ±21,5 GB KV 1M BF16 masih muat
   di 96 GB). Belum dipasang.
 - Gemma `--kernel-config` (Marlin) di vLLM 0.34: belum dicek.
+
+### Qwen4 saja: OBLITERATED FP8 di vLLM nightly + RP GGUF di llama.cpp (selesai di kode; belum dites di Molab/GPU)
+
+Preset tinggal dua, dua-duanya Qwen4 35B-A3B. Tujuh preset lama dibuang (Huihui Qwen3.8 27B, Dark-Gemistry ×4,
+Qwen3.8 27B heretic-ara, Qwen3.8 40B Build2). Jalur kode Gemma/drafter (`draft_hf`, `family="gemma"`) tetap ada.
+- **Qwen4 35B-A3B OBLITERATED FP8 + multilingual fix · vLLM** (menggantikan miaomiao):
+  `sunkencity/Qwen4-35B-A3B-OBLITERATED-FP8-MTP` @ `df66ce36`. Arah penolakan dibuang dari checkpoint FP8 resmi Qwen
+  (format FP8 dan tabel n-gram sama), 1565 tensor MTP dan menara vision tetap ada; `lm_head` BF16. Unduh cuma
+  `model-*.safetensors`, `*.json`, `*.py`, `*.jinja`, `tiktoken.model` (~60 GB). Sampler kartu: temp 0.7, top_p 0.95,
+  min_p 0.08, top_k 0 (di bawah MTP vLLM membuang min_p dan memakai top_k 64, `LLM.spec_safe`).
+- Flag dari resep vLLM Qwen4 untuk satu RTX PRO 6000 (PR vLLM #72211): `--kv-cache-dtype nvfp4`,
+  `--attention-config.indexer_kv_dtype fp8`, `--disable-flashinfer-autotune`, parser `qwen4`/`qwen4`, MTP
+  `{"method":"mtp","num_speculative_tokens":3,"index_share_for_mtp_iteration":true}` (kunci baru preset: `spec_extra`).
+  Tanpa `--chat-template` dan tanpa `config_patch`: vLLM nightly kenal `Qwen4MoeForConditionalGeneration` sendiri.
+  Tidak dipasang dari resep: `VLLM_USE_RUST_FRONTEND=1` dan `--max-model-len auto` (konteks tetap dari pilihan UI).
+- **vLLM nightly**: driver ≥ 580 → wheel commit main `df69cd93` (2026-12-07, `0.35.0rc1.dev371+gdf69cd933`, 104
+  commit setelah #71659) lewat `uv pip install 'vllm==…' --extra-index-url https://wheels.vllm.ai/<commit>
+  --torch-backend=cu132` (CUDA 13.2, torch 2.14.0+cu132). Driver < 580 tetap 0.32.0 (tidak bisa Qwen4). Venv lama
+  dengan 0.34.0 tidak lagi dianggap terpasang: klik Install lagi.
+- **LPF Multilingual-Fix v3.1** (`1ae19f23`, rank 37, alpha 37): v3.0 menambah perbaikan kata Inggris yang bocor ke
+  18+ bahasa beraksara Latin (termasuk Indonesia dan Jerman), v3.1 menambah Sirilik dan memblokir token glyph U+FFFD.
+  llama.cpp: GGUF-nya lewat `--lora` (nama file sama). vLLM: salinan PEFT (`peft/`) digabung ke `lm_head.weight` saat
+  start (`ServerManager.merge_lm_head`, skrip `_MERGE_LM_HEAD` dengan Python venv vLLM): W = W0 + alpha/r · B@A, per
+  blok baris. W0 disimpan sekali di `.lm_head.orig` (1 GB) dan tiap merge mulai dari situ; penanda `.lm-lora` berisi
+  revisi LoRA, jadi start berikutnya tidak menggabung ulang. Diuji lokal dengan checkpoint palsu (torch CPU): hasil
+  sama persis, tensor FP8 lain dan metadata utuh, ganti revisi tidak menumpuk.
+- **llama.cpp `b13042`** (2026-12-07). Bug #33673 (draft ≥ 2 token crash) masih terbuka, jadi `spec_n=1` tetap.
+
+Cek pertama di Molab:
+- Install nightly jalan (uv mengambil `vllm` dari index commit, torch cu132), `vllm serve` kenal semua flag di atas.
+- Log "Merge the LoRA into lm_head" selesai (RAM ±9 GB sebentar), lalu `GPU KV cache size` di log vLLM (resep: ±6,3 juta
+  token KV NVFP4 di 1M) dan acceptance MTP (resep: ±2,29).
+- RP: apakah pengulangan hilang dengan sampler kartu + DRY. Thinking: bandingkan off / low / xhigh.

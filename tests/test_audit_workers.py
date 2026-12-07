@@ -390,8 +390,8 @@ def test_visit_refuses_a_redirect_to_a_private_address(nb, monkeypatch):
 
 def test_thinking_budget_for_presets_that_always_think(nb, engine, fake, learner):
     P, budget = nb["PRESETS"], nb["thinking_budget"]
-    build2 = next(p for p in P.values() if "off" not in p["thinking"])
     qwen = next(p for p in P.values() if p["family"] == "qwen" and "off" in p["thinking"])
+    build2 = dict(qwen, thinking=("low", "medium", "high", "xhigh"))  # a model that cannot turn thinking off
     assert budget(build2, "off") > 0 and budget(qwen, "off") == 0
     n = len(fake["log"])
     _answer(fake, {"items": []})

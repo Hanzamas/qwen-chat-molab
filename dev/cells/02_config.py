@@ -19,18 +19,20 @@ CFG = SimpleNamespace(
     # priority, so the story goes first. llama.cpp keeps one slot unless the preset sets slots (see _llama_cmd).
     PARALLEL=max(1, int(os.environ.get("QCHAT_PARALLEL", "4"))),
     VENV=Path.home() / "vllm-env",
-    # vLLM per GPU driver: 0.34.0 is on PyPI for CUDA 13 only (driver 580+); older drivers keep 0.32.0, the last
-    # release with a CUDA 12.9 wheel. install() picks one and sets VLLM_VERSION.
-    VLLM_VERSIONS={"cu130": "0.34.0", "cu129": "0.32.0"},
-    VLLM_VERSION="0.34.0",
+    # vLLM per GPU driver. Native Qwen4 (qwen4 parsers, NVFP4 KV cache, MTP index sharing; vLLM PR #71659) is only in
+    # nightly builds so far: driver 580+ gets the wheel of one main commit (CUDA 13.2, torch 2.14.0+cu132). Older drivers
+    # keep 0.32.0, the last release with a CUDA 12.9 wheel, which cannot run Qwen4. install() picks one.
+    VLLM_VERSIONS={"cu132": "0.35.0rc1.dev371+gdf69cd933", "cu129": "0.32.0"},
+    VLLM_VERSION="0.35.0rc1.dev371+gdf69cd933",
+    VLLM_COMMIT="df69cd9332b897b7e0f0e915cda80333cdf1a975",  # the main commit of the nightly wheel (2026-12-07)
     LLAMA_DIR=Path.home() / "llama.cpp",
-    # b13024 (2026-12-06): has the qwen4exp MTP fixes (#33702 eh_proj, #33778 hidden norm, +6 pt draft acceptance).
-    LLAMA_TAG="b13024",
+    # b13042 (2026-12-07). b13024+ has the qwen4exp MTP fixes (#33702 eh_proj, #33778 hidden norm).
+    LLAMA_TAG="b13042",
     LLAMA_ASSETS={
-        "llama-b13024-bin-ubuntu-cuda-13.5-x64.tar.gz":
-            "bcb6c1956abc15b694744899d4e93e710612b306618e8a6003cc7eb2df7a7524",
-        "cudart-llama-b13024-bin-ubuntu-cuda-13.5-x64.tar.gz":
-            "63cd9d0b854cb1567f96db2c84f343be5f97c7c72f32fa1dc18c2a9518b5b7cf",
+        "llama-b13042-bin-ubuntu-cuda-13.5-x64.tar.gz":
+            "60969c115772da09aa88edc213ab5e9f9e5104a97499cbeb88dd5f4ed96b0b5b",
+        "cudart-llama-b13042-bin-ubuntu-cuda-13.5-x64.tar.gz":
+            "550606298acd06586609ff848e48da02188f02c1d581014a8acb133c8cb11ac5",
     },
     MODEL_DIR=Path.home() / "models",
     PIP_PINS={
@@ -58,16 +60,6 @@ CFG.STT_CUBLAS = {"nvidia-cublas-cu12": "12.9.1.4"}
 CFG.STT_MODEL = os.environ.get("QCHAT_STT_MODEL", "small")
 CFG.STT_REVISION = "536b0662742c02347bc0e980a01041f333bce120" if CFG.STT_MODEL == "small" else None
 
-_QWEN_SAMPLING = {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0,
-                  "presence_penalty": 0.0, "frequency_penalty": 0.0, "repetition_penalty": 1.0}
-# Dark-Gemistry card (Nimbz): temp 0.75-1.0, top_k 0, top_p 0.95, min_p 0.05, no repetition penalty or DRY,
-# because they fight the StyleTune "voice" in its lm_head.
-_DG_SAMPLING = {"temperature": 1.0, "top_p": 0.95, "top_k": 0, "min_p": 0.05,
-                "presence_penalty": 0.0, "frequency_penalty": 0.0, "repetition_penalty": 1.0}
-# DavidAU 40B Build2 card: temp 1.0 (0.6-0.7 for tools), top_k 64, top_p 0.95, min_p 0.05, rep pen 1.0.
-_B2_SAMPLING = {"temperature": 1.0, "top_p": 0.95, "top_k": 64, "min_p": 0.05,
-                "presence_penalty": 0.0, "frequency_penalty": 0.0, "repetition_penalty": 1.0}
-
 # master-is-six RP-Uncensored card (SillyTavern settings): temp 0.85, min_p 0.05, top_p 0.95, repetition penalty 1.05.
 # Plus DRY (llama.cpp only; 0.8 / 1.75 / 2 are its usual RP values): it penalises repeating a sequence the story already
 # has, which the plain repetition penalty (single tokens) does not catch.
@@ -75,49 +67,44 @@ _RP_SAMPLING = {"temperature": 0.85, "top_p": 0.95, "top_k": 0, "min_p": 0.05,
                 "presence_penalty": 0.0, "frequency_penalty": 0.0, "repetition_penalty": 1.05,
                 "dry_multiplier": 0.8, "dry_base": 1.75, "dry_allowed_length": 2}
 
-_G4_MMPROJ = ("ggml-org/gemma-4-31B-it-GGUF", "mmproj-gemma-4-31B-it-BF16.gguf",
-              "f39d380138390ea246513ff0f087352f3cfc3a1b")
-_G4_DRAFT_GGUF = ("AtomicChat/gemma-4-31B-it-assistant-GGUF", "gemma-4-31B-it-assistant.Q8_0.gguf",
-                  "53431ae9339f81e3aca3933ee874fcd4e625e6bb")
-_G4_DRAFT_HF = ("google/gemma-4-31B-it-assistant", "627c5ec1458b9086b841a91e0512fd31fd2fbbf1")
-_DG_GGUF = ("ReadyArt/Nimbz_Gemma-4-Dark-Gemistry-31B-GGUF", "c65c964373f131c2f91c424b8d321b7455ca37df")
-
-# Qwen4 35B-A3B uncensored, FP8 safetensors (same layout as Qwen/Qwen4-35B-A3B-FP8: FP8 weights and n-gram table,
-# MTP layer included). The repo also holds GGUFs (~100 GB), so only the safetensors side is downloaded.
-_Q4_REPO = ("miaomiao1233/Qwen4-35B-A3B-Uncensored-Q8-GGUF", "5aa96af7ccbb3d998dd2f3efb68313c82c54dfea")
-_Q4_ALLOW = ("model-*.safetensors", "*.json", "*.py", "tiktoken.model", "tokenizer-compat/*")
-# vLLM from pip has no "qwen4_moe" yet (only Qwen's Docker image). Qwen4 has the layout of Qwen3.8-Flash-Next
-# ("qwen4_exp", vLLM 0.30+): same config keys, other sizes. The downloaded config.json is rewritten to that name;
-# the original stays next to it as config.orig.json.
-_Q4_AS_EXP = {"architectures": ["Qwen4ExpForConditionalGeneration"], "model_type": "qwen4_exp",
-              "text_config": {"model_type": "qwen4_exp_text"}, "vision_config": {"model_type": "qwen4_exp"}}
-# Qwen4Tokenizer and Qwen4VLProcessor are Python files in the repo (same bytes as Qwen's own FP8 repo, pinned above).
-_Q4_COMMON = dict(
-    backend="vllm", family="qwen", repo=_Q4_REPO[0], revision=_Q4_REPO[1], allow=_Q4_ALLOW, config_patch=_Q4_AS_EXP,
-    # Qwen4Tokenizer formats chats in Python (encoding_qwen4.py); vLLM needs a Jinja template, which the repo ships
-    # in tokenizer-compat/ (reasoning_effort, enable_thinking, preserve_thinking, <function=...> tool calls).
-    chat_template="tokenizer-compat/chat_template.jinja",
-    size_gb=60, vllm_args=["--trust-remote-code"], max_ctx=1048576, yarn_max=1048576, yarn_exp=False,
-    reasoning_parser="qwen3", tool_parser="qwen3_coder", sampling=_QWEN_SAMPLING,
-    thinking=("off", "low", "high", "xhigh"), vision=True)
+# sunkencity OBLITERATED card: temp 0.7, min_p 0.08, top_k 0. Under MTP vLLM drops min_p and uses top_k 64 instead
+# (LLM.spec_safe).
+_OBL_SAMPLING = {"temperature": 0.7, "top_p": 0.95, "top_k": 0, "min_p": 0.08,
+                 "presence_penalty": 0.0, "frequency_penalty": 0.0, "repetition_penalty": 1.0}
 
 # Official Qwen4 GGUF side files: the MTP head (drafter) and the vision projector.
 _Q4_GGUF = ("ggml-org/Qwen4-35B-A3B-GGUF", "d41263c4956a3c8eaec6b6f3b7139b0f82fb7f2e")
-# LPFchan Multilingual-Fix v2.0: a rank-29 LoRA on output.weight only (no training, KL 0.0014). It stops Hanzi, English
-# and cross-script tokens leaking into other languages, Indonesian (sea_latin) and German/Dutch (eu_latin) included.
+# LPFchan Multilingual-Fix v3.1: a rank-37 LoRA on the output head only (lm_head / output.weight), no training. It stops
+# Hanzi, English and cross-script tokens leaking into other languages (v3.0: English words in 18+ Latin-script languages,
+# Indonesian and German included; v3.1: Cyrillic, and the U+FFFD glyph tokens blocked). llama.cpp loads the GGUF copy
+# with --lora; for vLLM the PEFT copy (peft/) is merged into lm_head.weight at start (SM.merge_lm_head).
 _Q4_LPF = ("LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA", "qwen4-35b-a3b-multilingual-fix.gguf",
-           "2e357d56a904ee2d6783a4b8cd46f570ec66b23a")
+           "1ae19f23ff965c646e8b751315ee23dc52221f7a")
 
 # family decides the chat template switches: "qwen" reads reasoning_effort, "gemma" reads enable_thinking.
 # mtp: "heads" = MTP layers inside the GGUF/checkpoint, "draft" = separate drafter, None = off.
 # allow: file patterns to download from a vLLM repo (default: the whole repo).
 # config_patch: keys merged into the downloaded config.json (the original kept as config.orig.json).
 # chat_template: a Jinja template file inside the vLLM repo, for --chat-template.
+# vLLM only: lm_lora = (repo, revision, folder) of a PEFT LoRA on lm_head, merged into the checkpoint at start;
+# spec_extra = keys added to --speculative-config.
 # llama.cpp only: lora = (repo, file, revision) of a GGUF LoRA; slots = parallel requests (default 1);
 # spec_n = draft tokens per step (default 3).
 # max_ctx = native context; yarn_max = limit with YaRN; yarn_exp = YaRN without an official recipe.
 PRESETS = {
-    "Qwen4 35B-A3B Uncensored FP8 · vLLM": dict(_Q4_COMMON, mtp="heads"),
+    # sunkencity OBLITERATED: the refusal direction removed from Qwen's official FP8 checkpoint (same FP8 layout and
+    # n-gram table), its 1565 MTP tensors and the vision tower kept. lm_head is BF16, so the LoRA merges into it as is.
+    # Flags from vLLM's Qwen4 recipe for one RTX PRO 6000 (vLLM PR #72211): NVFP4 KV cache (1M context with room for
+    # ~6M tokens), FP8 indexer cache, MTP with the index shared across the draft steps.
+    "Qwen4 35B-A3B OBLITERATED FP8 + multilingual fix · vLLM": dict(
+        backend="vllm", family="qwen", repo="sunkencity/Qwen4-35B-A3B-OBLITERATED-FP8-MTP",
+        revision="df66ce3679832bb5403e40c2d0dd73029269f100",
+        allow=("model-*.safetensors", "*.json", "*.py", "*.jinja", "tiktoken.model"),
+        lm_lora=(_Q4_LPF[0], _Q4_LPF[2], "peft"), size_gb=60, mtp="heads",
+        spec_extra={"index_share_for_mtp_iteration": True}, kv_dtype="nvfp4",
+        vllm_args=["--trust-remote-code", "--disable-flashinfer-autotune", "--attention-config.indexer_kv_dtype", "fp8"],
+        max_ctx=1048576, yarn_max=1048576, yarn_exp=False, reasoning_parser="qwen4", tool_parser="qwen4",
+        sampling=_OBL_SAMPLING, thinking=("off", "low", "high", "xhigh"), vision=True),
     # master-is-six RP-Uncensored: Heretic on layers 4-39 (KL 0.0036) plus an RP / anti-slop fine-tune. Its GGUF has no
     # MTP layer (block_count 41, tensors blk.0-39 only) and no mmproj; its vision tower is the base one, untouched, so
     # the official MTP head and mmproj are loaded beside it.
@@ -131,52 +118,6 @@ PRESETS = {
         spec_n=1, slots=4,
         max_ctx=1048576, yarn_max=1048576, yarn_exp=False, sampling=_RP_SAMPLING,
         thinking=("off", "low", "high", "xhigh"), vision=True),
-    "Huihui Qwen3.8 27B abliterated FP8 · vLLM": dict(
-        backend="vllm", family="qwen", repo="munekazu/Huihui-Qwen3.8-27B-abliterated-FP8",
-        revision="badcb1961b646b3bdf1fc9ebdd9727826a55a48f", size_gb=31, mtp="heads",
-        max_ctx=262144, yarn_max=1000000, yarn_exp=False, reasoning_parser="qwen3", tool_parser="qwen3_coder",
-        sampling=_QWEN_SAMPLING, thinking=("off", "low", "medium", "high", "xhigh"), vision=True),
-    "Dark-Gemistry 31B FP8 (W8A16) · vLLM": dict(
-        backend="vllm", family="gemma", repo="hoborific/Gemma-4-Dark-Gemistry-31B-W8A16-FP8",
-        revision="6fe96dfdda65559562944624cd954ba21caaef3f", size_gb=33, mtp="draft", draft_hf=_G4_DRAFT_HF,
-        # vLLM 0.32.0 picks the Humming kernel first for FP8 W8A16; its JIT compile (NVRTC, humming-kernels 0.1.17)
-        # fails on molab. Marlin ships prebuilt in the vLLM wheel.
-        vllm_args=["--kernel-config", json.dumps({"linear_backend_per_quant": {"w8a16_fp8": "marlin"}})],
-        max_ctx=262144, yarn_max=262144, yarn_exp=False, reasoning_parser="gemma4", tool_parser="gemma4",
-        sampling=_DG_SAMPLING, thinking=("off", "on"), vision=True, kv_dtype="fp8"),
-    "Dark-Gemistry 31B BF16 → FP8 saat dimuat · vLLM": dict(
-        backend="vllm", family="gemma", repo="Nimbz/Gemma-4-Dark-Gemistry-31B",
-        revision="69b04897274140722e326f29c9f31ecbaca637ac", size_gb=65, quantization="fp8", mtp="draft",
-        draft_hf=_G4_DRAFT_HF, max_ctx=262144, yarn_max=262144, yarn_exp=False, reasoning_parser="gemma4",
-        tool_parser="gemma4", sampling=_DG_SAMPLING, thinking=("off", "on"), vision=True, kv_dtype="fp8"),
-    "Dark-Gemistry 31B HB16-Q8_0 · llama.cpp": dict(
-        backend="llama", family="gemma", repo=_DG_GGUF[0], revision=_DG_GGUF[1],
-        file="Gemma-4-Dark-Gemistry-31B-HB16-Q8_0.gguf", size_gb=36.8, mmproj=_G4_MMPROJ, mtp="draft",
-        draft_gguf=_G4_DRAFT_GGUF, max_ctx=262144, yarn_max=524288, yarn_exp=True,
-        sampling=_DG_SAMPLING, thinking=("off", "on"), vision=True),
-    "Dark-Gemistry 31B HB16-Q6_K · llama.cpp": dict(
-        backend="llama", family="gemma", repo=_DG_GGUF[0], revision=_DG_GGUF[1],
-        file="Gemma-4-Dark-Gemistry-31B-HB16-Q6_K.gguf", size_gb=29.7, mmproj=_G4_MMPROJ, mtp="draft",
-        draft_gguf=_G4_DRAFT_GGUF, max_ctx=262144, yarn_max=524288, yarn_exp=True,
-        sampling=_DG_SAMPLING, thinking=("off", "on"), vision=True),
-    "Qwen3.8 27B heretic-ara Q8_0 · llama.cpp": dict(
-        backend="llama", family="qwen", repo="mradermacher/Qwen3.8-27B-heretic-ara-GGUF",
-        revision="f69c978f262c983cb312395d18bbce340260e89f", file="Qwen3.8-27B-heretic-ara.Q8_0.gguf",
-        size_gb=29.0,
-        mmproj=("mradermacher/Qwen3.8-27B-heretic-ara-GGUF", "Qwen3.8-27B-heretic-ara.mmproj-Q8_0.gguf",
-                "f69c978f262c983cb312395d18bbce340260e89f"),
-        mtp="heads", max_ctx=262144, yarn_max=1000000, yarn_exp=False, sampling=_QWEN_SAMPLING,
-        thinking=("off", "low", "medium", "high", "xhigh"), vision=True),
-    "Qwen3.8 40B Heretic Build2 i1-Q6_K · llama.cpp": dict(
-        backend="llama", family="qwen", repo="mradermacher/Qwen3.8-40B-Ultimate-Heretic-Uncensored-Build2-i1-GGUF",
-        revision="590ad69bc75a01d2b909f13c6454edd7d328ea57",
-        file="Qwen3.8-40B-Ultimate-Heretic-Uncensored-Build2.i1-Q6_K.gguf", size_gb=32.4,
-        mmproj=("mradermacher/Qwen3.8-40B-Ultimate-Heretic-Uncensored-Build2-GGUF",
-                "Qwen3.8-40B-Ultimate-Heretic-Uncensored-Build2.mmproj-Q8_0.gguf",
-                "98c92f851d9aef9a9516ce84d841a79c60f56db9"),
-        # Build2 only works with thinking on (DavidAU card), so "off" is not offered.
-        mtp="heads", max_ctx=262144, yarn_max=1000000, yarn_exp=False, sampling=_B2_SAMPLING,
-        thinking=("low", "medium", "high", "xhigh"), vision=True),
 }
 
 _EMB_PREFIX = "Instruct: Given a roleplay or chat query, retrieve relevant memories, lore and facts\nQuery: "
