@@ -168,7 +168,7 @@ def test_server_failure_diagnosis(nb, tmp_path):
 
 
 OBL = "Qwen4 35B-A3B OBLITERATED FP8 + multilingual fix · vLLM"
-RP = "Qwen4 35B-A3B RP-Uncensored Q8_0 + multilingual fix · llama.cpp"
+RP = "Qwen4 35B-A3B StyleTune Q8_0 + multilingual fix · llama.cpp"
 
 
 def test_only_the_two_qwen4_presets_are_left(nb):
@@ -204,7 +204,7 @@ def test_qwen4_obliterated_vllm_cmd_follows_the_qwen4_recipe(nb):
     assert (smp["temperature"], smp["min_p"], smp["top_k"]) == (0.7, 0.08, 0)  # the card's sampler
 
 
-def test_qwen4_rp_gguf_gets_mtp_head_lora_and_four_slots(nb, monkeypatch):
+def test_qwen4_styletune_gguf_uses_its_own_mtp_head_lora_and_four_slots(nb, monkeypatch):
     SM, P = nb["SERVERS"], nb["PRESETS"]
     name = RP
     p = P[name]
@@ -215,25 +215,29 @@ def test_qwen4_rp_gguf_gets_mtp_head_lora_and_four_slots(nb, monkeypatch):
     monkeypatch.setattr(SM, "_watch", lambda *a: None)
     monkeypatch.setattr(SM, "stop", lambda keep_embed=False: None)
     SM.start(name, 1048576, mtp=True)
-    assert fetched == ["Qwen4-35B-A3B-RP-Uncensored-Q8_0.gguf", "mmproj-Qwen4-35B-A3B-Q8_0.gguf",
-                       "qwen4-35b-a3b-multilingual-fix.gguf", "mtp-Qwen4-35B-A3B-Q8_0.gguf"]
+    # the MTP layer is inside the GGUF: no drafter download
+    assert fetched == ["Qwen4-35B-A3B-StyleTune.Q8_0.gguf", "mmproj-Qwen4-35B-A3B-Q8_0.gguf",
+                       "qwen4-35b-a3b-multilingual-fix.gguf"]
     files, ctx, mtp = launched[0]
     cmd = SM._llama_cmd(p, files, ctx, mtp)
     arg = lambda k: cmd[cmd.index(k) + 1]
     assert arg("-np") == "4" and "-kvu" in cmd and "--no-cache-idle-slots" in cmd
     assert arg("-c") == "1048576" and "--rope-scaling" not in cmd
     assert arg("--lora") == "/f/qwen4-35b-a3b-multilingual-fix.gguf" and arg("--mmproj") == "/f/mmproj-Qwen4-35B-A3B-Q8_0.gguf"
-    assert arg("--spec-type") == "draft-mtp" and arg("-md") == "/f/mtp-Qwen4-35B-A3B-Q8_0.gguf"
-    assert arg("--spec-draft-n-max") == "1"
-    # the RP card's sampler, plus DRY against repeated phrases (llama.cpp reads repetition_penalty as an alias)
+    assert arg("--spec-type") == "draft-mtp" and "-md" not in cmd
+    assert arg("--spec-draft-n-max") == "1"  # llama.cpp #33673: 2+ draft tokens crash qwen4exp
+    # the StyleTune card's sampler: no DRY or repetition penalty against the retrained lm_head
     smp = p["sampling"]
-    assert (smp["temperature"], smp["min_p"], smp["top_k"], smp["repetition_penalty"]) == (0.85, 0.05, 0, 1.05)
-    assert smp["dry_multiplier"] > 0 and smp["dry_allowed_length"] == 2
-    # a llama.cpp preset without slots, spec_n or lora keeps one slot, no shared pool, 3 draft tokens
+    assert (smp["temperature"], smp["min_p"], smp["presence_penalty"], smp["repetition_penalty"]) == (1.0, 0.10, 0.25, 1.0)
+    assert "dry_multiplier" not in smp
+    # a llama.cpp preset without slots, spec_n or lora keeps one slot, no shared pool, 2 draft tokens from its heads,
+    # 3 from a drafter
     plain = {k: v for k, v in p.items() if k not in ("slots", "spec_n", "lora")}
-    other = SM._llama_cmd(plain, {"model": "/m", "draft": "/d"}, 131072, True)
+    other = SM._llama_cmd(plain, {"model": "/m"}, 131072, True)
     assert other[other.index("-np") + 1] == "1" and "-kvu" not in other and "--lora" not in other
-    assert other[other.index("--spec-draft-n-max") + 1] == "3"
+    assert other[other.index("--spec-draft-n-max") + 1] == "2"
+    drafted = SM._llama_cmd(dict(plain, mtp="draft"), {"model": "/m", "draft": "/d"}, 131072, True)
+    assert drafted[drafted.index("--spec-draft-n-max") + 1] == "3"
 
 
 def test_llama_slots_keep_the_story_in_slot_zero(nb, monkeypatch):
@@ -245,6 +249,11 @@ def test_llama_slots_keep_the_story_in_slot_zero(nb, monkeypatch):
         assert llm.slot() == 1
     with llm.lane(LLM.BACKGROUND):
         assert [llm.slot() for _ in range(4)] in ([2, 3, 2, 3], [3, 2, 3, 2])
+        # a side task that resends the story's history shares slot 0's cache instead of a second copy in the pool
+        long = [{"role": "system", "content": "x" * 3 * LLM.SLOT0_FROM}, {"role": "user", "content": "check"}]
+        assert llm.slot(long) == 0 and llm.slot([{"role": "user", "content": "short"}]) in (2, 3)
+    with llm.lane(LLM.ASKED):
+        assert llm.slot(long) == 0
     monkeypatch.setattr(llm.servers, "preset", lambda: dict(nb["PRESETS"][RP], slots=None))
     with llm.lane(LLM.BACKGROUND):
         assert llm.slot() is None  # one slot: llama.cpp picks

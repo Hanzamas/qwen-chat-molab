@@ -146,17 +146,23 @@ class LLM:
         p = self.servers.preset() or {}
         return p.get("backend") == "vllm" and bool(self.servers.state.get("priority"))
 
-    def slot(self):
+    SLOT0_FROM = 8192
+
+    def slot(self, messages=None):
         """llama.cpp started with several slots: the slot the current thread's request goes to (id_slot). The story
         lane keeps slot 0, so the story's cached prompt is never replaced by unrelated work (its other requests share
         the history and only redo the tail); what the reader asked for gets slot 1, background work the others in turn.
-        A busy slot makes the request wait for it. None: the server picks (vLLM, or llama.cpp with one slot)."""
+        A busy slot makes the request wait for it. None: the server picks (vLLM, or llama.cpp with one slot).
+        A long request (messages of SLOT0_FROM tokens or more) goes to slot 0 whatever its lane: side tasks resend the
+        story's whole history (Prompt.side), and in another slot that history would be read again and held a second
+        time in the one KV pool all slots share (-kvu). Three such copies next to the story's filled a 1M pool while the
+        story itself was at 25%. In slot 0 they reuse the story's cache and only add their instruction."""
         p = self.servers.preset() or {}
         n = int(p.get("slots") or 1)
         if p.get("backend") != "llama" or n < 2:
             return None
         lane = self.priority()
-        if lane == self.STORY:
+        if lane == self.STORY or (messages and self.estimate(messages) >= self.SLOT0_FROM):
             return 0
         if lane == self.ASKED or n == 2:
             return 1
@@ -240,7 +246,7 @@ class LLM:
         LLM.spec_safe(body, cur, self.servers.state.get("mtp"))
         if self.scheduled():
             body["priority"] = self.priority()
-        if (slot := self.slot()) is not None:
+        if (slot := self.slot(messages)) is not None:
             body["id_slot"] = slot
         req = urllib.request.Request(cur["base_url"] + "/chat/completions", data=json.dumps(body).encode(), headers=self._hdr())
         acc = {"content": "", "reasoning": "", "calls": {}, "usage": None, "finish": None, "t_think": None, "t_answer": None}

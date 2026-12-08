@@ -1122,3 +1122,23 @@ Cek pertama di Molab:
 - Log "Merge the LoRA into lm_head" selesai (RAM ±9 GB sebentar), lalu `GPU KV cache size` di log vLLM (resep: ±6,3 juta
   token KV NVFP4 di 1M) dan acceptance MTP (resep: ±2,29).
 - RP: apakah pengulangan hilang dengan sampler kartu + DRY. Thinking: bandingkan off / low / xhigh.
+
+### llama.cpp 4 slot: tugas samping panjang ke slot 0; preset RP diganti Gryphe StyleTune (belum dites di Molab/GPU)
+
+- Bug di Molab: bar konteks 25% dari 1M, kirim pesan → konteks penuh; Compact jalan lama dan tidak selesai; auto-compact
+  baru jalan dekat batas. Sebab: tugas samping (cek state/fakta, simpan memory dan ringkasan compaction) mengirim ulang
+  seluruh history cerita (`Prompt.side`). Di vLLM prefix itu dipakai bersama; di llama.cpp tiap slot (1–3) membaca
+  ulang history itu dan menyimpan salinannya sendiri di kolam KV yang dibagi (`-kvu`). Cerita 25% + 3 salinan = penuh.
+  Compaction yang gagal menunggu 15 menit sebelum dicoba lagi, jadi cerita jalan terus sampai mentok.
+- Perbaikan: `LLM.slot(messages)` mengirim request ≥ `SLOT0_FROM` (8192 token, perkiraan) ke slot 0, lane apa pun.
+  Di sana ia memakai cache cerita dan cuma menambah instruksinya. Request pendek (terjemahan, kuis) tetap di slot 1–3.
+  Harganya: tugas samping panjang menunggu balasan cerita selesai.
+- Preset RP: master-is-six diganti **Qwen4 35B-A3B StyleTune Q8_0 + multilingual fix · llama.cpp**
+  (`mradermacher/Qwen4-35B-A3B-StyleTune-GGUF` @ `a8964322`, satu file 60,3 GB). Gryphe melatih ulang `lm_head` saja
+  di atas OpenUncensored (refusal 2/100) dengan data narasi: klise −35% (thinking nyala) / −58% (thinking mati).
+  GGUF-nya menyimpan lapisan MTP (`blk.40.nextn`), yang dibaca qwen4exp llama.cpp dari model itu sendiri: tanpa drafter
+  terpisah, draft lewat `lm_head` StyleTune juga. `spec_n=1` tetap (#33673); cabang `mtp="heads"` sekarang membaca
+  `spec_n` (default 2). mmproj resmi ggml-org. Sampler kartu: temp 1.0, min_p 0.10, presence 0.25, tanpa DRY/rep pen.
+- LPF dibuat terhadap `lm_head` asli Qwen; di atas `lm_head` StyleTune belum diukur.
+- Kemungkinan sebab VRAM 62 GB tadi (belum dicek di log): menurut kartu GGUF ggml-org, llama.cpp memuat tabel n-gram PLE
+  (±20 GB) secara lazy dari disk (`--lazy-mode auto`, default), jadi tabel itu tidak ikut di VRAM.

@@ -60,19 +60,17 @@ CFG.STT_CUBLAS = {"nvidia-cublas-cu12": "12.9.1.4"}
 CFG.STT_MODEL = os.environ.get("QCHAT_STT_MODEL", "small")
 CFG.STT_REVISION = "536b0662742c02347bc0e980a01041f333bce120" if CFG.STT_MODEL == "small" else None
 
-# master-is-six RP-Uncensored card (SillyTavern settings): temp 0.85, min_p 0.05, top_p 0.95, repetition penalty 1.05.
-# Plus DRY (llama.cpp only; 0.8 / 1.75 / 2 are its usual RP values): it penalises repeating a sequence the story already
-# has, which the plain repetition penalty (single tokens) does not catch.
-_RP_SAMPLING = {"temperature": 0.85, "top_p": 0.95, "top_k": 0, "min_p": 0.05,
-                "presence_penalty": 0.0, "frequency_penalty": 0.0, "repetition_penalty": 1.05,
-                "dry_multiplier": 0.8, "dry_base": 1.75, "dry_allowed_length": 2}
+# Gryphe StyleTune card: temp 1.0, min_p 0.10, presence penalty 0.25, nothing else. No DRY or repetition penalty: the
+# style lives in the retrained lm_head, and those samplers push against it.
+_ST_SAMPLING = {"temperature": 1.0, "top_p": 1.0, "top_k": 0, "min_p": 0.10,
+                "presence_penalty": 0.25, "frequency_penalty": 0.0, "repetition_penalty": 1.0}
 
 # sunkencity OBLITERATED card: temp 0.7, min_p 0.08, top_k 0. Under MTP vLLM drops min_p and uses top_k 64 instead
 # (LLM.spec_safe).
 _OBL_SAMPLING = {"temperature": 0.7, "top_p": 0.95, "top_k": 0, "min_p": 0.08,
                  "presence_penalty": 0.0, "frequency_penalty": 0.0, "repetition_penalty": 1.0}
 
-# Official Qwen4 GGUF side files: the MTP head (drafter) and the vision projector.
+# Official Qwen4 GGUF side files: the vision projector (and an MTP head sidecar, for GGUFs without their own).
 _Q4_GGUF = ("ggml-org/Qwen4-35B-A3B-GGUF", "d41263c4956a3c8eaec6b6f3b7139b0f82fb7f2e")
 # LPFchan Multilingual-Fix v3.1: a rank-37 LoRA on the output head only (lm_head / output.weight), no training. It stops
 # Hanzi, English and cross-script tokens leaking into other languages (v3.0: English words in 18+ Latin-script languages,
@@ -89,7 +87,7 @@ _Q4_LPF = ("LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA", "qwen4-35b-a3b-multili
 # vLLM only: lm_lora = (repo, revision, folder) of a PEFT LoRA on lm_head, merged into the checkpoint at start;
 # spec_extra = keys added to --speculative-config.
 # llama.cpp only: lora = (repo, file, revision) of a GGUF LoRA; slots = parallel requests (default 1);
-# spec_n = draft tokens per step (default 3).
+# spec_n = draft tokens per step (default 3 with a drafter, 2 with the model's own MTP heads).
 # max_ctx = native context; yarn_max = limit with YaRN; yarn_exp = YaRN without an official recipe.
 PRESETS = {
     # sunkencity OBLITERATED: the refusal direction removed from Qwen's official FP8 checkpoint (same FP8 layout and
@@ -105,18 +103,21 @@ PRESETS = {
         vllm_args=["--trust-remote-code", "--disable-flashinfer-autotune", "--attention-config.indexer_kv_dtype", "fp8"],
         max_ctx=1048576, yarn_max=1048576, yarn_exp=False, reasoning_parser="qwen4", tool_parser="qwen4",
         sampling=_OBL_SAMPLING, thinking=("off", "low", "high", "xhigh"), vision=True),
-    # master-is-six RP-Uncensored: Heretic on layers 4-39 (KL 0.0036) plus an RP / anti-slop fine-tune. Its GGUF has no
-    # MTP layer (block_count 41, tensors blk.0-39 only) and no mmproj; its vision tower is the base one, untouched, so
-    # the official MTP head and mmproj are loaded beside it.
-    "Qwen4 35B-A3B RP-Uncensored Q8_0 + multilingual fix · llama.cpp": dict(
-        backend="llama", family="qwen", repo="master-is-six/Qwen4-35B-A3B-RP-Uncensored-GGUF",
-        revision="8f54e39dabdd321e01593c146213aa7499554dbf", file="Qwen4-35B-A3B-RP-Uncensored-Q8_0.gguf",
-        size_gb=62, mmproj=(_Q4_GGUF[0], "mmproj-Qwen4-35B-A3B-Q8_0.gguf", _Q4_GGUF[1]), lora=_Q4_LPF,
-        mtp="draft", draft_gguf=(_Q4_GGUF[0], "mtp-Qwen4-35B-A3B-Q8_0.gguf", _Q4_GGUF[1]),
+    # Gryphe StyleTune: OpenUncensored's abliteration (2/100 refusals, MMLU 71.3%) with only lm_head retrained on
+    # narrative data: 35% fewer cliches with thinking on, 58% with thinking off (card, 200 RP prompts). Everything else
+    # is OpenUncensored's. mradermacher's static Q8_0 keeps the MTP layer (blk.40 nextn), which llama.cpp's qwen4exp
+    # reads from the model itself; drafts then go through this lm_head too. The vision tower is the base one, so the
+    # official mmproj fits. The LPF LoRA was made against Qwen's lm_head; on this one it should still mostly hold back
+    # leaked tokens, but nobody has measured that yet.
+    "Qwen4 35B-A3B StyleTune Q8_0 + multilingual fix · llama.cpp": dict(
+        backend="llama", family="qwen", repo="mradermacher/Qwen4-35B-A3B-StyleTune-GGUF",
+        revision="a89643225e47a77d13295aa3eb3ef0e1728c0cc3", file="Qwen4-35B-A3B-StyleTune.Q8_0.gguf",
+        size_gb=60.3, mmproj=(_Q4_GGUF[0], "mmproj-Qwen4-35B-A3B-Q8_0.gguf", _Q4_GGUF[1]), lora=_Q4_LPF,
+        mtp="heads",
         # qwen4exp MTP with 2+ draft tokens can hit a CUDA illegal memory access mid-reply (llama.cpp #33673);
         # 1 draft token ran clean there, at 87% acceptance.
         spec_n=1, slots=4,
-        max_ctx=1048576, yarn_max=1048576, yarn_exp=False, sampling=_RP_SAMPLING,
+        max_ctx=1048576, yarn_max=1048576, yarn_exp=False, sampling=_ST_SAMPLING,
         thinking=("off", "low", "high", "xhigh"), vision=True),
 }
 

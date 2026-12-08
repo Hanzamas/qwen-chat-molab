@@ -458,7 +458,7 @@ class ServerManager:
         if ctx > p["max_ctx"]:
             cmd += ["--rope-scaling", "yarn", "--rope-scale", "4" if ctx > 524288 else "2", "--yarn-orig-ctx", "262144"]
         if mtp and p.get("mtp") == "heads":
-            cmd += ["--spec-type", "draft-mtp", "--spec-draft-n-max", "2", "-ctkd", "q8_0", "-ctvd", "q8_0"]
+            cmd += ["--spec-type", "draft-mtp", "--spec-draft-n-max", str(p.get("spec_n", 2)), "-ctkd", "q8_0", "-ctvd", "q8_0"]
         elif mtp and p.get("mtp") == "draft" and files.get("draft"):
             cmd += ["--spec-type", "draft-mtp", "-md", str(files["draft"]), "-ngld", "all",
                     "--spec-draft-n-max", str(p.get("spec_n", 3)), "-ctkd", "q8_0", "-ctvd", "q8_0"]

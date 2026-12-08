@@ -21,7 +21,7 @@ backup otomatis tiap beberapa menit kalau ada perubahan), atau pakai tombol **Si
 | preset | backend | konteks | catatan |
 |---|---|---|---|
 | Qwen4 35B-A3B OBLITERATED FP8 + multilingual fix | vLLM nightly | 1M native | MTP, KV NVFP4, LoRA LPF v3.1 digabung ke `lm_head` |
-| Qwen4 35B-A3B RP-Uncensored Q8_0 + multilingual fix | llama.cpp | 1M native | head MTP resmi, 4 slot, LoRA LPF v3.1 (`--lora`) |
+| Qwen4 35B-A3B StyleTune Q8_0 + multilingual fix | llama.cpp | 1M native | MTP dari GGUF-nya sendiri, 4 slot, LoRA LPF v3.1 (`--lora`) |
 
 Semua bobot dikunci ke revisi commit Hugging Face, llama.cpp ke tag rilis, paket Python ke versi tertentu.
 Kalau MTP/drafter membuat server gagal start, server otomatis dijalankan ulang tanpa MTP.
@@ -72,7 +72,7 @@ Semua tes jalan dengan server palsu. Uji pertama di molab:
 
 1. Run all → Install (vLLM nightly dari wheel commit `df69cd93`) → pilih **Qwen4 35B-A3B OBLITERATED FP8 + multilingual
    fix · vLLM**, konteks 1M → Start → cek log: "Merge the LoRA into lm_head" selesai, `GPU KV cache size`, MTP jalan.
-2. Laci → Model: ganti ke **Qwen4 35B-A3B RP-Uncensored Q8_0 + multilingual fix · llama.cpp** → cek log: `--lora`,
-   drafter MTP diterima, VRAM muat untuk 1M × 4 slot.
+2. Laci → Model: ganti ke **Qwen4 35B-A3B StyleTune Q8_0 + multilingual fix · llama.cpp** → cek log: `--lora`,
+   MTP dari GGUF-nya diterima, VRAM muat untuk 1M × 4 slot.
 4. Studio → susun satu cerita kecil → Mulai RP dengan kartu GM format game → kirim beberapa giliran.
 5. Compact manual di chat yang sudah panjang → cek ringkasan dan "Lihat prompt".
