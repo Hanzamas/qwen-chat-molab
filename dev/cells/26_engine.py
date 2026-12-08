@@ -35,7 +35,8 @@ recorded yet in this turn:
   each other (tell);
 - new promises, appointments, debts, or mysteries (thread_open), and threads that are resolved (thread_close);
 - moods, plans, or activities of characters that have changed or settled compared with the recorded status (status_update);
-- changes in how characters feel about each other or about the player because of events in the narration (relationship).
+- changes in how characters feel about each other or about the player because of events in the narration (relationship;
+  with kind when the bond itself starts or turns, e.g. they become friends, rivals, lovers).
 Use only the tools named above.
 Already recorded in this turn:
 {done}
@@ -104,11 +105,32 @@ CHARACTER_GUARD = """Character guard. Check the reply for these, and ONLY clear 
 - acts_for_player: the narration decides the player character's words, thoughts, feelings or actions (beyond what the
   player wrote in their message). Describing the result of the player's stated action is fine.
 - language: the narration is not in the narration language, or a character speaks a language they would not use.
-- knowledge: a character reacts to something they could not know in the scene.
-severity: high = a character is plainly someone else, or the reply plays the player's part; mid = a clear slip; low =
-minor drift. Quote the words that show it in evidence. Answer ONLY JSON:
+- knowledge: a character says, hints at or acts on something they could not know: anything on their "does NOT know"
+  list below (unless the reply shows them learning it right there), or what happened where they were not.
+severity: high = a character is plainly someone else, the reply plays the player's part, or a character reveals or uses
+a secret they do not know; mid = a clear slip; low = minor drift. Quote the words that show it in evidence. Answer ONLY JSON:
 {"issues": [{"kind": "voice|acts_for_player|language|knowledge", "who": "name", "text": "what is wrong",
 "evidence": "quoted words", "fix": "what to do from now on", "severity": "low|mid|high"}]}"""
+
+SOURCE_CHECK = """Source check. This story keeps what is true in several places: the current state (where people are,
+their condition, what they carry, how they feel about each other: the newest record), the story book, long-term
+memories, and the cards (how the story started); the recent turns show what happened last. Compare them and list ONLY
+clear contradictions (one source says X, another says not-X), never gaps or things one source simply leaves out.
+When they disagree, this holds: the recent turns and the current state over the story book, the story book over
+memories, memories over the cards. Answer ONLY JSON:
+{"conflicts": [{"who": "name or empty", "text": "what says what (name both sources)", "holds": "state|story book|memory|card|recent turns",
+"fix": "what is true now", "severity": "low|mid|high"}]}
+severity: high = the next reply would likely go wrong (a dead or absent person, a wrong place, a lost item); mid = a
+clear clash; low = a detail."""
+
+CORRECTION = """The player (the author of this story) corrects the story's record, outside the story:
+"{text}"
+Make the record match it, with the tools, and nothing else: status_update (location, condition, items, outfit, mood,
+plans), knowledge_add or tell (who knows what), relationship, thread_open or thread_close, canon_set (the story book),
+memory_update or memory_forget (a memory that says otherwise), world_advance only when the correction is about time.
+The current record:
+{now}
+Do not write narration. When the record matches, answer "done"."""
 
 GM_BRIEF = """You plan the next reply for the narrator (the examiner and navigator of a game master). Read the player's
 message at the end and the scene. Answer ONLY JSON, short, in English:
@@ -372,8 +394,9 @@ class Engine(EngineView):
         path = self.store.path(chat_id)
         ids = [m["id"] for m in path]
         st = self.world.state(chat_id, ids)
+        keep = {k: v for k, v in old["settings"].items() if k not in ("source_turn", "bench")}  # its own counters, fresh
         new = self.new_chat(old["kind"], f"{old['title']} (continued)", old.get("story_id"),
-                            {**old["settings"], "continued_from": chat_id, "continued_head": old["head_id"]})
+                            {**keep, "continued_from": chat_id, "continued_head": old["head_id"]})
         for s in self.prompt.summaries_on_path(chat_id, ids):
             self.store.x("INSERT INTO summaries (chat_id, node_id, from_id, level, text, core, created) VALUES (?, 0, 0, ?, ?, ?, ?)",
                          (new, s["level"], s["text"], s["core"], time.time()))
@@ -388,8 +411,9 @@ class Engine(EngineView):
         root = self.store.add_message(new, None, "assistant", f"(Continued from the chat \"{old['title']}\".)",
                                       meta={"carry_over": True})
         self.store.x("UPDATE summaries SET node_id = ?, from_id = ? WHERE chat_id = ? AND node_id = 0", (root, root, new))
-        self.store.add_message(new, root, "assistant", intro, meta={"carry_over": True})
+        last = self.store.add_message(new, root, "assistant", intro, meta={"carry_over": True})
         self._carry_state(chat_id, new, root, set(ids), old.get("story_id"))
+        NOTES.carry(chat_id, path, new, last)  # what the checkers asked of the next turns still holds there
         self.world.add_event(new, None, "world", "time", st["time"].strftime("%Y-%m-%d %H:%M"), "set", "lanjutan")
         for s in st["stats"]:
             self.world.add_event(new, None, "player", s["key"], s["value"], "set", "lanjutan")
@@ -423,9 +447,9 @@ class Engine(EngineView):
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (t["story_id"], new_id, root, t["kind"], t["title"], t["text"], t["who"],
                                                           t["due"], t["opened_at"], t["created"]))
         for (a, b), v in RELATIONS.scores(old_id).items():
-            if v["score"]:
-                s.x("INSERT INTO relations_log (chat_id, message_id, a, b, delta, reason, world_time, created) "
-                    "VALUES (?, ?, ?, ?, ?, ?, '', ?)", (new_id, root, a, b, v["score"], v["last"], now))
+            if v["score"] or v.get("kind"):
+                s.x("INSERT INTO relations_log (chat_id, message_id, a, b, delta, reason, world_time, created, kind) "
+                    "VALUES (?, ?, ?, ?, ?, ?, '', ?, ?)", (new_id, root, a, b, v["score"], v["last"], now, v.get("kind") or ""))
         ctx = {"visible": vis, "chat_id": old_id, "story_id": story_id}
         rows = s.q("SELECT * FROM memories WHERE kind != 'summary_core' AND ((scope = 'story' AND story_id = ?) "
                    "OR (scope = 'chat' AND chat_id = ?))", (story_id or -1, old_id))
@@ -490,7 +514,155 @@ class Engine(EngineView):
             self.run(self._studio_change, chat_id, arg)
         elif cmd in ("cek", "check") and head:
             self.run(self._fact_check, chat_id, head, True)
+        elif cmd in ("koreksi", "fix", "correct"):
+            if not arg:
+                self.emit("toast", {"text": "Write what is true after /koreksi, e.g. /koreksi Lotte still has the key.",
+                                    "kind": "warn"})
+            elif (self.store.chat(chat_id) or {}).get("kind") not in ("rp", "group"):
+                self.emit("toast", {"text": "Corrections are for story chats.", "kind": "warn"})
+            else:
+                self.run(self._correct_world, chat_id, arg)
         return chat_id
+
+    @traced("player_fix")
+    def _correct_world(self, chat_id, text):
+        """/koreksi: the player says what is true. It holds on this branch from the last turn on: a note every narrator
+        turn reads for a while (high, ttl 8) and a memory recall finds later, both on the turn's player message (so a
+        reroll of the wrong reply still reads them), and the record (status, who knows what, threads, story book,
+        memories) brought in line on the reply by a small tool request (after the reply's own changes, so it wins
+        there; a reroll drops it with the reply and the note tells the new one). Returns what was recorded."""
+        c = self.prompt.ctx(chat_id)
+        path = self.store.path(chat_id)
+        anchor = next((m["id"] for m in reversed(path) if m["role"] == "assistant"), None)
+        if not anchor:
+            self.emit("toast", {"text": "There is no reply to correct yet.", "kind": "warn"})
+            return []
+        text = " ".join(str(text).split())[:600]
+        turn = (self._turn_user(chat_id, anchor) or {}).get("id") or anchor  # the opening reply has no player message
+        hits = self.mem.search(text, self.mem.ctx_of(chat_id), limit=6)  # before saving: the correction is no clash
+        NOTES.add(chat_id, turn, "user", "correction", f"The player corrected the story: {text}", "high", "", "",
+                  "This is true now; the story follows it.", ttl=8)
+        self.mem.save(f"Player's correction: {text}", "chat", self.mem.ctx_of(chat_id), message_id=turn, importance=0.9)
+        ids = [m["id"] for m in self.store.path(chat_id, head=anchor)]
+        st = self.world.state(chat_id, ids)
+        now = [f"Time {st['time_text']}"]
+        if st["status"]:
+            now.append("Status: " + json.dumps(st["status"], ensure_ascii=False)[:3000])
+        rel = [f"{a} -> {b}: {Relations.word(v['score'])}{' [' + v['kind'] + ']' if v.get('kind') else ''}"
+               for (a, b), v in RELATIONS.scores(chat_id).items()]
+        if rel:
+            now.append("Relationships: " + "; ".join(rel[:20]))
+        threads = THREADS.list(chat_id, now=st["time"])
+        if threads:
+            now.append("Open threads:\n" + "\n".join(THREADS.line(r) for r in threads[:12]))
+        if hits:
+            now.append("Memories that may disagree:\n" + "\n".join(f"- (#{r['id']}) {r['text'][:300]}" for r in hits))
+        names = {"world_advance", "status_update", "knowledge_add", "tell", "thread_open", "thread_close", "relationship",
+                 "canon_set", "memory_update", "memory_forget"}
+        msgs = self.prompt.side(chat_id, CORRECTION.format(text=text, now="\n".join(now)),
+                                path=self.store.path(chat_id, head=anchor))
+        tools, kw, recorded = self.tools.specs(c), self.prompt.side_kwargs(c), []
+        self.emit("live", {"active": True, "content": "", "phase": "Correcting the record…", "reasoning": "", "tools": [],
+                           "chat_id": chat_id})
+        try:
+            for _ in range(3):
+                acc = self.llm.chat(msgs, tools=tools, kwargs=kw, sampling={"temperature": 0.2},
+                                    max_tokens=3000 + self.prompt.think_budget(c, kw), stop=self.stop)
+                got = [v for _, v in sorted(acc["calls"].items())]
+                if not got and acc["finish"] == "length" and kw.get("enable_thinking", True):
+                    kw = self.prompt.side_kwargs(c, retry=True)
+                    continue
+                if not got or self.stop.is_set() or acc["finish"] == "stopped":
+                    break
+                msgs.append({"role": "assistant", "content": acc["content"], "tool_calls": [
+                    {"id": cl["id"] or f"k{i}", "type": "function", "function": {"name": cl["name"], "arguments": cl["arguments"] or "{}"}}
+                    for i, cl in enumerate(got)]})
+                for i, cl in enumerate(got):
+                    res, failed, _ = self.tools.call(chat_id, anchor, cl["name"], cl["arguments"], allowed=names)
+                    msgs.append({"role": "tool", "tool_call_id": cl["id"] or f"k{i}", "content": res})
+                    if not failed:
+                        recorded.append(f"{cl['name']}: {(cl['arguments'] or '')[:200]}")
+        finally:
+            self.emit("live", {})
+        self.store.side_log("correction", {"text": text, "recorded": recorded,
+                                           "transcript": [x for x in msgs if x["role"] in ("assistant", "tool")]}, chat_id, anchor)
+        self.emit("history", chat_id)
+        self.emit("toast", {"text": f"Correction saved ({len(recorded)} record change(s)). The next turns follow it."})
+        return recorded
+
+    SOURCE_EVERY = 10  # player turns between two source checks of a chat (idle time only)
+
+    @traced("sources")
+    def _source_check(self, chat_id, announce=False, stop=None):
+        """The archivist compares the story's sources of truth (current state, story book, memories, cards, recent
+        turns) and puts the clashes on the board as source_conflict notes, each saying which source holds (the order
+        the narrator is told too). Runs in idle time every SOURCE_EVERY player turns, or now from the board (announce:
+        a toast with the result). Returns the conflicts."""
+        stop = stop or (self.stop if announce else self.bg_cancel)
+        c = self.prompt.ctx(chat_id)
+        if c["kind"] not in ("rp", "group"):
+            return []
+        path = self.store.path(chat_id)
+        last = next((m for m in reversed(path) if m["role"] == "assistant" and (m["content"] or "").strip()
+                     and not m.get("ooc")), None)
+        if not last:
+            return []
+        ids = [m["id"] for m in path]
+        st = self.world.state(chat_id, ids)
+        data = [f"Current state (time {st['time_text']}): " + json.dumps(st["status"], ensure_ascii=False)[:4000]]
+        rel = [f"{a} -> {b}: {Relations.word(v['score'])}{' [' + v['kind'] + ']' if v.get('kind') else ''}"
+               for (a, b), v in RELATIONS.scores(chat_id).items()]
+        if rel:
+            data.append("Relationships now: " + "; ".join(rel[:20]))
+        sid = (c["story"] or {}).get("id")
+        if sid:
+            canon = self.stories.canon(sid, set(ids), chat_id)
+            if canon:
+                data.append("Story book:\n" + "\n".join(f"- {k}: {str(v)[:500]}" for k, v in list(canon.items())[:20]))
+        mems = self.mem.search(last["content"][-2000:], self.mem.ctx_of(chat_id), limit=12, kinds=("fact",))
+        if mems:
+            data.append("Memories:\n" + "\n".join(f"- (#{r['id']}) {r['text'][:300]}" for r in mems))
+        msgs = self.prompt.audit_msgs(chat_id, SOURCE_CHECK, path, reply=last["content"], data="\n\n".join(data),
+                                      label="The scene now (the last reply)")
+        got, acc = None, None
+        for attempt in range(2):
+            kw = self.prompt.side_kwargs(c, retry=attempt > 0)
+            acc = self.llm.complete(msgs, kwargs=kw, sampling={"temperature": 0.2},
+                                    max_tokens=3000 + self.prompt.think_budget(c, kw), stop=stop)
+            if acc["finish"] == "stopped" or stop.is_set():
+                return []
+            got = self._json(acc["content"])
+            if got is not None:
+                break
+        out = []
+        for i in (got or {}).get("conflicts") or []:
+            if not isinstance(i, dict) or not str(i.get("text", "")).strip():
+                continue
+            holds = str(i.get("holds") or "").strip()[:40]
+            item = {"who": str(i.get("who") or "")[:80], "text": str(i["text"])[:400], "holds": holds,
+                    "fix": str(i.get("fix") or "")[:300], "severity": Notes.severity(i.get("severity"), "mid")}
+            if self.store.msg(last["id"]):
+                NOTES.add(chat_id, last["id"], "archivist", "source_conflict", item["text"], item["severity"], item["who"],
+                          "", (item["fix"] + (f" ({holds} holds)" if holds else "")).strip(), ttl=6)
+            out.append(item)
+        self.store.side_log("sources", {"conflicts": out}, chat_id, last["id"])
+        self.emit("history", chat_id)
+        if announce:
+            self.emit("toast", {"text": f"Source check: {len(out)} clash(es), on the story board." if out else
+                                "Source check: the sources agree."})
+        return out
+
+    def _player_turns(self, path):
+        return sum(1 for m in path if m["role"] == "user" and not m.get("ooc"))
+
+    def _player_turn_count(self, chat_id):
+        """Player turns on the chat's path, counted in the database (the idle loop asks every half minute)."""
+        ids, n = self.store.path_ids(chat_id), 0
+        for i in range(0, len(ids), 500):
+            part = ids[i:i + 500]
+            n += self.store.one(f"SELECT COUNT(*) AS n FROM messages WHERE id IN ({','.join('?' * len(part))}) "
+                                "AND role = 'user' AND ooc = 0", part)["n"]
+        return n
 
     def _send(self, chat_id, parsed, files, inserted=None):
         blocks, media, notes = Files.process(files)
@@ -510,11 +682,16 @@ class Engine(EngineView):
         self.emit("history", chat_id)
         extra = []
         if chat["kind"] in ("rp", "group") and parsed["kind"] != "ooc":
-            self._player_wrote(chat_id, uid, text)
+            if not chat["settings"].get("bench"):  # a test chat's scripted lines are not the reader's writing
+                self._player_wrote(chat_id, uid, text)
             extra += self._catch_up(chat_id, uid)
             if self.stop.is_set():
                 return
         pending = len(full) // 3 + 1500 * len(media)
+        if chat["settings"].get("bench"):  # a test chat: its gates count in a sink, its requests are traced as a test
+            with GATES.sink(), LLM_CLIENT.trace(test="bench"):
+                self._respond(chat_id, extra=extra, pending_estimate=pending)
+            return
         self._respond(chat_id, extra=extra, pending_estimate=pending)
 
     def _player_wrote(self, chat_id, uid, text):
@@ -1171,6 +1348,22 @@ class Engine(EngineView):
                                                              auto_time=not used.get("no_time"), unmet=used.get("unmet"))
             finally:
                 self.emit("live", {})
+        # the world's rules the code can check for certain (Invariants), after the state check recorded the turn:
+        # notes for the next turns and flags on the reply, never a rewrite
+        if c["kind"] in ("rp", "group") and os.environ.get("QCHAT_INVARIANTS", "1") != "0":
+            try:
+                p_now = self.store.path(chat_id, head=mid)
+                s0, e0 = self._turn_start(p_now, mid)
+                found = Invariants(self.world, self.store).check(chat_id, c["cards"], p_now, s0, e0,
+                                                                 c["mem"].get("card_ids") or [])[:6]
+                for f in found:
+                    NOTES.add(chat_id, mid, "code", f["kind"], f["text"], f["severity"], f["who"], f["evidence"], f["fix"],
+                              ttl=5 if f["severity"] == "high" else 3)
+                    flags.append({"kind": "world", "text": f["text"]})
+                if found:
+                    m["meta"]["invariants"] = found
+            except Exception as e:
+                self.store.side_log("invariants", {"error": f"{type(e).__name__}: {e}"[:300]}, chat_id, mid)
         # quality checks over the whole turn
         prev = before[-4:]
         score = TXT.rep_score(full, before[-8:])
@@ -1284,6 +1477,11 @@ class Engine(EngineView):
         if banned:
             NOTES.add(chat_id, mid, "code", "banned", "Banned phrases used: " + ", ".join(banned[:5]), "low",
                       fix="Never use these phrases.", ttl=4)
+        try:  # recalled memories the reply used: a small, capped boost on this branch (Memory.mark_used)
+            note = ((self._turn_user(chat_id, mid) or {}).get("meta") or {}).get("ephemeral") or ""
+            self.mem.mark_used(chat_id, mid, note, full)
+        except Exception as e:
+            self.store.side_log("memory_hits", {"error": f"{type(e).__name__}: {e}"[:300]}, chat_id, mid)
         m["meta"]["flags"] = flags
         self.store.update_message(mid, meta=m["meta"])
         again = bool(rewrite_lang and not getattr(self, "_rewriting", False) and not self.stop.is_set()
@@ -1829,6 +2027,13 @@ class Engine(EngineView):
             voice = self.prompt.voice_lines(c, before, ch, full, k=4)
             if voice:
                 bits.append("  lines they said earlier in this story: " + " / ".join(f'"{v}"' for v in voice))
+            ids = [x["id"] for x in before]
+            heads = KNOW.relevant(chat_id, ch["name"], full, limit=5)
+            if heads:
+                bits.append("  knows or believes: " + " / ".join(r["text"][:200] for r in heads))
+            hidden = KNOW.secrets_from(chat_id, ch["name"], ids, c["mem"].get("card_ids") or [])
+            if hidden:
+                bits.append("  does NOT know: " + " / ".join(hidden))
             lines.append("\n".join(bits))
         data = "\n".join(lines)
         full_mode = self.prompt.checker_full(c)
@@ -2421,6 +2626,15 @@ class Engine(EngineView):
             chat = self.store.chat(chat_id) if chat_id else None
             if not chat:
                 return
+            if chat["kind"] in ("rp", "group") and os.environ.get("QCHAT_SOURCE_CHECK", "1") != "0" \
+                    and not self.busy and not self.bg_cancel.is_set():
+                turns = self._player_turn_count(chat_id)
+                if turns - int(chat["settings"].get("source_turn") or 0) >= self.SOURCE_EVERY:
+                    self.store.chat_settings(chat_id, source_turn=turns)  # first: a failing check is not retried in a loop
+                    try:
+                        self._source_check(chat_id, stop=self.bg_cancel)
+                    except Exception as e:
+                        self.store.side_log("sources", {"error": f"{type(e).__name__}: {e}"[:300]}, chat_id)
             idle = time.time() - self.last_activity
             if idle > 120 and time.time() - self.dedup_at > 1800 and not self.busy and not self.bg_cancel.is_set():
                 # memory housekeeping: near copies merged (reranker-confirmed, undoable), stale notes closed

@@ -46,6 +46,9 @@ Kalau MTP/drafter membuat server gagal start, server otomatis dijalankan ulang t
 - **Papan catatan + pemeriksa kecil**: penjaga kontinuitas, fakta, dan tokoh jalan di slot belakang dengan konteks
   kecil, menulis catatan yang dibaca narator giliran berikutnya. Rencana GM opsional, detektor pengulangan + DRY,
   jejak per giliran.
+- **Konsistensi**: aturan dunia dicek kode tiap giliran (tokoh mati/absen bicara, barang, waktu, rahasia bocor), cek
+  sumber kebenaran saat diam, `/koreksi` untuk membetulkan catatan dunia, papan cerita, relasi bertipe, dan bench
+  konsistensi (giliran asli + fakta tanam + juri) untuk mengukurnya di model asli.
 - **Compaction**: buang thinking/lampiran lama dulu, lalu simpan memory, ringkasan per potongan ~100K token
   (sampai 32K token per potongan), cek nama yang hilang, kronik bertingkat. Pesan asli tetap bisa dibaca ulang.
 - **Pohon pesan**: jawab ulang + geser versi, edit, lanjutkan, hapus, cabang, pin, bab, pencarian di semua chat,
@@ -79,5 +82,6 @@ Semua tes jalan dengan server palsu. Uji pertama di molab:
 2. Laci → Model: ganti ke **Qwen4 35B-A3B StyleTune Q8_0 + multilingual fix · llama.cpp** → cek log: `--lora`,
    MTP dari GGUF-nya diterima, VRAM muat untuk 1M × 4 slot.
 3. Cek log reranker (`--reranking`, port +4) dan header status: reranker siap.
+   Lalu tab Cerita → Bench konsistensi → 150 giliran → Start, dan bandingkan angkanya antar preset.
 4. Studio → susun satu cerita kecil → Mulai RP dengan kartu GM format game → kirim beberapa giliran.
 5. Compact manual di chat yang sudah panjang → cek ringkasan dan "Lihat prompt".

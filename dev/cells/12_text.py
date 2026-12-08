@@ -411,7 +411,8 @@ class TXT:
     # ---------- user input ----------
 
     # English names next to the original ones (bab = chapter, ingat = remember, cek = check)
-    SLASH = ("ooc", "note", "reroll", "continue", "bab", "chapter", "ingat", "remember", "impersonate", "studio", "cek", "check")
+    SLASH = ("ooc", "note", "reroll", "continue", "bab", "chapter", "ingat", "remember", "impersonate", "studio", "cek", "check",
+             "koreksi", "fix", "correct")
 
     @staticmethod
     def parse_input(text):

@@ -599,6 +599,49 @@ class Memory:
         sql = "SELECT * FROM memory_log" + (" WHERE chat_id = ?" if chat_id else "") + " ORDER BY id DESC LIMIT ?"
         return self.store.q(sql, ((chat_id, limit) if chat_id else (limit,)))
 
+    # Open-Theatre's bump, bounded: a recalled memory the reply really used gets a small extra importance, counted per
+    # reply that used it (memory_hits), so it follows the branch (a swiped-away reply's use no longer counts) and never
+    # changes the memory row itself. Capped low, so a popular memory cannot crowd out the rest.
+    HIT_STEP, HIT_CAP = 0.03, 0.15
+
+    def hits(self, ids, ctx):
+        """{memory id: replies on this chat's path that used it}."""
+        ids, vis = [int(i) for i in ids], ctx.get("visible")
+        if not ids or not vis:
+            return {}
+        out = {}
+        for i in range(0, len(ids), 500):
+            part = ids[i:i + 500]
+            for r in self.store.q(f"SELECT memory_id, message_id FROM memory_hits WHERE memory_id IN "
+                                  f"({','.join('?' * len(part))})", part):
+                if r["message_id"] in vis:
+                    out[r["memory_id"]] = out.get(r["memory_id"], 0) + 1
+        return out
+
+    def weight(self, r, hits):
+        """The importance a search ranks by: the stored one plus the capped use bump."""
+        return float(r.get("importance") or 0.5) + min(self.HIT_CAP, self.HIT_STEP * hits.get(r["id"], 0))
+
+    def mark_used(self, chat_id, message_id, note, reply):
+        """After a turn: the memories its note recalled ("Relevant memory:" lines) that the reply shows it used (shared
+        content words) get one hit on this reply. Returns their ids."""
+        block = next((b for b in (note or "").split("\n\n") if b.startswith("Relevant memory:")), "")
+        ids = [int(x) for x in re.findall(r"^- \(#(\d+)\) ", block, re.M)]
+        if not ids or not (reply or "").strip() or not message_id:
+            return []
+        used = []
+        for r in self.store.q(f"SELECT id, text FROM memories WHERE id IN ({','.join('?' * len(ids))})", ids):
+            # a name and a place are shared by most recalled memories: a use needs more than that
+            need = max(3, min(5, len(set(TXT.content_words(r["text"]))) // 2))
+            if TXT.overlap(r["text"], reply) >= need:
+                used.append(r["id"])
+        with self.store.lock:
+            for i in used:
+                if not self.store.one("SELECT 1 AS x FROM memory_hits WHERE memory_id = ? AND message_id = ?", (i, message_id)):
+                    self.store.x("INSERT INTO memory_hits (memory_id, chat_id, message_id, created) VALUES (?, ?, ?, ?)",
+                                 (i, chat_id, message_id, time.time()))
+        return used
+
     def search(self, query, ctx, limit=8, kinds=("fact",), exclude=(), min_overlap=1, empty_ok=False):
         """Hybrid search over memories visible in this chat's scopes."""
         scope_sql, args = self._scope_sql(ctx)
@@ -619,15 +662,16 @@ class Memory:
             allowed_rows.update({i: pool[i] for i in vec_ids})
         ranked = self.rrf([r["id"] for r in fts], vec_ids)
         rows = self._resolve([allowed_rows[i] for i in ranked if i in allowed_rows and i not in exclude], ctx)
+        hits = self.hits([r["id"] for r in rows[:Reranker.MAX_DOCS * 2]], ctx)
         if self.rr and len(rows) > 1:  # the reranker reads each memory against the query; importance tips close calls
             got, scores = self.rr.rank(query, rows[:Reranker.MAX_DOCS], lambda r: r["text"], floor=Reranker.FLOOR,
-                                       boost=lambda r: 0.1 * (float(r.get("importance") or 0.5) - 0.5))
+                                       boost=lambda r: 0.1 * (self.weight(r, hits) - 0.5))
             # empty_ok (the automatic recall): nothing the reranker believes in is nothing. A search someone asked
             # for (a bare name, a tool call) falls back to the plain order instead of coming back empty.
             if scores is not None and (got or empty_ok):
                 return got[:limit]
         # more important memories first among similarly relevant ones
-        rows = [r for _, r in sorted(enumerate(rows), key=lambda p: p[0] - 6 * (float(p[1].get("importance") or 0.5) - 0.5))]
+        rows = [r for _, r in sorted(enumerate(rows), key=lambda p: p[0] - 6 * (self.weight(p[1], hits) - 0.5))]
         return rows[:limit]
 
     def dedup(self, limit=20, stop=None, max_calls=60):
@@ -890,6 +934,45 @@ class Knowledge:
     def of(self, chat_id, holder, limit=200):
         rows = self._rows(chat_id, "AND holder = ?", (holder,))
         return sorted(rows, key=lambda r: -r["id"])[:limit]
+
+    def secrets_from(self, chat_id, holder, path_ids, card_ids=(), limit=6, raw=False):
+        """What `holder` must NOT know (for the character guard's and the code's knowledge checks): other characters'
+        secrets (kind rahasia) the holder holds nothing like, SECRET lore not shared with them, and off-screen events
+        known only to others. Secrets and lore first; events (many, mostly mundane) get at least a third of the places.
+        Short texts; raw: [{text, source: secret | lore | event}] with the bare text (no "X's secret:", no lore title)."""
+        mine = [r["text"] for r in self._rows(chat_id, "AND holder = ?", (holder,))]
+
+        def knows(text):
+            return any(TXT.jaccard(text, m) >= 0.5 for m in mine)
+        events, secrets, lore = [], [], []
+        on_path = set(path_ids or ())
+        for r in self.store.q("SELECT message_id, text, known_to, public FROM world_events WHERE chat_id IN "
+                              f"({','.join('?' * len(self.store.lineage(chat_id)))}) ORDER BY id DESC LIMIT 200",
+                              list(self.store.lineage(chat_id))):
+            try:
+                known = json.loads(r["known_to"] or "[]")
+            except ValueError:
+                known = []
+            if r["public"] or not known or holder in known or (r["message_id"] and r["message_id"] not in on_path):
+                continue
+            if not knows(r["text"]):
+                events.append({"text": r["text"], "source": "event", "show": r["text"]})
+        seen = set()
+        for r in sorted(self._rows(chat_id, "AND kind = 'rahasia' AND holder != ?", (holder,)), key=lambda r: -r["id"]):
+            if not knows(r["text"]) and r["text"] not in seen:  # one secret several people keep: once
+                seen.add(r["text"])
+                secrets.append({"text": r["text"], "source": "secret", "show": f"{r['holder']}'s secret: {r['text']}"})
+        if card_ids:
+            for r in self.store.q(f"SELECT title, text, known_to FROM lore_entries WHERE known_to != '' AND card_id IN "
+                                  f"({','.join('?' * len(card_ids))})", list(card_ids)):
+                names = [x.strip().lower() for x in re.split(r"[,;]", r["known_to"] or "") if x.strip()]
+                if holder.lower() not in names and not any(n and n in holder.lower().split() for n in names):
+                    lore.append({"text": r["text"], "source": "lore", "show": f"{r['title']}: {r['text']}"})
+        n_ev = min(len(events), max(limit // 3, limit - len(secrets) - len(lore)))
+        picked = (secrets + lore)[:limit - n_ev] + events[:n_ev]
+        if raw:
+            return [{"text": " ".join(x["text"].split())[:400], "source": x["source"]} for x in picked]
+        return [" ".join(x["show"].split())[:220] for x in picked]
 
     def relevant(self, chat_id, holder, query, limit=6):
         """The holder's knowledge most related to the scene: keyword match first, then importance, then recency."""

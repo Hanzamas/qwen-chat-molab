@@ -61,8 +61,10 @@ TOOL_RP = [
     _fn("story_search", "Search everything known about this story by meaning, not only by words: memories, the story book, "
         "what characters know, lore, cards, summaries of earlier parts, past world events.", {"query": _S, "limit": _I}, ["query"]),
     _fn("relationship", "Change how a character feels about another (b: a name or 'player'). delta -20..20 with the reason "
-        "(what happened). Small, earned changes; big swings only for big events.",
-        {"a": _S, "b": _S, "delta": _N, "reason": _S}, ["a", "b", "delta", "reason"]),
+        "(what happened). Small, earned changes; big swings only for big events. kind (optional): what a is to b from now "
+        "on, set only when it starts or changes (keluarga, sahabat, teman, kekasih, mantan, rival, musuh, mentor, murid, "
+        "atasan, bawahan, rekan, kenalan, utang budi, or a short label of your own); delta 0 with a kind only names it.",
+        {"a": _S, "b": _S, "delta": _N, "reason": _S, "kind": _S}, ["a", "b", "delta", "reason"]),
     _fn("tell", "A character tells others something (true or a lie). It lands in the listeners' memory.",
         {"from": _S, "to": {"type": "array", "items": _S}, "text": _S, "truthful": _B}, ["from", "to", "text"]),
     _fn("canon_set", "Write a section of the story book (what is true now in this story). Empty text removes it.",
@@ -121,11 +123,20 @@ class ToolBox:
 
     FIELD_KEY = re.compile(r"^[A-Za-z_][\w-]{0,63}$")
 
+    # tools that change what every chat of the story (or every chat) reads (cards, lore, timeline, web facts): off in
+    # the consistency bench's test chat, whose turns are thrown away. Its memories are kept to the chat (memory_save's
+    # scope is forced to chat) and it cannot change or hide the user's and the cards' memories.
+    TEST_CHAT_OFF = {"card_update", "card_draft_update", "lore_add", "timeline_add", "fact_save"}
+
     def call(self, chat_id, message_id, name, raw_args, allowed=None):
         """Run one tool. Returns (result text, failed, media list). allowed: names offered to the model;
         a tool it was not offered is refused even if it exists."""
         if allowed is not None and name not in allowed:
             return json.dumps({"error": f"tool {name} is not available here"}), True, []
+        test = name in self.TEST_CHAT_OFF | {"memory_save", "memory_update", "memory_forget"} and \
+            bool(((self.store.chat(chat_id) or {}).get("settings") or {}).get("bench"))
+        if test and name in self.TEST_CHAT_OFF:
+            return json.dumps({"error": f"{name} is off in a test chat (it would change what other chats read)"}), True, []
         try:
             # NaN, Infinity and 1e999 are valid to Python's JSON reader; as a tool's number they poison the world clock,
             # dice and stats, so they are refused here for every tool.
@@ -136,6 +147,16 @@ class ToolBox:
             return json.dumps({"error": str(e)}), True, []
         except ValueError:
             return json.dumps({"error": f"the arguments are not a JSON object: {str(raw_args)[:200]}"}), True, []
+        if test and name == "memory_save":
+            args = {**args, "scope": "chat", "card": ""}
+        elif test:
+            try:
+                rid = int(args.get("id"))
+            except (TypeError, ValueError):
+                rid = 0
+            row = self.store.one("SELECT scope FROM memories WHERE id = ?", (rid,))
+            if row and row["scope"] not in ("chat", "story"):
+                return json.dumps({"error": f"{name} cannot change the user's or a card's memories in a test chat"}), True, []
         try:
             fn = getattr(self, "t_" + name, None)
             if fn is None:
@@ -497,15 +518,16 @@ class ToolBox:
                 for e in self._rank(query, "event", events, lambda e: e["text"], 3)]
         return {"results": out[:max(1, min(int(limit), 30))]} if out else {"results": [], "note": "Nothing found."}
 
-    def t_relationship(self, chat_id, mid, a, b, delta, reason=""):
+    def t_relationship(self, chat_id, mid, a, b, delta, reason="", kind=""):
         ha, hb = self._holder(chat_id, a), self._holder(chat_id, b)
         if not ha or not hb or ha == hb:
             return {"error": "a and b must be two different characters"}
         delta = self._num(delta, "delta", -20.0, 20.0)
         st = self.world.state(chat_id, self.store.path_ids(chat_id))
-        RELATIONS.change(chat_id, mid, ha, hb, delta, reason, st["time_text"])
-        s = RELATIONS.scores(chat_id).get((ha, hb), {"score": 0})["score"]
-        return {"a": ha, "b": hb, "score": s, "feeling": Relations.word(s)}
+        RELATIONS.change(chat_id, mid, ha, hb, delta, reason, st["time_text"], kind)
+        cur = RELATIONS.scores(chat_id).get((ha, hb), {"score": 0, "kind": ""})
+        return {"a": ha, "b": hb, "score": cur["score"], "feeling": Relations.word(cur["score"]),
+                **({"kind": cur["kind"]} if cur.get("kind") else {})}
 
     def t_thread_open(self, chat_id, mid, kind, title, text="", who=None, due=""):
         st = self.world.state(chat_id, self.store.path_ids(chat_id))

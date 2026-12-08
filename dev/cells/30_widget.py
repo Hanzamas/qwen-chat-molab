@@ -95,6 +95,8 @@ class ChatApp:
         self.engine = Engine(emit=self.on_event)
         self.tr = Translator(self.engine)
         self.learner = Learner(self.engine, self.tr)
+        self.consist = ConsistencyBench(self.engine)
+        self.consist.listeners.append(lambda st: self._aux("consist", st))
         self.limit = EngineView.DISPLAY_LIMIT
         self._live_t = 0.0
         self._aux_n, self._aux_lock = 0.0, threading.Lock()
@@ -133,6 +135,8 @@ class ChatApp:
                 old.tr.retire()
             if getattr(old, "learner", None):
                 old.learner.retire()
+            if getattr(old, "consist", None):
+                old.consist.close()
             if old._after_import in STORE.import_hooks:
                 STORE.import_hooks.remove(old._after_import)
         reg.app = self
@@ -1145,6 +1149,58 @@ class ChatApp:
             return self._toast("The continuity check is only for story chats.", "warn")
         if self.engine.run(ChatApp._laned(self.engine._continuity_check), self._cur(), int(mid), True):
             self._toast("Checking continuity…")
+
+    def c_guard(self, mid):
+        """The character guard on one reply, now (voice, the player's part, language, who knows what)."""
+        if (STORE.chat(self._cur()) or {}).get("kind") not in ("rp", "group"):
+            return self._toast("The character guard is only for story chats.", "warn")
+        if self.engine.run(ChatApp._laned(self.engine._character_guard), self._cur(), int(mid), True):
+            self._toast("Checking the characters…")
+
+    def c_consist_state(self):
+        """The consistency bench's runs and whether one is going (aux consist)."""
+        self._aux("consist", self.consist.state(), self._req, None)
+
+    def c_consist_start(self, turns=None, keep=False):
+        """Start the consistency bench on the open story: real turns in a test chat (ConsistencyBench)."""
+        req = self._req
+        try:
+            self.consist.begin(self._cur(), turns, bool(keep))
+        except ValueError as e:
+            self._toast(str(e), "warn")
+            return self._aux("consist", {**self.consist.state(), "error": str(e)}, req, None)
+        self._aux("consist", self.consist.state(), req, None)
+        self._toast("Consistency bench started: it plays real turns in a test chat. Stop ends it.")
+        ChatApp._spawn(self.consist.run)
+
+    def c_consist_stop(self):
+        self._aux("consist", self.consist.stop(), self._req, None)
+
+    def c_board(self):
+        """The story board (aux board): open notes on this branch and the record now."""
+        cid = self._cur()
+        if cid:
+            self._aux("board", self.engine.board(cid), self._req, cid)
+
+    def c_note_status(self, nid, status):
+        """Close a note on the board (done: handled; dismissed: wrong), then the board again."""
+        if status in ("done", "dismissed", "open"):
+            NOTES.set_status(int(nid), status)
+        self.c_board()
+
+    def c_board_correct(self, text):
+        """The board's correction box: the same as typing /koreksi."""
+        cid = self._cur()
+        if cid and str(text or "").strip():
+            self.engine.slash(cid, "koreksi", str(text).strip())
+
+    def c_board_sources(self):
+        """Compare the story's sources now (the archivist's source check), instead of waiting for idle time."""
+        cid = self._cur()
+        if (STORE.chat(cid) or {}).get("kind") not in ("rp", "group"):
+            return self._toast("The source check is only for story chats.", "warn")
+        if self.engine.run(ChatApp._laned(self.engine._source_check), cid, True):
+            self._toast("Comparing the story's sources…")
 
     def c_fact_check(self, mid):
         if self.engine.run(ChatApp._laned(self.engine._fact_check), self._cur(), int(mid), True):

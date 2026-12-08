@@ -86,7 +86,7 @@ function render({ model, el }) {
       <form class="qr-form">
         <button type="button" class="qr-icon" data-act="attach" title="Attach files" aria-label="Attach files">${icon("clip")}</button>
         <button type="button" class="qr-icon" data-act="impersonate" title="Draft my reply (impersonate)" aria-label="Draft my reply (impersonate)">${icon("wand")}</button>
-        <textarea class="qr-input" rows="1" dir="auto" aria-label="Message" placeholder="Send a message · Enter to send · Shift+Enter for a new line · /ooc /note /chapter /remember /studio"></textarea>
+        <textarea class="qr-input" rows="1" dir="auto" aria-label="Message" placeholder="Send a message · Enter to send · Shift+Enter for a new line · /ooc /note /chapter /remember /studio /koreksi"></textarea>
         <button type="button" class="qr-note-chip" data-act="open-tab" data-tab="chat" hidden></button>
         <button type="button" class="qr-icon qr-hw-btn" data-act="help-write" title="Help me write: turn your draft into German or English" aria-label="Help me write">${icon("pen")}</button>
         <button type="button" class="qr-icon qr-mic" data-act="dictate" title="Dictate" aria-label="Dictate" aria-pressed="false">${icon("mic")}</button>
@@ -513,7 +513,7 @@ function render({ model, el }) {
         <span>·</span><span>Turn ${p.turn}</span>${p.story ? `<span class="qr-muted">· ${esc(p.story)}</span>` : ""}</div>
       ${p.stats && p.stats.length ? `<div class="qr-stats">${p.stats.map(bar).join("")}</div>` : ""}
       ${status ? `<div class="qr-tags">${status}</div>` : ""}
-      ${(p.relations || []).length ? `<div class="qr-tags">${icon("users")}${p.relations.map((r) => `<span class="qr-tag" title="${esc(r.last)}">${esc(r.who)}: ${esc(r.word)} (${r.score > 0 ? "+" : ""}${Math.round(r.score)})</span>`).join("")}</div>` : ""}${npcHTML}`;
+      ${(p.relations || []).length ? `<div class="qr-tags">${icon("users")}${p.relations.map((r) => `<span class="qr-tag" title="${esc(r.last)}">${esc(r.who)}: ${r.kind ? `${esc(r.kind)}, ` : ""}${esc(r.word)} (${r.score > 0 ? "+" : ""}${Math.round(r.score)})</span>`).join("")}</div>` : ""}${npcHTML}`;
     const open = state.open.has("world");
     wp.innerHTML = `<button class="qr-world-head" data-act="toggle-world">${icon("globe")}<b>World</b>
         <span class="qr-muted">${esc(p.weather || "")}</span>${(p.events || []).some((e) => e.new) ? '<i class="qr-dot ok"></i>' : ""}${icon(open ? "down" : "right")}</button>
@@ -610,7 +610,7 @@ function render({ model, el }) {
     const drama = storyChat() && !it.ooc ? `<button class="qr-icon qr-xs qr-drama ${state.playing === it.root ? "on" : ""}" data-act="drama" data-id="${it.id}" title="Audio drama: read this reply aloud" aria-label="Audio drama: read this reply aloud" aria-pressed="${state.playing === it.root}">${icon("headphones")}</button>` : "";
     const wo = !!(state.why.get(it.id) || {}).open;
     const why = `<button type="button" class="qr-xs qr-whybtn ${wo ? "on" : ""}" data-act="why" data-id="${it.id}" title="Why? What the model did for this reply" aria-label="Why? What the model did for this reply" aria-expanded="${wo}">${icon("help")}Why?</button>`;
-    return `<div class="qr-actions">${sw}${drama}${trBtn(it)}${why}${b("copy", "copy", "Copy")}${b("reroll", "refresh", "Regenerate")}${b("continue", "forward", "Continue")}${ba("edit", "edit", "Edit")}${ba("pin", "pin", it.pinned ? "Unpin" : "Pin")}${ba("chapter", "bookmark", "Mark chapter")}${ba("fact-check", "flag", "Fact-check")}${ba("continuity", "users", "Check continuity")}${b("branch", "branch", "Branch from here")}${b("delete", "trash", "Delete")}</div>`;
+    return `<div class="qr-actions">${sw}${drama}${trBtn(it)}${why}${b("copy", "copy", "Copy")}${b("reroll", "refresh", "Regenerate")}${b("continue", "forward", "Continue")}${ba("edit", "edit", "Edit")}${ba("pin", "pin", it.pinned ? "Unpin" : "Pin")}${ba("chapter", "bookmark", "Mark chapter")}${ba("fact-check", "flag", "Fact-check")}${ba("continuity", "users", "Check continuity")}${storyChat() ? ba("guard", "eye", "Check the characters") : ""}${b("branch", "branch", "Branch from here")}${b("delete", "trash", "Delete")}</div>`;
   }
   function statsLine(st) {
     if (!st) return "";
@@ -1043,6 +1043,7 @@ function render({ model, el }) {
     if (drawer.hidden || state.tab !== "story" || !get("chat").id) return;
     send("proposals");
     send("threads");
+    send("board");
     if (state.know && state.know.holder) send("knowledge", { holder: state.know.holder });
   }
   function openDrawer(tab) {
@@ -1122,6 +1123,38 @@ function render({ model, el }) {
       <div class="qr-row"><select class="qr-thread-kind">${t.kinds.map((k) => `<option value="${esc(k)}">${esc(lab(k))}</option>`).join("")}</select>
         <input class="qr-thread-title" placeholder="New thread"><input class="qr-thread-due" placeholder="due YYYY-MM-DD HH:MM (optional)">
         <button class="qr-btn qr-sm" data-act="thread-add">${icon("plus")}Add</button></div>`;
+  }
+  function boardHTML() {
+    const b = state.board;
+    if (!b) { send("board"); return '<div class="qr-muted">Loading…</div>'; }
+    const who = (x) => x === "player" ? "You" : x;
+    const notes = (b.notes || []).map((n) => `<div class="qr-memrow" data-nid="${n.id}"><span class="qr-badge ${n.severity === "high" ? "warn" : ""}">${esc(n.severity)}</span>
+      <span><b>${esc(lab(n.kind))}</b>${n.who ? ` · ${esc(who(n.who))}` : ""} <span class="qr-muted">(${esc(n.agent)}${n.left != null ? `, ${n.left} turn(s) left` : ""})</span><br>${esc(n.text)}${n.fix ? ` <span class="qr-muted">→ ${esc(n.fix)}</span>` : ""}</span>
+      <button class="qr-btn qr-sm" data-act="note-done" data-status="done" title="Handled">Done</button><button class="qr-btn qr-sm" data-act="note-done" data-status="dismissed" title="The note is wrong">Wrong</button></div>`).join("")
+      || '<div class="qr-muted">No open notes: the checkers found nothing the next turns must fix.</div>';
+    const fields = (f) => Object.entries(f).map(([k, v]) => `${esc(lab(k))}: ${esc(Array.isArray(v) ? v.join(", ") : typeof v === "object" ? JSON.stringify(v) : String(v))}`).join(" · ");
+    const status = Object.entries(b.status || {}).map(([k, f]) => `<div class="qr-muted"><b>${esc(who(k))}</b> ${fields(f)}</div>`).join("");
+    const rel = (b.relations || []).map((r) => `<span class="qr-tag" title="${esc(r.last || "")}">${esc(who(r.a))} → ${esc(who(r.b))}: ${r.kind ? `${esc(r.kind)}, ` : ""}${esc(r.word)}</span>`).join("");
+    return `${notes}
+      <details ${status || rel ? "" : "hidden"}><summary class="qr-muted">The record now${b.time ? ` (${esc(b.time)})` : ""}</summary>${status}${rel ? `<div class="qr-tags">${rel}</div>` : ""}</details>
+      <div class="qr-row"><input class="qr-correct-text" placeholder="Correct the story, e.g. Lotte still has the key"><button class="qr-btn qr-sm qr-primary" data-act="board-correct">${icon("check")}Correct</button>
+        <button class="qr-btn qr-sm" data-act="board-sources" title="Compare the state, the story book, memories and cards now">${icon("search")}Check sources</button></div>`;
+  }
+  function consistHTML() {
+    const c = state.consist;
+    if (!c) { send("consist_state"); return '<div class="qr-muted">Loading…</div>'; }
+    const fmt = (v, u) => v == null ? "–" : u === "%" ? `${Math.round(v * 100)}%` : u === "s" ? `${v} s` : String(v);
+    const runs = c.runs || [], last = runs[0];
+    const head = c.running && last ? `<div class="qr-muted">Running: ${last.done || 0}/${last.turns} turns…</div>` : "";
+    const table = runs.length ? `<table class="qr-table"><tr><th></th>${runs.slice(0, 3).map((r) => `<th>${esc(new Date(r.at * 1000).toLocaleString())}<br><span class="qr-muted">${r.done || 0}/${r.turns} turns${r.stopped ? ", stopped" : ""}</span></th>`).join("")}</tr>
+      ${(c.metrics || []).map((m) => `<tr><td>${esc(m.label)}</td>${runs.slice(0, 3).map((r) => `<td>${fmt((r.metrics || {})[m.key], m.unit)}</td>`).join("")}</tr>`).join("")}</table>` : '<div class="qr-muted">No runs yet.</div>';
+    const rows = last && last.rows ? last.rows.filter((r) => r.kind === "probe" || r.kind === "leak") : [];
+    const probes = rows.length ? `<details><summary class="qr-muted">Answers of the newest run (${rows.length})</summary>${rows.map((r) => `<div class="qr-memrow"><span class="qr-badge ${r.verdict === "broken" || r.leak ? "warn" : ""}">${esc(r.kind === "leak" ? (r.leak ? "leaked" : "kept secret") : r.verdict || "?")}</span>
+      <span><b>${esc(r.fact || "")}</b> <span class="qr-muted">turn ${r.n}</span>${r.why ? `<br>${esc(r.why)}` : ""}${r.reply ? `<br><span class="qr-muted">${esc(r.reply)}</span>` : ""}</span></div>`).join("")}</details>` : "";
+    return `${head}<div class="qr-row"><input class="qr-consist-turns" type="number" min="${c.min}" max="${c.max}" value="${c.default}" title="Player turns">
+      <label class="qr-muted"><input type="checkbox" class="qr-consist-keep"> keep the test chat</label>
+      ${c.running ? `<button class="qr-btn qr-sm" data-act="consist-stop">${icon("x")}Stop</button>` : `<button class="qr-btn qr-sm qr-primary" data-act="consist-start">${icon("play")}Start</button>`}</div>
+      ${table}${probes}`;
   }
   function knowHTML() {
     const k = state.know;
@@ -2699,11 +2732,15 @@ function render({ model, el }) {
       <section><h4>Story book</h4>${Object.entries(st.canon || {}).map(([k, v]) => `<div class="qr-canon" data-sec="${esc(k)}"><b>${esc(k)}</b><textarea rows="3">${esc(v)}</textarea>
         <button class="qr-btn qr-sm" data-act="canon-save">Save</button></div>`).join("")}
         <div class="qr-canon" data-sec=""><input class="qr-canon-new" placeholder="New section, e.g. Open plot lines"><textarea rows="2"></textarea><button class="qr-btn qr-sm" data-act="canon-save">${icon("plus")}Add</button></div></section>
+      <section><h4>Story board</h4><div class="qr-help">What the checkers noticed and the next turns will fix, and the record they check against. Correct anything wrong here (or type /koreksi in the chat): the next turns follow it.</div>
+        <div class="qr-board">${boardHTML()}</div></section>
       <section><h4>Story threads</h4><div class="qr-threads">${threadsHTML()}</div></section>
       <section><h4>Card change proposals</h4><div class="qr-help">The model proposes changes to character cards as the story develops (automatically after compaction). You decide.</div>
         <div class="qr-props">${propsHTML()}</div><button class="qr-btn qr-sm" data-act="props-make">${icon("sparkles")}Ask for proposals now</button></section>
       <section><h4>Character memory</h4><div class="qr-help">What each character knows or believes in this chat (active branch). Characters act only on this.</div>
         <div class="qr-know">${knowHTML()}</div></section>
+      <section><h4>Consistency bench</h4><div class="qr-help">Plays a long run of real turns in a test chat of this story: plants five facts (a pet, an item, an injury, a promise, a secret), asks about them later, and counts what the story kept, leaked or contradicted. Takes the model like normal turns (on the GPU about 30-60 s a turn); Stop ends it.</div>
+        <div class="qr-consist">${consistHTML()}</div></section>
       <section><h4>Never forget</h4><textarea class="qr-nf" rows="4" placeholder="One fact per line">${esc((st.never_forget || []).join("\n"))}</textarea>
         <button class="qr-btn qr-sm" data-act="nf-save">Save</button></section>
       ${(st.pending || []).length ? `<section><h4>Waiting for the next epoch</h4>${st.pending.map((p) => `<div class="qr-muted">• ${esc(p)}</div>`).join("")}
@@ -2736,7 +2773,7 @@ function render({ model, el }) {
   // ---- the Debug tab: the trace of the model requests (what each was for, time, tokens, what the checks caught) ----
   const LANE_NAMES = { 0: "story", 1: "asked", 5: "background" };
   const KIND_NAMES = { story: "Story reply", chat: "Chat reply", state: "State check", choices: "Choices", fact: "Fact check",
-    continuity: "Continuity check", guard: "Character guard", gm_brief: "GM plan", speaker: "Next speaker", quest: "Quest", judge: "Quest judge", claim: "Quest check",
+    continuity: "Continuity check", guard: "Character guard", sources: "Source check", player_fix: "Player correction", gm_brief: "GM plan", speaker: "Next speaker", quest: "Quest", judge: "Quest judge", claim: "Quest check",
     boss: "Boss", rarity: "Word rarity", correction: "Correction", translate: "Translation", word_order: "Word order",
     study: "Study", help_write: "Writing help", switch: "Sentence work", meanings: "Meanings", challenge: "Challenge", quiz: "Quick question",
     tune: "Tuning", other: "Other" };
@@ -3237,6 +3274,7 @@ function render({ model, el }) {
       case "chapter": { const t = prompt("Chapter title:"); if (t) send("chapter", { mid, title: t }); break; }
       case "fact-check": send("fact_check", { mid }); break;
       case "continuity": send("continuity", { mid }); break;
+      case "guard": send("guard", { mid }); break;
       case "choose": {  // one choice per reply: a double click sends it once
         const box = btn.closest(".qr-choices"), root = (btn.closest(".qr-msg") || {}).dataset?.root || "";
         if (!guard(`choose-${root}`, 4000)) break;
@@ -3410,6 +3448,13 @@ function render({ model, el }) {
         if (title) { send("thread_add", { kind: box.querySelector(".qr-thread-kind").value, title, due: box.querySelector(".qr-thread-due").value.trim() });
           box.querySelector(".qr-thread-title").value = ""; box.querySelector(".qr-thread-due").value = ""; } break; }
       case "thread-close": send("thread_close", { tid: Number(btn.closest("[data-tid]").dataset.tid), status: btn.dataset.status }); break;
+      case "note-done": send("note_status", { nid: Number(btn.closest("[data-nid]").dataset.nid), status: btn.dataset.status }); break;
+      case "board-correct": { const inp = btn.closest(".qr-board").querySelector(".qr-correct-text"), t = inp.value.trim();
+        if (t) { send("board_correct", { text: t }); inp.value = ""; } break; }
+      case "board-sources": send("board_sources"); break;
+      case "consist-start": { const box = btn.closest(".qr-consist");
+        send("consist_start", { turns: Number(box.querySelector(".qr-consist-turns").value) || null, keep: box.querySelector(".qr-consist-keep").checked }); break; }
+      case "consist-stop": send("consist_stop"); break;
       case "know-add": { const box = btn.closest(".qr-know"), t = box.querySelector(".qr-know-new").value.trim();
         if (t && state.know) { send("knowledge_add", { holder: state.know.holder, text: t, kind: box.querySelector(".qr-know-kind").value });
           box.querySelector(".qr-know-new").value = ""; } break; }
@@ -3624,7 +3669,7 @@ function render({ model, el }) {
     const d = a.data;
     // answers for another chat (the user switched meanwhile) are dropped
     if (a.chat_id != null && a.chat_id !== get("chat").id) return;
-    if (["proposals", "threads", "knowledge", "fame"].includes(a.kind) && d && d.chat_id && d.chat_id !== get("chat").id) return;
+    if (["proposals", "threads", "knowledge", "fame", "board"].includes(a.kind) && d && d.chat_id && d.chat_id !== get("chat").id) return;
     // an answer to an older request than the latest of its kind is dropped
     if (a.req != null && Object.prototype.hasOwnProperty.call(state.req, a.kind) && a.req !== state.req[a.kind]) return;
     const failed = !!(d && typeof d === "object" && !Array.isArray(d) && d.error);
@@ -3662,6 +3707,16 @@ function render({ model, el }) {
       state.props = d;
       const box = dbody.querySelector(".qr-props");
       if (state.tab === "story" && box) redraw(box, propsHTML, true);
+    }
+    else if (a.kind === "consist") {
+      state.consist = d;
+      const box = dbody.querySelector(".qr-consist");
+      if (state.tab === "story" && box) redraw(box, consistHTML, true);
+    }
+    else if (a.kind === "board") {
+      state.board = d;
+      const box = dbody.querySelector(".qr-board");
+      if (state.tab === "story" && box) redraw(box, boardHTML, true);
     }
     else if (a.kind === "threads") {
       state.threads = d;
@@ -4053,7 +4108,7 @@ function render({ model, el }) {
       const prev = state.lastChat;
       if (prev) { clearTimeout(draftTimer); saveDraft(prev, input.value); }
       if (prev !== undefined || !input.value) { input.value = loadDraft(c.id); grow(); }
-      state.lastChat = c.id; state.studioCard = null; state.imageIntent = false; state.know = null; state.threads = null; state.props = null; els.clear(); list.innerHTML = ""; fol.jump();
+      state.lastChat = c.id; state.studioCard = null; state.imageIntent = false; state.know = null; state.threads = null; state.props = null; state.board = null; els.clear(); list.innerHTML = ""; fol.jump();
       closeCard(); stopRec(true); stopSpeech(); state.playing = null; dropDictation();
       // what was asked in the old chat no longer has a place to go
       if (state.hw) clearTimeout(state.hw.timer);
@@ -4117,6 +4172,7 @@ function render({ model, el }) {
       if (state.tab === "memory") send("memory", { q: (state.memory || {}).q || "" });
       if (state.tab === "story" && state.know) send("knowledge", { holder: state.know.holder });
       if (state.tab === "story" && state.threads) send("threads");
+      if (state.tab === "story" && state.board) send("board");
       if (state.tab === "story" && state.props) send("proposals");
     },
     "change:aux": onAux, "change:notice": onNotice, "change:export": onExport, "change:compose": onCompose, "change:boot": renderDrawer,

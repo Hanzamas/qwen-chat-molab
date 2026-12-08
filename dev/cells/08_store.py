@@ -164,6 +164,7 @@ _COLUMNS_V3 = [
     ("snapshots", "trimmed", "TEXT NOT NULL DEFAULT ''"),  # JSON: what the size budget left out of that prompt
     ("snapshots", "pending_seen", "INTEGER NOT NULL DEFAULT 0"),  # story-wide pending notes up to this id are in it
     ("facts", "message_id", "INTEGER"),           # turn that saved it (NULL: saved outside a turn, always counts)
+    ("relations_log", "kind", "TEXT NOT NULL DEFAULT ''"),  # what a is to b from this change on ('' = unchanged)
 ]
 _SCHEMA_V2 = """
 CREATE TABLE IF NOT EXISTS canon_log (
@@ -239,6 +240,11 @@ CREATE TABLE IF NOT EXISTS notes (
 );
 CREATE INDEX IF NOT EXISTS notes_chat ON notes (chat_id);
 CREATE INDEX IF NOT EXISTS notes_message ON notes (message_id);
+CREATE TABLE IF NOT EXISTS memory_hits (
+    id INTEGER PRIMARY KEY, memory_id INTEGER NOT NULL, chat_id INTEGER, message_id INTEGER NOT NULL, created REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS memory_hits_memory ON memory_hits (memory_id);
+CREATE INDEX IF NOT EXISTS memory_hits_message ON memory_hits (message_id);
 """
 
 
@@ -663,8 +669,10 @@ class Store:
         with self.lock:
             ids = [r["id"] for r in self.q("SELECT id FROM messages WHERE chat_id = ?", (chat_id,))]
             # user and card memories (and facts) the chat's live turns made stay: they are about the real user and the
-            # characters everywhere, not about this chat
-            self.purge_messages(ids, keep_live=True)
+            # characters everywhere, not about this chat. A test chat's (the consistency bench's) go with it: its
+            # player is a script.
+            test = bool(((self.chat(chat_id) or {}).get("settings") or {}).get("bench"))
+            self.purge_messages(ids, keep_live=not test)
             for i in range(0, len(ids), 500):
                 part = ids[i:i + 500]
                 marks = ",".join("?" * len(part))
@@ -686,7 +694,8 @@ class Store:
             for (cid_,) in self.conn.execute("SELECT id FROM canon_log WHERE chat_id = ?", (chat_id,)).fetchall():
                 self.conn.execute("DELETE FROM vectors WHERE kind = 'canon' AND ref_id = ?", (cid_,))
             self.conn.execute("DELETE FROM thread_events WHERE thread_id IN (SELECT id FROM threads WHERE chat_id = ?)", (chat_id,))
-            for table in ("knowledge", "threads", "thread_events", "relations_log", "canon_log", "card_proposals", "notes"):
+            for table in ("knowledge", "threads", "thread_events", "relations_log", "canon_log", "card_proposals", "notes",
+                          "memory_hits"):
                 self.conn.execute(f"DELETE FROM {table} WHERE chat_id = ?", (chat_id,))
             self.conn.execute("DELETE FROM chats WHERE id = ?", (chat_id,))
             self.conn.commit()
@@ -805,7 +814,7 @@ class Store:
                               f"memories.id AND action = 'hide' AND undone = 0) WHERE forgotten_at IN ({marks})", part)
             self.conn.execute(f"DELETE FROM thread_events WHERE thread_id IN (SELECT id FROM threads WHERE message_id IN ({marks}))", part)
             # notes too: SQLite gives a deleted id to the next message, which must not inherit old findings
-            for table in ("threads", "thread_events", "relations_log", "pending_changes", "notes"):
+            for table in ("threads", "thread_events", "relations_log", "pending_changes", "notes", "memory_hits"):
                 self.conn.execute(f"DELETE FROM {table} WHERE message_id IN ({marks})", part)
             for (eid,) in self.conn.execute(f"SELECT id FROM world_events WHERE message_id IN ({marks})", part).fetchall():
                 self.conn.execute("DELETE FROM vectors WHERE kind = 'event' AND ref_id = ?", (eid,))

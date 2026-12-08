@@ -53,6 +53,9 @@ Fixed rules:
   common knowledge of their time and place, and their memories in the system note. Other characters' secrets, SECRET lore,
   the story book, and memory are narrator knowledge; do not let a character use them unless they are in that character's
   memories. A memory tagged KELIRU (false) is believed by that character even though it is wrong.
+- When two sources disagree, the newer and more specific one holds: the system note's current state (status, time,
+  what was just recorded) over the story book, the story book over memories, memories over the cards' starting text.
+  A checker's note or a player's correction says what is true now: follow it without mentioning it.
 {record_rule}
 - Forgot something about this story? Search with story_search (by meaning) before making it up.
 - Story threads past their deadline must have consequences in the world (people wait, get annoyed, leave).
@@ -698,6 +701,7 @@ class Prompt:
             if rel:
                 fresh = set(ids[-6:])  # a reason is news for a few turns; after that it is simply how they feel
                 bits.append("feelings: " + "; ".join(f"toward {'the player' if b == 'player' else b}: {Relations.word(v['score'])}"
+                                                     + (f" [{v['kind']}]" if v.get("kind") else "")
                                                      + (f" (new: {v['last']})" if v.get("mid") in fresh and v["last"] else "")
                                                      for b, v in rel[:6]))
             heads = KNOW.relevant(chat_id, ch["name"], recent, limit=6)

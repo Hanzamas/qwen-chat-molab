@@ -146,13 +146,32 @@ class EngineView:
                 "lang": self._lang_panel(c, st),
                 "characters": self._observable(self.world.with_schedule(st, c["cards"]), player.get("location")),
                 "gm_view": bool(chat["settings"].get("gm_view")),
-                "relations": [{"who": a, "score": v["score"], "word": Relations.word(v["score"]), "last": v["last"]}
+                "relations": [{"who": a, "score": v["score"], "word": Relations.word(v["score"]), "last": v["last"],
+                               "kind": v.get("kind") or ""}
                               for (a, b), v in RELATIONS.scores(chat_id).items() if b == "player"],
                 "characters_gm": {k: v for k, v in st["status"].items() if k != "player"} if chat["settings"].get("gm_view") else {},
                 "weather": wthr["text"] if wthr else "", "events": [{"id": e["id"], "time": e["world_time"], "text": e["text"],
                                                                      "new": not e["shown"]} for e in events],
                 "time_skips": gm.get("time_skips") or ["2 jam", "1 hari", "1 minggu"], "persona": persona["name"] if persona else "",
                 "story": (c["story"] or {}).get("title", "")}
+
+    def board(self, chat_id):
+        """The story board (Story tab): the open notes the next turns read on the active branch (the checkers', the
+        code's, the player's corrections) and the record they are checked against (status per character, the time,
+        relationships with their kind). The player fixes what is wrong with /koreksi."""
+        chat = self.store.chat(chat_id) if chat_id else None
+        if not chat or chat["kind"] not in ("rp", "group"):
+            return {"chat_id": chat_id, "notes": [], "status": {}, "relations": [], "time": ""}
+        path = self.store.path(chat_id)
+        st = self.world.state(chat_id, [m["id"] for m in path])
+        notes = [{k: r.get(k) for k in ("id", "agent", "kind", "severity", "who", "text", "fix", "left")}
+                 for r in NOTES.open(chat_id, path, limit=30) if r["left"] > 0]  # left 0: read for the last time
+        status = {k: {f: v for f, v in fields.items() if not str(f).startswith("_") and v not in (None, "", [])}
+                  for k, fields in st["status"].items()}
+        rel = [{"a": a, "b": b, "score": round(v["score"]), "word": Relations.word(v["score"]), "kind": v.get("kind") or "",
+                "last": v["last"]} for (a, b), v in RELATIONS.scores(chat_id).items()]
+        return {"chat_id": chat_id, "notes": notes, "status": {k: v for k, v in status.items() if v},
+                "relations": rel, "time": st["time_text"]}
 
     def _lang_panel(self, c, st):
         lv = Lang.of(c["cards"], st, self.world.start_time(c["cards"]))

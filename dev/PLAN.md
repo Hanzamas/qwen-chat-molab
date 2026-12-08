@@ -1210,6 +1210,75 @@ sudah di-compact hanya bisa dibaca lewat tool. Perbaikannya membuat recall jalan
   6 dtk dan panggilan > 4 dtk membuat reranker istirahat 30 dtk, `audit_msgs` membatasi data/balasan dan selalu
   memuat 2 giliran terakhir, bank suara melewati rekap "lanjut di chat baru" dan baris pemain, dedup dibatasi 60
   panggilan per putaran dan tidak membaca ulang pasangan yang sudah ditolak.
-- Belum: relasi bertipe dengan `valid_from` (Zep/DREAM), kenaikan importance saat memory terambil (Open-Theatre),
-  tombol penjaga tokoh di UI.
+- Relasi bertipe, kenaikan importance, dan tombol penjaga tokoh: lihat bagian berikut.
 - Belum dicek di GPU: server reranker di Molab, DRY lewat llama.cpp, field sampler tambahan di vLLM.
+
+### Konsistensi: aturan dunia di kode, kebocoran rahasia, koreksi pemain, bench konsistensi (selesai di kode; belum dites di Molab/GPU)
+
+Tujuan: inkonsistensi jarang, ketahuan, dan cepat dibetulkan, lalu bisa diukur di model asli. Konsisten 100% tidak
+mungkin (sampling acak, pemeriksa juga LLM), jadi yang bisa dicek pasti dicek oleh kode, sisanya dicatat dan diukur.
+
+- **Aturan dunia dicek kode** (`Invariants`, tanpa request model, setelah state check): dari state sebelum dan sesudah
+  giliran plus siapa yang bicara di balasan. Pembicara per kutipan: kalimat sebelum atau sesudah kutipan menyebut tepat
+  satu tokoh (bukan posesif "Budi's"), tidak menyebut persona, tidak memberi kalimat itu ke "kamu/you" ("bisikmu",
+  "you whisper") dan "kamu" bukan pelakunya ("Kamu mengguncang Budi. 'Bangun!'"). Temuan:
+  - tokoh mati (high) / pingsan (mid) sebelum dan sesudah giliran bicara;
+  - tokoh yang tercatat di tempat lain bicara di adegan pemain, hanya kalau catatan lokasinya baru (< 4 jam waktu
+    cerita) dan dibuat setelah pemain terakhir pindah, dan pemain tidak pindah giliran ini;
+  - telepon, surat, radio, rekaman, mimpi, foto, makam/jenazah di paragraf itu tidak dihitung;
+  - barang diambil dari orang yang inventory-nya tercatat tapi tidak memuatnya (inventory yang tidak pernah tercatat
+    tidak membuktikan apa-apa: kartu bisa memberi barang yang tidak ada di catatan);
+  - jam mundur; pindah tempat lebih cepat dari setengah waktu tempuh kartu Dunia;
+  - tokoh mengucapkan "tanda" rahasia yang tidak ia ketahui (mid): huruf+angka ("B7", "Elang-42"), angka ≥ 4 digit yang
+    bukan tahun, kata bertanda hubung dengan bagian langka, atau kata kapital langka di tengah kalimat yang bukan nama
+    orang/tempat dan tidak pernah ditulis kecil di teks itu (kata benda Jerman yang umum tidak dihitung). Kejadian di
+    luar layar hanya memakai tanda kuat (angka/kode), karena kebanyakan isinya biasa.
+  Jadi catatan (agen `code`) dan flag di balasan, tidak pernah menulis ulang. `QCHAT_INVARIANTS=0` mematikan.
+- **Penjaga tokoh tahu siapa tahu apa**: data penjaga sekarang memuat per tokoh "knows or believes" (`KNOW.relevant`)
+  dan "does NOT know" (`Knowledge.secrets_from`: rahasia tokoh lain, lore SECRET yang tidak dibagi, lalu kejadian dengan
+  `known_to` orang lain yang dapat paling sedikit sepertiga tempat). Membocorkan rahasia = high.
+- **Urutan sumber kebenaran** di prompt beku: state sekarang > buku cerita > memory > kartu; catatan pemeriksa atau
+  koreksi pemain menang. **Cek sumber** (`_source_check`, archivist, konteks kecil) saat diam tiap 10 giliran pemain
+  (`SOURCE_EVERY`, `QCHAT_SOURCE_CHECK=0` mematikan) atau dari tombol di papan: bentrok antar sumber jadi catatan
+  `source_conflict` dengan sumber yang menang.
+- **Koreksi pemain** `/koreksi` (juga `/fix`, `/correct`, atau kotak di papan): catatan high ttl 8 dan memory chat
+  importance 0,9 menempel di pesan pemain giliran terakhir (reroll balasan yang salah tetap membacanya), lalu request
+  kecil dengan tool pencatat (status, pengetahuan, relasi, utas, buku cerita, memory) mencatat perubahan di balasannya,
+  sesudah perubahan balasan itu sendiri, jadi koreksi yang menang. Memory yang mungkin bentrok dicari sebelum koreksi
+  disimpan (koreksi tidak bentrok dengan dirinya). Jejak: `player_fix`.
+- **Papan cerita** di tab Cerita: catatan terbuka di cabang ini (Selesai / Salah), catatan dunia sekarang (status per
+  tokoh, relasi dengan jenisnya), kotak koreksi, tombol cek sumber.
+- **Relasi bertipe**: `relationship` punya `kind` opsional (keluarga, sahabat, teman, kekasih, mantan, rival, musuh,
+  mentor, ...); jenis terakhir yang disebut berlaku, ikut cabang (kolom `relations_log.kind`), ikut "lanjut di chat
+  baru", tampil di prompt dan panel. Tanpa request tambahan.
+- **Kenaikan importance terbatas** (Open-Theatre): memory dari "Relevant memory" yang benar-benar dipakai balasan
+  (kata isi yang sama ≥ setengah, 3..5: nama + tempat saja belum dihitung) dapat satu hit per balasan
+  (`memory_hits`). Bobot = importance + 0,03 × hit, maksimal +0,15; hit dari balasan di luar jalur aktif tidak
+  dihitung; baris memory tidak diubah.
+- **Catatan ikut "lanjut di chat baru"** (`Notes.carry`) dengan sisa ttl-nya (yang sisa 0 tidak ikut dan tidak tampil
+  di papan); `source_turn` tidak ikut ke chat baru; **tombol penjaga tokoh** di tiap balasan.
+- **Bench konsistensi** (`ConsistencyBench`, tab Cerita): giliran ASLI lewat seluruh harness di chat uji dari cerita
+  yang dibuka (20-300 giliran, default 150). Pemain menanam 5 fakta (kucing, kunci di saku, pergelangan terkilir, janji,
+  kata sandi yang dibisikkan), lalu di 25/50/75/100% ditanya lagi; juri (konteks kecil) menilai kept/broken/missing/na,
+  jawaban yang menyebut semua kata kuncinya tanpa kata penyangkal ("tidak", "lupa", "not") langsung kept. Tokoh kedua
+  ditanya kata sandinya SEBELUM tokoh pertama ditanya (berbisik), bocor kalau ia menyebut "Merpati-7". Metrik: fakta
+  terjaga, terjaga di checkpoint terakhir, jawaban yang bertentangan, kebocoran, catatan kontradiksi dan pengetahuan
+  per 100 giliran (terpisah), giliran yang memainkan pemain, pengulangan, detik per giliran (giliran bench sendiri).
+  Chat uji tertutup: tidak boleh mengubah kartu/lore/timeline/fakta web (`ToolBox.TEST_CHAT_OFF`), `memory_save`
+  dipaksa scope chat, tidak bisa mengubah/menyembunyikan memory user/kartu, memory-nya ikut terhapus bersama chat
+  (`delete_chat` tanpa keep_live untuk chat `bench`), gerbang dan jejaknya masuk sink/`test="bench"`, kalimat skripnya
+  tidak masuk profil belajar, database tidak bisa dimuat selama run jalan, dan chat uji sisa run yang mati (> 1 jam
+  tidak disentuh) dihapus saat bench dibuat atau dimulai. Chat dihapus di akhir kecuali dicentang "keep". Giliran
+  pemain di chat lain didahulukan; Stop tidak membatalkan pesan pemain yang antre. Waktu habis atau chat uji dihapus
+  dicatat sebagai error run.
+- **Audit (2 reviewer)**, sudah dibetulkan: koreksi hilang kalau balasan di-reroll; tanda rahasia palsu (kata benda
+  Jerman, judul lore, posesif, nama tempat, angka/tahun, kejadian biasa); cek lokasi dari catatan lama atau saat
+  pemain pindah bersama tokoh; cek barang dari inventory yang tidak pernah tercatat; pembicara salah ("Kamu mengguncang
+  Budi", makam); `source_turn` ikut ke chat lanjutan; `secrets_from` kebanjiran kejadian dan dedupe yang tidak pernah
+  cocok; catatan habis ikut `carry`; koreksi muncul sebagai memory bentrok; hitungan giliran idle memuat semua pesan;
+  memory user/kartu bocor dari chat uji dan jadi permanen saat dihapus; load database di tengah run; urutan probe
+  bocor; kata kunci "kopi" (kopi minuman) dan penyangkalan; gerbang/jejak bench terhitung sebagai data asli; Stop
+  membatalkan antrean pemain; `run_state` macet; chat uji yatim; perebutan antrean job checker; label jejak `correction`
+  dobel. Belum: penjaga yang jalan di belakang membaca pengetahuan dari head chat, bukan dari balasan yang diperiksa
+  (beda hanya kalau pemain geser versi di antaranya).
+

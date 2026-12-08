@@ -450,16 +450,34 @@ THREADS = Threads(STORE)
 
 class Relations:
     """How characters feel about each other, as a running score (-100..100) with the reason for every change,
-    on the active branch. 'player' is the player's character."""
+    on the active branch. 'player' is the player's character. A change can also name what a is to b from then on
+    (kind: family, friend, lover, ex, rival, enemy, mentor...): the latest named kind holds, so a bond that turns
+    (friend -> rival) is one more row, never a rewrite, and follows the branch like the score."""
+
+    KINDS = ("keluarga", "sahabat", "teman", "kekasih", "mantan", "rival", "musuh", "mentor", "murid", "atasan",
+             "bawahan", "rekan", "kenalan", "utang budi")
+    WORDS = {"family": "keluarga", "best friend": "sahabat", "friend": "teman", "lover": "kekasih", "partner": "kekasih",
+             "ex": "mantan", "enemy": "musuh", "student": "murid", "boss": "atasan", "subordinate": "bawahan",
+             "colleague": "rekan", "coworker": "rekan", "acquaintance": "kenalan", "debt": "utang budi",
+             "debtor": "utang budi"}
 
     def __init__(self, store):
         self.store = store
 
-    def change(self, chat_id, message_id, a, b, delta, reason="", world_time=""):
+    @classmethod
+    def norm_kind(cls, kind):
+        """A kind as stored: the Indonesian word for a known one, any other short label lowercased, '' for none."""
+        k = re.sub(r"\s+", " ", str(kind or "").strip().lower())[:30]
+        if k in ("none", "-", "tidak ada", "n/a", "null"):
+            return ""
+        return cls.WORDS.get(k, k)
+
+    def change(self, chat_id, message_id, a, b, delta, reason="", world_time="", kind=""):
         delta = max(-20.0, min(20.0, float(delta)))
-        return self.store.x("INSERT INTO relations_log (chat_id, message_id, a, b, delta, reason, world_time, created) "
-                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (chat_id, message_id, a, b, delta, (reason or "")[:300],
-                                                                str(world_time or ""), time.time()))
+        return self.store.x("INSERT INTO relations_log (chat_id, message_id, a, b, delta, reason, world_time, created, kind) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", (chat_id, message_id, a, b, delta, (reason or "")[:300],
+                                                                   str(world_time or ""), time.time(),
+                                                                   self.norm_kind(kind)))
 
     def log(self, chat_id):
         chats = self.store.lineage(chat_id)
@@ -471,13 +489,16 @@ class Relations:
         return [r for r in rows if not r["message_id"] or r["message_id"] in vis]
 
     def scores(self, chat_id):
-        """{(a, b): {"score", "last"}}: a's feeling toward b, with the latest reason."""
+        """{(a, b): {"score", "last", "kind"}}: a's feeling toward b, with the latest reason and the latest named
+        kind of bond ('' when none was named)."""
         out = {}
         for r in self.log(chat_id):
-            cur = out.setdefault((r["a"], r["b"]), {"score": 0.0, "last": ""})
+            cur = out.setdefault((r["a"], r["b"]), {"score": 0.0, "last": "", "kind": ""})
             cur["score"] = max(-100.0, min(100.0, cur["score"] + r["delta"]))
             cur["last"] = r["reason"]
             cur["mid"] = r["message_id"]
+            if r.get("kind"):
+                cur["kind"] = r["kind"]
         return out
 
     @staticmethod
@@ -860,10 +881,24 @@ class Notes:
             # until the player answers it; the note is read on the next `ttl` turns
             if users_after[i + 1] > r["ttl"]:
                 continue
-            out.append(r)
+            out.append({**r, "left": r["ttl"] - users_after[i + 1]})
         rank = {"high": 0, "mid": 1, "low": 2}
         out.sort(key=lambda r: (rank.get(r["severity"], 1), -r["id"]))
         return out[:limit]
+
+    def carry(self, old_chat, old_path, new_chat, new_mid):
+        """Continue in a new chat: the open notes the old chat's next turn would read go along, on the new chat's last
+        carried message, with the turns they had left. Returns how many."""
+        n = 0
+        for r in self.open(old_chat, old_path, limit=20):
+            if int(r.get("left") or 0) <= 0:
+                continue  # read for the last time on the old chat's last turn
+            self.store.x("INSERT INTO notes (chat_id, message_id, agent, kind, severity, who, text, evidence, fix, status, ttl, "
+                         "created) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)",
+                         (new_chat, new_mid, r["agent"], r["kind"], r["severity"], r["who"], r["text"], r["evidence"],
+                          r["fix"], int(r["left"]), time.time()))
+            n += 1
+        return n
 
     @staticmethod
     def line(r):
@@ -900,3 +935,224 @@ class Notes:
 
 NOTES = Notes(STORE)
 WORLD = World(STORE, CARDS, STORIES)
+
+class Invariants:
+    """Rules of the world the code checks after a turn, with no model call: the state ledger before and after the turn,
+    the events the turn recorded, and who speaks in the reply. Certain where the ledger is certain (it never guesses),
+    so a finding is a note on the board (agent "code") and a flag on the reply, never a rewrite:
+    - state: a character who was dead or unconscious before the turn and still is after it speaks;
+    - location: a character the ledger put somewhere else (lately, and after the player's own last move) speaks in the
+      player's scene (a phone, a letter or a radio in that paragraph is fine);
+    - item: the turn took an item from someone whose recorded inventory did not hold it (an inventory never recorded
+      proves nothing: the cards may give them things the ledger never saw);
+    - time: the player moved between two places faster than the world card's travel time, or the clock went back;
+    - knowledge: a character's own words carry a telltale of a secret they do not hold (a code, a number, a rare name
+      that is no person's or place's): the guard reads meaning, this catches the exact leak. Mid, not high: a telltale
+      can be a coincidence.
+    Speech is given to a character only when the sentence leading into a quote or the one after it names them alone, and
+    the player ("you", "kamu", the persona) is not the one acting there."""
+
+    DEAD = ("mati", "tewas", "meninggal", "dead")
+    OUT = ("pingsan", "unconscious")
+    REMOTE = re.compile(r"(?i)\b(telepon|telpon|ponsel|hp|handphone|video ?call|panggilan|phone|call(?:ed|ing)?|anruf|"
+                        r"telefon\w*|handy|walkie|radio|surat|letter|brief|pesan|message|nachricht|chat|sms|whatsapp|wa|"
+                        r"speaker|interkom|intercom|rekaman|recording|voicemail|mimpi|dream|traum|ingatan|kenangan|"
+                        r"flashback|memory|erinnerung|makam|kuburan|nisan|jasad|mayat|jenazah|pemakaman|grave|tomb|"
+                        r"funeral|corpse|body|grab|friedhof|beerdigung|leiche|foto|photo|bild)\b")
+    # a sentence whose subject is the player's side: a quote beside it may be theirs
+    YOU_ACTS = re.compile(r"(?i)^\W*(you|kamu|kau|engkau|anda|du|ihr)(?!\w)")
+    QUOTE = re.compile(r'["“„«»]([^"“”„«»\n]{2,400})["”“«»]')
+    # speech given to the player's side outside the quotes ("katamu", "you whisper", "sagst du"): the line may be theirs
+    YOU = re.compile(r"(?i)(?<!\w)((kata|tanya|jawab|bisik|seru|ucap|teriak|gumam|balas)mu|(kamu|kau|anda) (ber)?(kata|bilang|"
+                     r"tanya|jawab|bisik|seru|ucap|teriak|gumam|balas)\w*|you (say|said|ask|asked|whisper\w*|repl\w+|tell|told|"
+                     r"shout\w*|mutter\w*|answer\w*|call\w*)|(sagst|fragst|flüsterst|antwortest|rufst) du|du (sagst|fragst|"
+                     r"flüsterst|antwortest|rufst))(?!\w)")
+
+    def __init__(self, world, store):
+        self.world, self.store = world, store
+
+    @staticmethod
+    def _norm(s):
+        return re.sub(r"\s+", " ", str(s or "").strip().lower())
+
+    @classmethod
+    def same_place(cls, a, b):
+        a, b = cls._norm(a), cls._norm(b)
+        if not a or not b:
+            return True  # unknown: never a finding
+        if a == b:
+            return True
+        short, long_ = sorted((a, b), key=len)
+        return long_.startswith(short) and long_[len(short)] in " ,-/(:" or short in long_
+
+    SENT = re.compile(r"(?<=[.!?…])\s+")
+
+    @classmethod
+    def speakers(cls, text, cards):
+        """{card name: {line, para}} of characters who speak in a reply: for each quote, the sentence leading into it and
+        the one after it name only that character (a possessive like "Budi's grave" is no speaker), and neither names the
+        player's character, gives the line to "you" or has "you" acting. Unclear quotes are left out."""
+        cast = {ch["name"]: [ch["name"]] + [a for a in (ch["data"].get("aliases") or []) if a] for ch in cards.get("character", [])}
+        persona = cards.get("persona") or {}
+        pnames = [persona.get("name")] + list(((persona.get("data") or {}).get("aliases")) or []) if persona.get("name") else []
+
+        def pat(names):
+            names = sorted({str(n).lower() for n in names if n and len(str(n)) >= 2}, key=len, reverse=True)
+            return re.compile(r"(?<!\w)(?:" + "|".join(re.escape(n) for n in names) + r")(?!\w)(?!['’]s\b)") if names else None
+        pats = {name: pat(ns) for name, ns in cast.items()}
+        ppat = pat(pnames)
+        out = {}
+        for para in (text or "").split("\n\n"):
+            spans = list(cls.QUOTE.finditer(para))
+            if not spans or para.lstrip().lower().startswith(("player:", "you:")):
+                continue
+            for k, m in enumerate(spans):
+                lo = spans[k - 1].end() if k else 0
+                hi = spans[k + 1].start() if k + 1 < len(spans) else len(para)
+                before = [s for s in cls.SENT.split(para[lo:m.start()].strip()) if s.strip()]
+                after = [s for s in cls.SENT.split(para[m.end():hi].strip()) if s.strip()]
+                lead, tail = (before[-1] if before else "").lower(), (after[0] if after else "").lower()
+                ctx = f"{lead} {tail}"
+                named = [name for name, p in pats.items() if p and p.search(ctx)]
+                if len(named) != 1 or (ppat and ppat.search(ctx)) or cls.YOU.search(ctx) \
+                        or cls.YOU_ACTS.search(lead) or cls.YOU_ACTS.search(tail):
+                    continue
+                out.setdefault(named[0], {"line": " ".join(m.group(1).split())[:160], "para": para})
+        return out
+
+    @classmethod
+    def _has(cls, inv, item):
+        it = cls._norm(item)
+        for x in inv or []:
+            x = cls._norm(x)
+            if x and it and (x == it or x in it or it in x):
+                return True
+        return False
+
+    @staticmethod
+    def telltales(text, names=(), strong_only=False):
+        """Words of a secret that give it away when someone repeats them: letters with a digit ("Elang-42", "B7"), a
+        number of four or more digits that is no year, a hyphenated word with an uncommon part, or (unless strong_only) a capitalised word
+        inside a sentence that is no person's or place's name (`names`), not common in German, English or Indonesian
+        (German capitalises every noun), and never written lowercase in the same text. Lowercased."""
+        skip = {str(n).lower() for n in names if n}
+        src = text or ""
+        lower_seen = {w for w in re.findall(r"\b[a-zäöüß][\w'’-]*", src)}
+        out = set()
+
+        def rare(x):
+            return len(x) >= 4 and all(Freq.zipf(x, code) < 3.0 for code in Freq.LANGS)
+        for m in re.finditer(r"[\w][\w'’-]*", src):
+            w = m.group(0).strip("-'’")
+            w = re.sub(r"['’]s$", "", w)  # Hans Weber's -> Weber
+            low = w.lower()
+            code = any(ch.isdigit() for ch in w) and any(ch.isalpha() for ch in w)  # "B7", "Elang-42"
+            if (len(w) < 3 and not code) or low in skip or low in TXT.ALL_STOP:
+                continue
+            if w.isdigit():
+                if len(w) >= 4 and not (len(w) == 4 and 1800 <= int(w) <= 2199):
+                    out.add(low)
+                continue
+            if code or ("-" in w and any(rare(p) for p in low.split("-") if p not in skip)):
+                out.add(low)  # "anak-anak", "well-known": common parts, no telltale
+                continue
+            if strong_only or "-" in w:
+                continue
+            prev = src[:m.start()].rstrip()
+            mid_sentence = bool(prev) and prev[-1] not in ".!?:\"“„«»\n"
+            if w[0].isupper() and mid_sentence and rare(low) and low not in lower_seen:
+                out.add(low)
+        return out
+
+    def check(self, chat_id, cards, path, start, end, card_ids=()):
+        """Findings [{kind, who, text, evidence, fix, severity}] for the turn path[start:end + 1]."""
+        ids = [x["id"] for x in path]
+        if not path or start > end:
+            return []
+        reply = "\n\n".join(x["content"] for x in path[start:end + 1] if x["role"] == "assistant" and (x["content"] or "").strip())
+        before = self.world.state(chat_id, ids[:start])
+        after = self.world.state(chat_id, ids[:end + 1])
+        out = []
+        speak = self.speakers(reply, cards)
+        here = (after["status"].get("player") or {}).get("location")
+        for name, sp in speak.items():
+            b, a = before["status"].get(name) or {}, after["status"].get(name) or {}
+            kb, ka = self._norm(b.get("keadaan")), self._norm(a.get("keadaan"))
+            remote = bool(self.REMOTE.search(sp["para"]))
+            if kb in self.DEAD and ka in self.DEAD and not remote:
+                out.append({"kind": "state", "who": name, "severity": "high", "evidence": sp["line"],
+                            "text": f"{name} is dead in the story's record, yet speaks in this reply.",
+                            "fix": f"{name} cannot speak or act; others may remember or mention them."})
+            elif kb in self.OUT and ka in self.OUT and not remote:
+                out.append({"kind": "state", "who": name, "severity": "mid", "evidence": sp["line"],
+                            "text": f"{name} is unconscious in the story's record, yet speaks in this reply.",
+                            "fix": f"Show {name} waking up first, or keep them silent."})
+            loc = a.get("location")
+            seen = (after.get("seen_at") or {}).get(name, {}).get("location")
+            moved = (after.get("seen_at") or {}).get("player", {}).get("location")
+            fresh = seen and (after["time"] - seen).total_seconds() < World.SCHEDULE_STALE_HOURS * 3600 \
+                and (moved is None or seen >= moved)
+            player_moved = not self.same_place((before["status"].get("player") or {}).get("location"), here)
+            if here and loc and fresh and not remote and not player_moved and not self.same_place(loc, here):
+                out.append({"kind": "location", "who": name, "severity": "mid", "evidence": sp["line"],
+                            "text": f"{name} speaks in the player's scene ({here}), but the record has them at {loc}.",
+                            "fix": f"Narrate {name} arriving (and record the move), or keep them where they are."})
+        # knowledge: a speaker's own words repeat a telltale of a secret they do not hold (learned before this turn)
+        people = [n for ch in cards.get("character", []) for n in [ch["name"], *(ch["data"].get("aliases") or [])]] + \
+            [n for n in [(cards.get("persona") or {}).get("name")] if n]
+        places = [r[k] for r in Cards.table_rows(((cards.get("world") or {}).get("data") or {}).get("locations") or [],
+                                                  ["dari", "ke", "menit"]) for k in (0, 1)] + \
+            [v.get("location") for v in after["status"].values() if isinstance(v.get("location"), str)] + \
+            [ch["name"] for ch in cards.get("location", [])]
+        known_words = {w.lower() for n in people + places if n for w in re.findall(r"[\w'’-]+", str(n))}
+        for name, sp in speak.items():
+            said = " ".join(self.QUOTE.findall(sp["para"])).lower()
+            if not said:
+                continue
+            for secret in KNOW.secrets_from(chat_id, name, ids[:start], card_ids, limit=12, raw=True):
+                tells = self.telltales(secret["text"], known_words, strong_only=secret["source"] == "event")
+                hit = sorted(t for t in tells if re.search(r"(?<!\w)" + re.escape(t) + r"(?!\w)", said))
+                if hit:
+                    out.append({"kind": "knowledge", "who": name, "severity": "mid", "evidence": sp["line"],
+                                "text": f"{name} says '{hit[0]}', from something they do not know ({secret['text'][:120]}).",
+                                "fix": f"{name} cannot know this unless someone tells them in the story."})
+                    break
+        # items: replay this turn's inventory changes on top of the state before it
+        turn_ids = set(ids[start:end + 1])
+        inv = {k: list(v.get("inventory") or []) if isinstance(v.get("inventory"), list) else
+               ([v["inventory"]] if v.get("inventory") else []) for k, v in before["status"].items()}
+        rows = self.store.q(f"SELECT * FROM status_events WHERE field = 'inventory' AND message_id IN "
+                            f"({','.join('?' * len(turn_ids))}) ORDER BY id", sorted(turn_ids)) if turn_ids else []
+        recorded = {k for k, v in inv.items() if v}  # an inventory the ledger never saw proves nothing
+        for r in rows:
+            try:
+                val = json.loads(r["value"])
+            except ValueError:
+                continue
+            items = [str(x) for x in (val if isinstance(val, list) else [val]) if str(x).strip()]
+            cur = inv.setdefault(r["subject"], [])
+            if r["op"] == "add":
+                cur += [x for x in items if not self._has(cur, x)]
+            elif r["op"] == "remove":
+                missing = [x for x in items if not self._has(cur, x)]
+                if missing and r["subject"] in recorded:
+                    who = "the player" if r["subject"] == "player" else r["subject"]
+                    out.append({"kind": "item", "who": r["subject"], "severity": "mid", "evidence": r["reason"] or "",
+                                "text": f"This turn took {', '.join(missing[:3])} from {who}, who was not carrying it.",
+                                "fix": "Use only what a character carries; if they picked it up earlier, record it first."})
+                cur[:] = [x for x in cur if not any(self._has([x], y) for y in items)]
+            else:
+                inv[r["subject"]] = items
+        # time: the clock never runs back, and a trip takes its time
+        mins = (after["time"] - before["time"]).total_seconds() / 60
+        if mins < -1:
+            out.append({"kind": "time", "who": "", "severity": "mid", "evidence": f"{before['time_text']} -> {after['time_text']}",
+                        "text": f"The clock went back from {before['time_text']} to {after['time_text']}.",
+                        "fix": "Time only moves forward; tell a flashback as a memory instead."})
+        pa, pb = (before["status"].get("player") or {}).get("location"), here
+        trip = self.world.travel_minutes(cards, pa, pb) if pa and pb and not self.same_place(pa, pb) else None
+        if trip and 0 <= mins < trip * 0.5:
+            out.append({"kind": "time", "who": "player", "severity": "mid", "evidence": f"{pa} -> {pb}",
+                        "text": f"The player went from {pa} to {pb} in {mins:.0f} minutes; the trip takes about {trip}.",
+                        "fix": f"Let the trip take its time (about {trip} minutes), or say how it was faster."})
+        return out
