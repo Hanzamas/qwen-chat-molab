@@ -715,7 +715,7 @@ function render({ model, el }) {
     const think = it.reasoning ? thinkBlock(`${k}-th`, it.reasoning, `Thought${it.stats && it.stats.think_s ? ` for ${it.stats.think_s.toFixed(0)} s` : ""}`) : "";
     const dice = (it.dice || []).map((d) => `<span class="qr-dice ${d.success ? "ok" : "bad"}">${icon("dice")}${esc(d.event)} · ${Math.round(d.odds * 100)}% · ${d.success ? "success" : "failed"}</span>`).join("");
     const flags = (it.flags || []).map((f) => `<span class="qr-flag" title="${esc(f.text)}">${icon("warn")}${esc(f.text.length > 70 ? f.text.slice(0, 70) + "…" : f.text)}</span>`).join("");
-    const cont = (it.continuity || []).map((x) => `<div class="qr-fact">${icon("warn")}<div><b>${esc(x.kind)}${x.who ? ` · ${esc(x.who)}` : ""}</b><br>${esc(x.text)}${x.fix ? ` <span class="qr-muted">→ ${esc(x.fix)}</span>` : ""}</div></div>`).join("");
+    const cont = [...(it.continuity || []), ...(it.guard || []).map((x) => ({ ...x, kind: `${x.kind === "acts_for_player" ? "plays the player" : x.kind}${x.severity === "high" ? " (severe)" : ""}` }))].map((x) => `<div class="qr-fact">${icon("warn")}<div><b>${esc(x.kind)}${x.who ? ` · ${esc(x.who)}` : ""}</b><br>${esc(x.text)}${x.fix ? ` <span class="qr-muted">→ ${esc(x.fix)}</span>` : ""}</div></div>`).join("");
     const facts = cont + (it.fact_warnings || []).map((f) => `<div class="qr-fact">${icon("flag")}<div><b>${esc(f.claim)}</b><br>${esc(f.correction)} ${f.source && /^https?:/.test(f.source) ? `<a href="${esc(f.source)}" target="_blank" rel="noopener noreferrer">source</a>` : esc(f.source || "")}</div></div>`).join("");
     const choices = it.choices && it.choices.problems && it.root === state.lastBot ? `<div class="qr-choices">${it.choices.problems.map((p, pi) => `
       <div class="qr-problem"><div class="qr-q">${esc(p.question)}</div>
@@ -2736,7 +2736,7 @@ function render({ model, el }) {
   // ---- the Debug tab: the trace of the model requests (what each was for, time, tokens, what the checks caught) ----
   const LANE_NAMES = { 0: "story", 1: "asked", 5: "background" };
   const KIND_NAMES = { story: "Story reply", chat: "Chat reply", state: "State check", choices: "Choices", fact: "Fact check",
-    continuity: "Continuity check", speaker: "Next speaker", quest: "Quest", judge: "Quest judge", claim: "Quest check",
+    continuity: "Continuity check", guard: "Character guard", gm_brief: "GM plan", speaker: "Next speaker", quest: "Quest", judge: "Quest judge", claim: "Quest check",
     boss: "Boss", rarity: "Word rarity", correction: "Correction", translate: "Translation", word_order: "Word order",
     study: "Study", help_write: "Writing help", switch: "Sentence work", meanings: "Meanings", challenge: "Challenge", quiz: "Quick question",
     tune: "Tuning", other: "Other" };
@@ -2746,7 +2746,7 @@ function render({ model, el }) {
   function askTrace() { state.traceWait = true; ask("trace", "trace", { kind: state.traceKind || null }); }
   function traceReqHTML(r) {
     if (r.kind === "tune") return `<li>${esc(["Tuning", ...(Array.isArray(r.reasons) ? r.reasons : [])].join(" · "))}</li>`;
-    const bits = [kindName(r.kind) + (r.by ? ` (${r.by})` : ""), `${LANE_NAMES[r.lane] ?? `lane ${r.lane ?? "?"}`} lane`, secs(r.ms)];
+    const bits = [kindName(r.kind) + (r.by ? ` (${r.by})` : ""), `${LANE_NAMES[r.lane] ?? `lane ${r.lane ?? "?"}`} lane` + (r.slot != null ? ` · slot ${r.slot}` : ""), secs(r.ms)];
     if (r.prompt_tokens != null || r.output_tokens != null) bits.push(`${fmtN(r.prompt_tokens)} in, ${fmtN(r.output_tokens)} out`);
     if ((Number(r.try) || 1) > 1) bits.push(`try ${r.try}`);
     if (r.test) bits.push(r.test === "bench" ? "bench" : "quality test");
@@ -2818,8 +2818,11 @@ function render({ model, el }) {
       const k = `tr-${g.turn}`, rs = Array.isArray(g.requests) ? g.requests : [];
       const ms = rs.reduce((a, r) => a + (Number(r.ms) || 0), 0), tries = Math.max(1, ...rs.map((r) => Number(r.try) || 1));
       const caught = rs.some((r) => Array.isArray(r.gates) && r.gates.length);
-      return `<details class="qr-tr-turn" data-key="${esc(k)}" ${state.open.has(k) ? "open" : ""}><summary>${icon("right", "qr-sum-i")}<span>${esc(clock(g.at))} · ${fmtN(rs.length)} ${rs.length === 1 ? "request" : "requests"} · ${secs(ms)}${tries > 1 ? ` · ${tries} tries` : ""}${caught ? " · caught" : ""}</span></summary>
-        <ul class="qr-tr-reqs">${rs.map(traceReqHTML).join("")}</ul></details>`;
+      const checks = Array.isArray(g.checks) ? g.checks : [], notes = Array.isArray(g.notes) ? g.notes : [];
+      const high = notes.filter((n) => n.severity === "high").length;
+      const notesHTML = notes.length ? `<li><b>Blackboard</b> (${fmtN(notes.length)} ${notes.length === 1 ? "note" : "notes"})<ul>${notes.map((n) => `<li class="${n.severity === "high" ? "bad" : ""}">${esc(`[${n.severity}] ${n.agent} · ${n.kind}${n.who ? ` · ${n.who}` : ""}: ${n.text}${n.fix ? ` → ${n.fix}` : ""}${n.status !== "open" ? ` (${n.status})` : ""}`)}</li>`).join("")}</ul></li>` : "";
+      return `<details class="qr-tr-turn" data-key="${esc(k)}" ${state.open.has(k) ? "open" : ""}><summary>${icon("right", "qr-sum-i")}<span>${esc(clock(g.at))} · ${fmtN(rs.length)} ${rs.length === 1 ? "request" : "requests"} · ${secs(ms)}${tries > 1 ? ` · ${tries} tries` : ""}${caught ? " · caught" : ""}${checks.length ? ` · ${fmtN(checks.length)} later ${checks.length === 1 ? "check" : "checks"}` : ""}${notes.length ? ` · ${fmtN(notes.length)} ${notes.length === 1 ? "note" : "notes"}${high ? ` (${high} severe)` : ""}` : ""}${g.revised ? " · revised" : ""}</span></summary>
+        <ul class="qr-tr-reqs">${rs.map(traceReqHTML).join("")}${checks.map(traceReqHTML).join("")}${notesHTML}</ul></details>`;
     };
     const other = Array.isArray(t.other) ? t.other : [];
     return `${sumHTML}<p><b>Last turns</b> <span class="qr-muted">(newest first)</span></p>${turns.length ? turns.map(turnHTML).join("") : `<p class="qr-muted">No turns yet.</p>`}
@@ -2832,15 +2835,15 @@ function render({ model, el }) {
     const p = boot.presets.find((x) => x.name === sel) || boot.presets[0];
     const ctxs = Object.entries(boot.ctx_choices || {}).filter(([, v]) => v <= p.yarn_max);
     return `<section><h4>Server</h4><div class="qr-srv"><i class="qr-dot ${s.phase === "ready" ? "ok" : s.phase === "failed" ? "bad" : s.phase === "idle" ? "off" : "wait"}"></i>
-        <b>${esc(s.preset || "None")}</b> <span class="qr-muted">${esc(s.phase || "")}${s.ctx ? ` · ${fmtN(s.ctx)} token` : ""}${s.mtp ? " · MTP" : ""}${s.embed ? ` · embedder ${s.embed_ready ? "ready" : "loading"}` : ""}</span></div>
+        <b>${esc(s.preset || "None")}</b> <span class="qr-muted">${esc(s.phase || "")}${s.ctx ? ` · ${fmtN(s.ctx)} token` : ""}${s.mtp ? " · MTP" : ""}${s.embed ? ` · embedder ${s.embed_ready ? "ready" : "loading"}${s.rerank_state && s.rerank_state !== "off" ? ` · reranker ${s.rerank_state}` : ""}` : ""}</span></div>
       ${(s.warnings || []).map((w) => `<div class="qr-flag">${icon("warn")}${esc(w)}</div>`).join("")}${s.error ? `<pre class="qr-error">${esc(s.error)}</pre>` : ""}
       <div class="qr-muted qr-gpu">${s.gpu ? `GPU ${s.gpu.util.toFixed(0)}% · VRAM ${s.gpu.used_gb.toFixed(1)} / ${s.gpu.total_gb.toFixed(0)} GB` : ""}</div>
       ${s.installed ? "" : `<div class="qr-flag">${icon("warn")}Not installed. Click Install in the model server cell.</div>`}</section>
       <section><h4>Switch model</h4><label>Model<select class="qr-model-sel">${boot.presets.map((x) => `<option ${x.name === sel ? "selected" : ""}>${esc(x.name)}</option>`).join("")}</select></label>
-      <label>Context<select class="qr-ctx-sel">${ctxs.map(([k, v]) => `<option value="${v}" ${v === (state.modelCtx || s.ctx || (p.max_ctx > 262144 ? p.max_ctx : 524288)) ? "selected" : ""}>${esc(k)}</option>`).join("")}</select></label>
+      <label>Context<select class="qr-ctx-sel">${ctxs.map(([k, v]) => `<option value="${v}" ${v === (state.modelCtx || s.ctx || (p.max_ctx >= 409600 ? 409600 : p.max_ctx)) ? "selected" : ""}>${esc(k)}</option>`).join("")}</select></label>
       ${p.yarn_exp ? '<div class="qr-help">Above 262K this uses YaRN without an official recipe for this model (experimental).</div>' : ""}
       <label class="qr-check"><input type="checkbox" class="qr-mtp" ${state.modelMtp === false ? "" : "checked"}> MTP</label><label class="qr-check"><input type="checkbox" class="qr-emb" ${state.modelEmb === false ? "" : "checked"}> Embedder</label>
-      <select class="qr-emb-model">${["0.6B", "4B"].map((m) => `<option ${m === (state.modelEmbModel || s.embed_model || "0.6B") ? "selected" : ""}>${m}</option>`).join("")}</select>
+      <select class="qr-emb-model">${["0.6B", "4B"].map((m) => `<option ${m === (state.modelEmbModel || s.embed_model || s.embed_default || "4B") ? "selected" : ""}>${m}</option>`).join("")}</select>
       <div class="qr-help">Switching models reprocesses the whole context on the next turn (several minutes for a long chat).</div>
       <div class="qr-row"><button class="qr-btn qr-primary" data-act="model-start">${icon("cpu")}Start</button><button class="qr-btn qr-danger" data-act="model-stop">Stop</button></div></section>`;
   }
@@ -4102,7 +4105,7 @@ function render({ model, el }) {
       }
       if (state.tab !== "model" || drawer.hidden) return;
       const s = get("server");
-      const k = JSON.stringify([s.phase, s.preset, s.ctx, s.mtp, s.embed, s.embed_ready, s.embed_model, s.error, s.warnings, s.installed]);
+      const k = JSON.stringify([s.phase, s.preset, s.ctx, s.mtp, s.embed, s.embed_ready, s.rerank_ready, s.rerank_state, s.embed_model, s.error, s.warnings, s.installed]);
       if (k !== state.srvKey) { state.srvKey = k; renderDrawer(); return; }
       const g = dbody.querySelector(".qr-gpu");  // only the GPU line changed: leave the form as it is
       if (g) g.textContent = s.gpu ? `GPU ${s.gpu.util.toFixed(0)}% · VRAM ${s.gpu.used_gb.toFixed(1)} / ${s.gpu.total_gb.toFixed(0)} GB` : "";

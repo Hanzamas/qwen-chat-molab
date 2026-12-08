@@ -674,6 +674,12 @@ class Prompt:
             lines.append(f"Travel times from {here}: " + ", ".join(f"{p} {m} minutes" for p, m in trips[:8])
                          + " (use world_advance to match the trip)")
         present = self.present_characters(c, recent, where)
+        # What the lookups below search with: the player's words and the last reply, plus who is in the scene, where,
+        # and the threads that press. The player's line alone ("ok, let's go") finds nothing; the scene does.
+        plan = next((x for x in (extra or []) if isinstance(x, str) and x.startswith(self.GM_PLAN_HEAD)), "")
+        scene_q = self.scene_query(user_text + ("\n" + plan.split("): ", 1)[-1][:400] if plan else ""), path, present,
+                                   here, threads)
+        used["scene_query"] = scene_q[:600]
         before = self._present_before(path)
         frozen_full = self.frozen_full(c)
         pcard = c["cards"].get("persona") or {}
@@ -701,6 +707,10 @@ class Prompt:
                 known = self.world.world_events(chat_id, ids, who=ch["name"], limit=3)
                 if known:
                     bits.append("recently learned: " + "; ".join(e["text"][:200] for e in known))
+            voice = self.voice_lines(c, path, ch, scene_q, k=2)
+            if voice:
+                bits.append("how they have actually sounded in this story (keep this voice, do not copy the lines): "
+                            + " / ".join(f'"{v}"' for v in voice))
             if ch["name"] not in frozen_full:  # a large cast: this one's core card is not in the system prompt
                 core = self.cards.render(ch, limit=3000)
                 if core:
@@ -732,18 +742,31 @@ class Prompt:
             if subject.lower() in low or (here and loc and loc == str(here).strip().lower()):
                 lines.append(f"Character without a card, {subject}: status "
                              + self.status_json(fields, st["seen_at"].get(subject), st["time"])[:600])
-        lore = self.mem.lore_triggered(c["mem"]["card_ids"], recent)
+        lore = self.mem.lore_triggered(c["mem"]["card_ids"], recent + "\n" + scene_q[:600], query=scene_q)
         if lore:
             lines.append("Related lore:\n" + "\n".join(
                 f"- {e['title']}{' (SECRET, known only to: ' + e['known_to'] + ')' if e.get('known_to') else ''}: {e['text'][:600]}"
                 for e in lore))
         world = c["cards"].get("world")
-        facts = self.mem.fact_lookup(user_text, world["id"] if world else None, limit=5)
+        facts = self.mem.fact_lookup(user_text if len(user_text.split()) >= 6 else scene_q, world["id"] if world else None,
+                                     empty_ok=True,
+                                     limit=5)
         if facts:
             lines.append("Fact book:\n" + "\n".join(f"- {f['claim']} ({f['source_title'] or f['source_url']})" for f in facts))
-        recall = self.mem.recall(recent, c["mem"], exclude=self.frozen_memory_ids(chat_id, system))
+        recall = self.mem.recall(scene_q, c["mem"], exclude=self.frozen_memory_ids(chat_id, system))
         if recall:
             lines.append("Relevant memory:\n" + "\n".join(f"- (#{r['id']}) {r['text']}" for r in recall))
+        earlier = self.earlier_scenes(chat_id, path, scene_q)
+        if earlier:
+            # the turns compaction took out of the history: what they said is found and shown here, so the model does
+            # not have to think of calling history_search itself
+            lines.append("From earlier in this story (no longer in the history above; it happened, keep it consistent):\n"
+                         + "\n".join(f"- [{e['where']}] {e['text']}" for e in earlier))
+            used["earlier"] = [e["id"] for e in earlier]
+        dormant = self.dormant_thread(chat_id, path, threads, st)
+        if dormant:
+            lines.append("A story thread left hanging for a while (bring it back only when it fits the scene naturally; "
+                         "do not force it): " + THREADS.line(dormant).lstrip("- "))
         if c["settings"].get("note"):
             lines.append("Author's note: " + c["settings"]["note"])
         if (self.gm(c).get("state_check") or "ya") == "ya":
@@ -777,6 +800,242 @@ class Prompt:
             lines.append(x)
         return ("\n\n".join(lines), used)
 
+    # ---------- what the lookups search with, and what they find ----------
+
+    @staticmethod
+    def scene_query(user_text, path, present=(), here=None, threads=()):
+        """The query for memory, facts, lore and earlier scenes: the player's message, who is in the scene, where, the
+        threads that press, and the end of the last reply. The player's words come first: word search takes the first
+        20 words and every cut keeps the start."""
+        prev = ""
+        for m in reversed(path[:-1] if path and path[-1]["role"] == "user" else path):
+            if m["role"] == "assistant" and (m.get("content") or "").strip():
+                prev = m["content"].strip()[-900:]
+                break
+        bits = [user_text or ""]
+        names = [ch["name"] for ch in present][:6]
+        if names:
+            bits.append("In the scene: " + ", ".join(names))
+        if here:
+            bits.append(f"Place: {here}")
+        hot = [r["title"] for r in (threads or []) if r.get("overdue") or r.get("due_soon")][:3]
+        if hot:
+            bits.append("Pressing: " + "; ".join(hot))
+        if prev:
+            bits.append(prev)
+        return "\n".join(b for b in bits if b).strip()
+
+    def earlier_scenes(self, chat_id, path, query, k=3, max_chars=480):
+        """Pieces of the turns that compaction took out of the history (before the latest summary on the path) that
+        the scene needs: found by words and meaning, then read by the reranker. Only when the reranker confirms them
+        (a weak match is worse than nothing: it makes the model invent a link)."""
+        if not query.strip() or not RERANK.ready():
+            return []
+        ids = [m["id"] for m in path]
+        pos = {mid: i for i, mid in enumerate(ids)}
+        cut = -1
+        for s in self.store.q("SELECT node_id, level FROM summaries WHERE chat_id = ?", (chat_id,)):
+            if s["node_id"] in pos and s["level"] in ("chunk", "era"):
+                cut = max(cut, pos[s["node_id"]])
+        if cut < 0:
+            return []  # nothing was compacted: everything is still in the history
+        old = {m["id"]: m for m in path[:cut + 1] if m["role"] in ("user", "assistant") and (m.get("content") or "").strip()}
+        if not old:
+            return []
+        cands = {}
+        q = TXT.fts_query(query[:600])
+        if q:
+            for r in self.store.q("SELECT m.id FROM messages_fts JOIN messages m ON m.id = messages_fts.rowid "
+                                  "WHERE messages_fts MATCH ? AND m.chat_id IN (" + ",".join("?" * len(self.store.lineage(chat_id)))
+                                  + ") ORDER BY bm25(messages_fts) LIMIT 60", [q] + list(self.store.lineage(chat_id))):
+                if r["id"] in old:
+                    cands.setdefault(r["id"], None)
+        if EMB.ready():
+            allowed = {m * 100 + i for m in old for i in range(20)}
+            for ref, s in EMB.search("msg", query[:1500], limit=40, allowed=allowed):
+                if s > 0.3:
+                    cands.setdefault(ref // 100, ref % 100)
+        pieces = []
+        for mid, chunk in list(cands.items())[:Reranker.MAX_DOCS]:
+            parts = Memory.chunks(old[mid]["content"])
+            text = parts[chunk] if chunk is not None and chunk < len(parts) else max(
+                parts, key=lambda p: TXT.overlap(query, p)) if parts else ""
+            if text.strip():
+                pieces.append({"id": mid, "text": text})
+        got, scores = RERANK.rank(query, pieces, lambda p: p["text"], floor=0.35)
+        if scores is None:
+            return []
+        out = []
+        for p in got[:k]:
+            t = " ".join(p["text"].split())
+            out.append({"id": p["id"], "where": f"turn {pos[p['id']] + 1}",
+                        "text": t[:max_chars] + ("…" if len(t) > max_chars else "")})
+        return out
+
+    _QUOTE = re.compile(r'["“„«»]([^"“”„«»\n]{12,260})["”“«»]')
+
+    def voice_lines(self, c, path, ch, query="", k=2, scan=200):
+        """The voice bank: lines this character really said in this story (a paragraph that names only them and quotes
+        speech), newest first, the ones closest to the scene first when the reranker runs. Card examples are not
+        repeated here (they are on the card)."""
+        cast = {x["name"]: [x["name"]] + [a for a in (x["data"].get("aliases") or []) if a] for x in c["cards"]["character"]}
+        mine = cast.get(ch["name"]) or [ch["name"]]
+        others = [n for name, ns in cast.items() if name != ch["name"] for n in ns]
+        persona = c["cards"].get("persona") or {}
+        if persona.get("name"):  # a paragraph with the player's character may quote the player, not this one
+            others += [persona["name"]] + [a for a in ((persona.get("data") or {}).get("aliases") or []) if a]
+        own = {n.lower() for n in mine if n}
+        others = [n for n in others if n and n.lower() not in own]  # a shared family name is not someone else
+
+        def pattern(names):
+            names = sorted({n.lower() for n in names if n and len(n) >= 2}, key=len, reverse=True)
+            return re.compile(r"(?<!\w)(?:" + "|".join(re.escape(n) for n in names) + r")(?!\w)") if names else None
+        p_mine, p_others = pattern(mine), pattern(others)
+
+        def named(text, p):
+            return bool(p and p.search(text.lower()))
+        cache = self.__dict__.setdefault("_voice_cache", {})
+        key = (path[-1]["id"] if path else 0, len(path), hash(path[-1].get("content") or "") if path else 0, ch["name"], tuple(sorted(set(mine))), tuple(sorted(set(others))), scan)
+        found = cache.get(key)
+        if found is None:
+            found = self._voice_scan(path, p_mine, p_others, named, scan)
+            if len(cache) > 64:
+                cache.clear()
+            cache[key] = found
+        found = list(found)
+        if not found:
+            return []
+        samples = {str(s).strip() for s in (ch["data"].get("speech_samples") or [])}
+        found = [f for f in found if f not in samples]
+        if query and len(found) > k:
+            got, scores = RERANK.rank(query, found, lambda s: s)
+            if scores is not None:
+                found = got
+        return found[:k]
+
+    def _voice_scan(self, path, mine, others, named, scan):
+        found = []
+        seen = 0
+        for m in reversed(path):
+            if m["role"] != "assistant" or m.get("ooc") or (m.get("meta") or {}).get("carry_over") \
+                    or not (m.get("content") or "").strip():
+                continue  # (a carried-over recap quotes the player as much as anyone)
+            seen += 1
+            if seen > scan:
+                break
+            for para in m["content"].split("\n\n"):
+                if para.lstrip().lower().startswith(("player:", "you:")):
+                    continue
+                # who the paragraph is about, read outside the quotes: speech may name the one spoken to
+                bare = self._QUOTE.sub(" ", para)
+                if not named(bare, mine) or named(bare, others):
+                    continue
+                for q in self._QUOTE.findall(para):
+                    q = " ".join(q.split())
+                    if len(q.split()) >= 3 and q not in found:
+                        found.append(q)
+            if len(found) >= 40:
+                break
+        return found
+
+    def dormant_thread(self, chat_id, path, threads, st):
+        """Every sixth turn: the oldest open thread nobody mentioned in the last 40 messages (a promise, a debt, a
+        person who left), so a long story comes back to its hooks instead of forgetting them."""
+        if not threads or (st.get("turn", 0) + 1) % 6:
+            return None
+        recent = " ".join((m.get("content") or "") for m in path[-40:]).lower()
+        for r in sorted(threads, key=lambda r: r["id"]):
+            if r.get("overdue") or r.get("due_soon"):
+                continue
+            words = [w for w in TXT.content_words(r["title"]) if len(w) > 3]
+            if words and not any(w in recent for w in words):
+                return r
+        return None
+
+    GM_PLAN_HEAD = "GM plan for this turn"
+    RERANK_BUDGET = 6.0  # seconds of reranking per prompt (recall, lore, voices...): after it, plain order
+
+    AUDIT_SYSTEM = ("""You check one reply of an interactive story for its author. You read a small, focused context: the
+story's chronicle (the same summary every agent reads), the people involved, the recent turns, and the reply to check.
+Judge only what that context shows. Be strict about clear errors and quiet about taste. Answer ONLY the JSON asked for.""")
+
+    def audit_msgs(self, chat_id, instruction, path, reply="", data="", budget=24000, cards=True,
+                   label="The reply to check"):
+        """A small context for a checker (16-32K tokens instead of the whole story): the chronicle compaction keeps (one
+        source of truth: no checker makes its own summary), the cards of the people named, the recent turns that fit,
+        and the reply. Runs in a background slot beside the story without reprocessing its long prefix."""
+        c = self.ctx(chat_id)
+        chars = int(budget * 3)
+        ids = [m["id"] for m in path]
+        sums = self.summaries_on_path(chat_id, ids)
+        chron = "\n\n".join(s["text"] for s in sums)
+        chron = chron[-int(chars * 0.3):] if chron else ""
+        persona = (c["cards"].get("persona") or {})
+        head = []
+        if persona.get("name"):
+            head.append(f"The player's character: {persona['name']}. The narrator must never decide their words, "
+                        f"thoughts or actions.")
+        narr = self.narration_lang(c)
+        if narr:
+            head.append(f"Narration language: {narr}.")
+        cap_d, cap_r = int(chars * 0.25), int(chars * 0.35)
+        if len(data) > cap_d:
+            data = data[:cap_d] + " …"
+        whole = reply or ""  # the names and the self-skip read the whole reply; only what is shown is cut
+        if len(reply) > cap_r:  # the start and the end of a very long reply
+            reply = reply[:int(cap_r * 0.6)] + "\n[…]\n" + reply[-int(cap_r * 0.4):]
+        low = whole.lower()
+        found = []
+        for ch in (c["cards"]["character"] if cards else []):
+            names = [ch["name"]] + list(ch["data"].get("aliases") or [])
+            if any(n and n.lower() in low for n in names):
+                found.append(self.cards.render(ch, mode="all", limit=1800))
+        cards_text = "\n\n".join(x for x in found if x)[:int(chars * 0.2)]
+        left = chars - len(chron) - len(cards_text) - len(data) - len(reply) - len(instruction) - 2000
+        recent = []
+        stop_at = len(path)
+        for m in reversed(path):
+            if m["role"] not in ("user", "assistant") or not (m.get("content") or "").strip():
+                continue
+            t = m["content"].strip()
+            if whole and m["role"] == "assistant" and t and t in whole:
+                continue  # the reply itself is shown on its own below
+            line = ("Player: " if m["role"] == "user" else "Narrator: ") + t
+            if left - len(line) < 0:
+                if len(recent) >= 2:
+                    break
+                line = line[:1500] + (" …" if len(line) > 1500 else "")  # the scene is never left out entirely
+            left -= len(line)
+            recent.append(line)
+        recent.reverse()
+        parts = []
+        if head:
+            parts.append("\n".join(head))
+        if chron:
+            parts.append("[Chronicle so far]\n" + chron)
+        if cards_text:
+            parts.append("[Cards of the people in the reply]\n" + cards_text)
+        if recent:
+            parts.append("[Recent turns]\n" + "\n\n".join(recent))
+        if data:
+            parts.append("[Data]\n" + data)
+        if reply:
+            parts.append(f"[{label}]\n" + reply)
+        parts.append("[Task]\n" + instruction)
+        return [{"role": "system", "content": self.AUDIT_SYSTEM}, {"role": "user", "content": "\n\n".join(parts)}]
+
+    def checker_full(self, c):
+        return (self.gm(c).get("audit_context") or "kecil") == "penuh" or os.environ.get("QCHAT_AUDIT_FULL") == "1"
+
+    def checker_msgs(self, chat_id, instruction, path, reply="", data="", cards=True):
+        """The checker's context: small and focused (default), or the whole chat (GM setting audit_context = penuh,
+        the old way: same prefix as the story)."""
+        c = self.ctx(chat_id)
+        if self.checker_full(c):
+            return self.side(chat_id, (f"{instruction}\n\n{data}" if data and data not in instruction else instruction),
+                             path=path)
+        return self.audit_msgs(chat_id, instruction, path, reply=reply, data=data, cards=cards)
+
     # ---------- requests ----------
 
     def build(self, chat_id, path=None, ephemeral=True, extra=None, also=None, length=None, system=None):
@@ -793,7 +1052,8 @@ class Prompt:
             if path and path[-1].get("ooc") and (self.store.chat(chat_id) or {}).get("kind") in ("rp", "group"):
                 note, used = OOC_NOTE, {"ooc": True}  # out of character: no scene, no length, no bookkeeping
             else:
-                note, used = self.ephemeral(chat_id, path, user_text, extra, length=length, system=system)
+                with RERANK.budget(self.RERANK_BUDGET):
+                    note, used = self.ephemeral(chat_id, path, user_text, extra, length=length, system=system)
             used = {**used, "note": note}
             target = msgs[-1]
         elif ephemeral:

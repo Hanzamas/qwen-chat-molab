@@ -66,7 +66,7 @@ class EngineView:
                     cur = {"kind": "bot", "id": m["id"], "root": m["id"], "key": f"bot-{m['id']}", "n": n, "ids": [],
                            "content": "", "reasoning": "",
                            "tools": [], "stats": None, "flags": [], "choices": None, "dice": [], "pinned": False,
-                           "partial": False, "ooc": False, "fact_warnings": [], "continuity": [],
+                           "partial": False, "ooc": False, "fact_warnings": [], "continuity": [], "guard": [],
                            "swipe": [sib.index(m["id"]) + 1 if m["id"] in sib else 1, max(1, len(sib))]}
                     items.append(cur)
                 cur["ids"].append(m["id"])
@@ -87,6 +87,7 @@ class EngineView:
                     cur["choices"] = meta.get("choices") or cur["choices"]
                     cur["fact_warnings"] = meta.get("fact_warnings") or cur["fact_warnings"]
                     cur["continuity"] = meta.get("continuity") or cur["continuity"]
+                    cur["guard"] = meta.get("guard") or cur["guard"]
                     cur["pinned"] = cur["pinned"] or bool(m["pinned"])
                     cur["partial"] = m["status"] == "partial"
                     cur["ooc"] = bool(m["ooc"])

@@ -212,7 +212,7 @@ class TraceLog:
                 "ok": None if r["ok"] is None else bool(r["ok"]), "fallback": bool(r["fallback"]), "error": r["error"],
                 "by": extra.get("by", ""), "tpl": extra.get("tpl", ""),
                 "test": "bench" if extra.get("test") == "bench" else bool(extra.get("test")),
-                "pv": extra.get("pv", "")}
+                "pv": extra.get("pv", ""), "slot": extra.get("slot")}
 
     def rows(self, where="1", args=(), limit=None):
         sql = f"SELECT * FROM trace WHERE {where} ORDER BY at, id" + (f" LIMIT {int(limit)}" if limit else "")
@@ -274,6 +274,18 @@ class TraceLog:
                     mid = next((r["mid"] for r in reversed(reqs) if r["mid"]), None)
                     groups.append({"turn": t, "chat_id": reqs[0]["chat_id"], "mid": mid, "at": reqs[0]["at"],
                                    "requests": reqs})
+        # per turn: the checkers that read its reply later (background, outside the turn), and what they put on the
+        # blackboard; whether the reply was written again
+        mids = [g["mid"] for g in groups if g["mid"]]
+        if mids:
+            marks = ", ".join("?" * len(mids))
+            later = self.rows(f"turn IS NULL AND mid IN ({marks})", mids)
+            board = self.store.q(f"SELECT * FROM notes WHERE message_id IN ({marks}) ORDER BY id", mids)
+            for g in groups:
+                g["checks"] = [r for r in later if r["mid"] == g["mid"]]
+                g["notes"] = [{k: n[k] for k in ("agent", "kind", "severity", "who", "text", "fix", "status")}
+                              for n in board if n["message_id"] == g["mid"]]
+                g["revised"] = any((r.get("try") or 1) > 1 for r in g["requests"])
         loose = [self._row(r) for r in self.store.q(f"SELECT * FROM trace WHERE turn IS NULL AND {cond} ORDER BY id DESC "
                                                     "LIMIT ?", args + [max(0, int(other))])]
         return {"turns": groups, "other": loose, "summary": self.summary(),

@@ -222,7 +222,11 @@ def test_qwen4_styletune_gguf_uses_its_own_mtp_head_lora_and_four_slots(nb, monk
     cmd = SM._llama_cmd(p, files, ctx, mtp)
     arg = lambda k: cmd[cmd.index(k) + 1]
     assert arg("-np") == "4" and "-kvu" in cmd and "--no-cache-idle-slots" in cmd
-    assert arg("-c") == "1048576" and "--rope-scaling" not in cmd
+    # -c is the pool: the story's 1M plus 262K for each of the 3 other slots; the chat sees 1M
+    assert arg("-c") == str(1048576 + 3 * 262144) and "--rope-scaling" not in cmd
+    c400 = SM._llama_cmd(p, files, 409600, mtp)
+    assert c400[c400.index("-c") + 1] == str(409600 + 3 * 262144)
+    assert nb["CTX_CHOICES"]["400K"] == 409600
     assert arg("--lora") == "/f/qwen4-35b-a3b-multilingual-fix.gguf" and arg("--mmproj") == "/f/mmproj-Qwen4-35B-A3B-Q8_0.gguf"
     assert arg("--spec-type") == "draft-mtp" and "-md" not in cmd
     assert arg("--spec-draft-n-max") == "1"  # llama.cpp #33673: 2+ draft tokens crash qwen4exp
@@ -235,6 +239,7 @@ def test_qwen4_styletune_gguf_uses_its_own_mtp_head_lora_and_four_slots(nb, monk
     plain = {k: v for k, v in p.items() if k not in ("slots", "spec_n", "lora")}
     other = SM._llama_cmd(plain, {"model": "/m"}, 131072, True)
     assert other[other.index("-np") + 1] == "1" and "-kvu" not in other and "--lora" not in other
+    assert other[other.index("-c") + 1] == "131072"  # one slot: the pool is the story's window
     assert other[other.index("--spec-draft-n-max") + 1] == "2"
     drafted = SM._llama_cmd(dict(plain, mtp="draft"), {"model": "/m", "draft": "/d"}, 131072, True)
     assert drafted[drafted.index("--spec-draft-n-max") + 1] == "3"

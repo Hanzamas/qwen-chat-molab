@@ -1142,3 +1142,74 @@ Cek pertama di Molab:
 - LPF dibuat terhadap `lm_head` asli Qwen; di atas `lm_head` StyleTune belum diukur.
 - Kemungkinan sebab VRAM 62 GB tadi (belum dicek di log): menurut kartu GGUF ggml-org, llama.cpp memuat tabel n-gram PLE
   (±20 GB) secara lazy dari disk (`--lazy-mode auto`, default), jadi tabel itu tidak ikut di VRAM.
+
+### Konteks 400K (default) dan kolam KV llama.cpp terpisah (belum dites di Molab/GPU)
+
+- Pilihan konteks baru **400K** (409.600), jadi default untuk Qwen4 (sel kontrol dan pemilih model di chat). Konteks =
+  jendela cerita; compaction di 80% (±320K).
+- llama.cpp dengan beberapa slot: `-c` sekarang kolam = konteks cerita + `slot_ctx` (default 262.144) × slot lain.
+  400K → `-c 1196032`, 1M → `-c 1835008`. Chat tetap melihat konteks cerita (max_model_len dari proxy). KV Qwen4 q8_0
+  ±11 KB/token: 400K + 3 × 262K ≈ 13 GB, 1M + 3 × 262K ≈ 20 GB; muat di 96 GB (VRAM tadi 62,7 GB dengan kolam 1M).
+- Belum dicek: llama.cpp memberi peringatan kalau `-c` > `n_ctx_train` (1.048.576) di mode `-kvu`; cerita sendiri tidak
+  pernah lewat konteksnya.
+
+### Reranker, papan catatan, pemeriksa kecil, recall otomatis (selesai di kode; belum dites di Molab/GPU)
+
+Keluhan: model lupa hal lama dan baru ingat setelah dipaksa beberapa giliran memanggil `memory_search`. Sebab: recall
+otomatis cuma memakai kalimat pemain (sering pendek, "oke", "lanjut"), hasil RRF tidak disaring, dan giliran yang
+sudah di-compact hanya bisa dibaca lewat tool. Perbaikannya membuat recall jalan sendiri tiap giliran.
+
+- **Reranker resmi Qwen3-Reranker** (llama.cpp `--reranking`, `/v1/rerank`, port `QCHAT_PORT + 4`), jalan dan mati
+  bersama embedder. 0.6B Q8_0 (ggml-org @ `a02f48bb`) default, 4B Q8_0 (Voodisss @ `1b452c80`) lewat
+  `QCHAT_RERANK_MODEL=4B`. Hybrid BM25 + vektor → RRF → 40 kandidat → reranker → 8. Skor = P(yes) 0..1; skor di luar
+  rentang itu di-sigmoid. Server mati/lambat (8 dtk): fallback ke urutan RRF, istirahat 60 dtk, tidak ada giliran yang
+  gagal karena reranker. Dipakai di `Memory.search`, `fact_lookup`, `lore_triggered` (hit vektor ≥ 0,45 harus lolos
+  reranker ≥ 0,3; tanpa reranker tetap ≥ 0,55), dan `Knowledge.relevant`. `QCHAT_RERANK=0` mematikan.
+- **Embedder default Qwen3-Embedding-4B** (`EMBED_DEFAULT`); utilisasi vLLM dikurangi VRAM reranker.
+- **Query recall dari adegan** (`Prompt.scene_query`): kalimat pemain dulu (FTS cuma memakai 20 kata isi pertama),
+  lalu tokoh yang hadir, tempat, utas yang mendesak, rencana GM, dan 900 karakter terakhir balasan sebelumnya.
+- **Adegan lama otomatis** (`earlier_scenes`): pesan sebelum ringkasan compaction terakhir di jalur ini dicari lewat FTS +
+  vektor pesan, potongan terbaik per pesan, disaring reranker (≥ 0,35), maksimal 3 × 480 karakter. Tanpa reranker
+  blok ini tidak muncul (lebih baik diam daripada menempel adegan yang salah).
+- **Bank suara** (`voice_lines`): untuk tiap tokoh yang hadir, 2 paragraf lama yang cuma menyebut tokoh itu dan berisi
+  dialog, di-rerank terhadap adegan sekarang; contoh dari kartu tidak diulang.
+- **Utas tidur** (`dormant_thread`): tiap giliran ke-6, utas terbuka tertua yang tidak disebut di 40 pesan terakhir
+  diingatkan ke narator sebagai kail, bukan perintah.
+- **Papan catatan** (tabel `notes`, kelas `Notes`): pemeriksa menulis catatan tervalidasi (agen, jenis, keparahan
+  low/mid/high, siapa, teks, bukti, saran, ttl 1..10 giliran pemain). Catatan baru yang mirip (jaccard ≥ 0,6) dengan
+  catatan terbuka sejenis tidak ditulis ulang. Narator membaca catatan terbuka di jalur ini di pesan terakhir giliran
+  berikutnya (prefix cache tetap). Catatan pesan yang dihapus ditutup; hapus chat menghapus catatannya.
+- **Pemeriksa konteks kecil** (`audit_msgs`, 24K): kronik (30%), kartu tokoh yang disebut (20%), giliran terakhir,
+  data, balasan. Penjaga kontinuitas, pengekstrak klaim fakta, dan **penjaga tokoh** baru (suara, narator bertindak
+  untuk pemain, bahasa, pengetahuan) jalan berdampingan di lane BACKGROUND (`_parallel`, slot 2/3). Mode penuh lewat
+  GM `audit_context = penuh` atau `QCHAT_AUDIT_FULL=1`. Penjaga tokoh: GM `character_guard` latar/ketat/mati,
+  `QCHAT_GUARD=0` mematikan. Bukti yang tidak ada di balasan menurunkan high jadi mid.
+- **Arahkan, jangan blokir**: mode ketat cuma menulis ulang satu kali untuk keparahan high; sisanya jadi catatan.
+- **Rencana GM opsional** (GM `gm_brief = ya`): sebelum narasi, panggilan pendek (lane ASKED, thinking mati, 700 token)
+  memberi verdict/alasan/arah/dadu/NPC/beat/utas; ditempel sebagai "GM plan for this turn". Urutan arah ala SENNA:
+  akibat > pengaruh NPC > informasi baru; tidak pernah menolak aksi pemain mentah-mentah.
+- **Detektor pengulangan** (`TXT.rep_score`, n-gram 4 kata): overlap dengan 8 balasan terakhir ≥ 0,15 atau pengulangan
+  dalam balasan ≥ 0,08 → catatan "repetition" + 2 giliran sampler lebih keras (llama.cpp: DRY 0,8/1,75/2; vLLM:
+  presence +0,2, maksimal 0,8). DRY dipilih karena presence penalty tinggi bikin Qwen mencampur bahasa.
+- **Rapikan memory saat diam** (`Memory.dedup`, tiap 30 menit saat diam > 120 dtk): pasangan dalam lingkup/kartu/cerita/
+  chat yang sama, belum pernah diubah/disembunyikan, jaccard ≥ 0,6 atau cos ≥ 0,9, dikonfirmasi reranker ≥ 0,9 (atau
+  jaccard ≥ 0,85 tanpa reranker). Yang dibuang lewat `forget()`, tercatat dan bisa di-undo.
+- **Jejak per giliran**: slot llama dicatat; panel jejak menampilkan slot, cek yang jalan belakangan, catatan, dan tanda
+  "direvisi".
+- **Bench**: metrik baru `story_rep`, `story_guard`, `story_issues` dari penjaga tokoh dan detektor pengulangan.
+- Swarm/agen ke agen: dipasang sebagai papan tulis (bMAS/PatchBoard): agen tidak mengobrol bebas, mereka menulis catatan
+  tervalidasi yang dibaca narator. 4 slot cukup (0 cerita, 1 ditanya, 2/3 pemeriksa).
+- Audit tiga putaran (reviewer baru tiap putaran), semua temuan difix: pemeriksa dengan konteks kecil tidak lagi
+  dikirim ke slot 0 (`LLM.OWN_PREFIX`; dulu mengusir cache cerita), meta balasan ditulis lewat `Store.patch_meta`
+  (kontinuitas dan penjaga tokoh selesai bersamaan tanpa saling menimpa), catatan ikut terhapus bersama pesannya (id
+  SQLite dipakai ulang), kata keparahan dinormalkan (`Notes.severity`), catatan minor pindah ke versi tulis ulang
+  (`Notes.move`, cuma temuan archivist/guard, tanpa duplikat) dan versi baru tetap dicek di belakang, giliran OOC tidak
+  memakan ttl catatan, skala skor reranker diuji sekali per server (logit atau P(yes)), pencarian eksplisit tidak pernah
+  kosong karena ambang, rencana GM disimpan di pesan pemain (`meta.gm_plan`: tulis ulang dan retry memakai rencana
+  yang sama, reroll bertanya lagi; timeout 30 dtk), catatan tidak dobel di ronde grup, rerank per prompt dibatasi
+  6 dtk dan panggilan > 4 dtk membuat reranker istirahat 30 dtk, `audit_msgs` membatasi data/balasan dan selalu
+  memuat 2 giliran terakhir, bank suara melewati rekap "lanjut di chat baru" dan baris pemain, dedup dibatasi 60
+  panggilan per putaran dan tidak membaca ulang pasangan yang sudah ditolak.
+- Belum: relasi bertipe dengan `valid_from` (Zep/DREAM), kenaikan importance saat memory terambil (Open-Theatre),
+  tombol penjaga tokoh di UI.
+- Belum dicek di GPU: server reranker di Molab, DRY lewat llama.cpp, field sampler tambahan di vLLM.

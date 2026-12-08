@@ -193,6 +193,25 @@ class TXT:
         return kept[:top]
 
     @staticmethod
+    def _grams(text, n):
+        w = TXT.words(text)
+        return [tuple(w[i:i + n]) for i in range(len(w) - n + 1)]
+
+    @staticmethod
+    def rep_score(text, previous, n=4):
+        """Code-only repetition of a reply: 'overlap' = share of its word 4-grams (with at least one content word) that
+        the previous replies already used; 'self' = seq-rep-4 inside the reply (1 - unique/total 4-grams; human text is
+        near 0.01, looping text 0.3+). Short replies score 0."""
+        grams = [g for g in TXT._grams(text, n) if set(g) - TXT.ALL_STOP]
+        if len(grams) < 12:
+            return {"overlap": 0.0, "self": 0.0}
+        prev = set()
+        for p in previous or []:
+            prev.update(TXT._grams(p, n))
+        uniq = set(grams)
+        return {"overlap": round(len(uniq & prev) / len(uniq), 3), "self": round(1 - len(uniq) / len(grams), 3)}
+
+    @staticmethod
     def banned_hits(text, phrases):
         low = (text or "").lower()
         return [p for p in phrases if p and p.lower() in low]

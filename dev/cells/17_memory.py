@@ -25,7 +25,7 @@ class Embedder:
     def ready(self):
         if self.np is None or not self.servers.embed_ready():
             return False
-        model = self.servers.state.get("embed_model") or "0.6B"
+        model = self.servers.state.get("embed_model") or EMBED_DEFAULT
         if model != self._model:  # switched (Model tab, restart, Load): check the stored vectors once
             self._model = model
             self.dim = None
@@ -48,7 +48,7 @@ class Embedder:
     def check_model(self):
         """Vectors from another embedder model cannot be compared: rebuild them when the model changed. A database
         with no record of the model keeps only vectors of the running model's size."""
-        model = self.servers.state.get("embed_model") or "0.6B"
+        model = self.servers.state.get("embed_model") or EMBED_DEFAULT
         have = self.store.meta_get("embed_model")
         if have == model:
             return
@@ -253,13 +253,144 @@ class Embedder:
                     self.enqueue("msg", r["id"] * 100 + i, piece)
 
 
+class Reranker:
+    """Client for llama-server --reranking (POST /v1/rerank, Qwen3-Reranker). It reads each (query, text) pair and
+    scores how well the text answers the query, which the hybrid search (word match + vectors, fused by rank) cannot.
+    Every caller keeps its own order when the reranker is off, not running, slow or failing: it is an improvement,
+    never a dependency. Scores are 0..1 (raw logits from an older server are squashed with a sigmoid)."""
+
+    MAX_DOCS = 40       # candidates read per request (RRF keeps the 40 best of word match and vectors)
+    DOC_CHARS = 1500    # a (query, text) pair must fit one server slot (2048 tokens)
+    QUERY_CHARS = 1500
+    TIMEOUT = 8
+    FLOOR = 0.05        # below this a candidate does not answer the query at all: dropped where a caller asks for it
+
+    SLOW = 4.0          # a call slower than this: the reranker rests (a GPU shared with the story is busy)
+
+    def __init__(self, servers):
+        self._local = threading.local()
+        self._probe_lock = threading.Lock()
+        self.servers = servers
+        self._ok_at = 0.0       # last health check that passed (checked again after 15 s)
+        self._down_until = 0.0  # after a failure: not asked again until then
+        self._logits = None     # does this server return raw logits (squashed here) or 0..1? probed once per start
+        self.stats = {"calls": 0, "fails": 0, "ms": 0, "docs": 0}
+
+    def ready(self):
+        if os.environ.get("QCHAT_RERANK", "1") == "0":
+            return False
+        now = time.time()
+        if now < self._down_until:
+            return False
+        if now - self._ok_at < 15:
+            return True
+        if self.servers.rerank_ready():
+            self._ok_at = now
+            return True
+        self._down_until = now + 15
+        self._logits = None  # a server that comes back may be another one
+        return False
+
+    def _probe(self):
+        """Raw logits or probabilities? Decided once from a pair that is clearly off-topic (a logit far below 0) and
+        one clearly on it, never from one call's scores: a call whose logits all fall in 0..1 would pass as
+        probabilities."""
+        raw = self._raw("What is the capital of France?", ["Paris is the capital and largest city of France.",
+                                                             "Bananas are yellow when they are ripe."])
+        if raw is None:
+            return False
+        self._logits = any(s < 0 or s > 1 for s in raw)
+        return True
+
+    @contextlib.contextmanager
+    def budget(self, seconds):
+        """All reranking inside (one prompt's recall, lore, voice bank...) gets this much time; after it the callers
+        keep their own order. Per thread."""
+        prev = getattr(self._local, "deadline", None)
+        self._local.deadline = time.time() + seconds
+        try:
+            yield
+        finally:
+            self._local.deadline = prev
+
+    def scores(self, query, texts):
+        """One score per text (0..1), or None when the reranker is not there or failed."""
+        query = (query or "").strip()
+        if not texts or not query or not self.ready():
+            return None
+        deadline = getattr(self._local, "deadline", None)
+        if deadline is not None and time.time() > deadline:
+            return None
+        with self._probe_lock:
+            if self._logits is None:
+                # another thread's probe may just have failed (it set the rest) or this prompt's time is up
+                if time.time() < self._down_until or (deadline is not None and time.time() > deadline):
+                    return None
+                if not self._probe():
+                    return None
+            logits = self._logits
+        t0 = time.time()
+        out = self._raw(query, texts[:self.MAX_DOCS])
+        if out is None:
+            return None
+        if time.time() - t0 > self.SLOW:
+            self._down_until = time.time() + 30  # this answer is used; the next lookups go without for a while
+        if logits or any(s < 0 or s > 1 for s in out):
+            self._logits = True
+            out = [1 / (1 + math.exp(-max(-50.0, min(50.0, s)))) for s in out]
+        return out + [0.0] * (len(texts) - len(out))  # past MAX_DOCS: kept after the read ones
+
+    def _raw(self, query, texts):
+        docs = [str(t or "")[:self.DOC_CHARS] or "-" for t in texts[:self.MAX_DOCS]]
+        t0 = time.time()
+        status, text = Sys.http("POST", self.servers.rerank_url() + "/v1/rerank",
+                                {"model": "rerank", "query": query[:self.QUERY_CHARS], "documents": docs,
+                                 "top_n": len(docs)},
+                                {"Authorization": f"Bearer {CFG.API_KEY}"}, timeout=self.TIMEOUT)
+        self.stats["calls"] += 1
+        self.stats["ms"] += int((time.time() - t0) * 1000)
+        self.stats["docs"] += len(docs)
+        try:
+            if status != 200:
+                raise ValueError(f"{status}: {(text or '')[:200]}")
+            data = json.loads(text)
+            rows = data.get("results") if isinstance(data, dict) else data
+            out = [None] * len(docs)
+            for r in rows or []:
+                i = int(r["index"])
+                if 0 <= i < len(docs):
+                    out[i] = float(r.get("relevance_score", r.get("score")))
+            if any(s is None or s != s for s in out):
+                raise ValueError("a document got no score")
+        except Exception:
+            self.stats["fails"] += 1
+            self._down_until = time.time() + 60  # a broken server must not slow every lookup of a turn
+            self._ok_at = 0.0
+            return None
+        return out
+
+    def rank(self, query, items, text_of, floor=None, boost=None):
+        """items reordered by score (ties keep their order). floor: drop items below it. boost(item) -> small number
+        added to the score (importance). Returns (items, scores or None when it did not run)."""
+        items = list(items)
+        s = self.scores(query, [text_of(x) for x in items]) if items else None
+        if s is None:
+            return items, None
+        final = [s[i] + (boost(x) if boost else 0.0) for i, x in enumerate(items)]
+        order = sorted(range(len(items)), key=lambda i: (-final[i], i))
+        keep = [i for i in order if floor is None or s[i] >= floor]
+        return [items[i] for i in keep], [s[i] for i in keep]
+
+
 class Memory:
-    """Scoped memories, the fact book, lore triggers, and hybrid recall (BM25 + vectors with RRF)."""
+    """Scoped memories, the fact book, lore triggers, and hybrid recall (BM25 + vectors with RRF, then the
+    reranker when it runs)."""
 
     SCOPES = ("user", "card", "story", "chat")
 
-    def __init__(self, store, cards, stories, embedder):
+    def __init__(self, store, cards, stories, embedder, reranker=None):
         self.store, self.cards, self.stories, self.emb = store, cards, stories, embedder
+        self.rr = reranker
 
     @staticmethod
     def chunks(text, size=1600, overlap=300):
@@ -468,7 +599,7 @@ class Memory:
         sql = "SELECT * FROM memory_log" + (" WHERE chat_id = ?" if chat_id else "") + " ORDER BY id DESC LIMIT ?"
         return self.store.q(sql, ((chat_id, limit) if chat_id else (limit,)))
 
-    def search(self, query, ctx, limit=8, kinds=("fact",), exclude=(), min_overlap=1):
+    def search(self, query, ctx, limit=8, kinds=("fact",), exclude=(), min_overlap=1, empty_ok=False):
         """Hybrid search over memories visible in this chat's scopes."""
         scope_sql, args = self._scope_sql(ctx)
         kind_sql = f"m.kind IN ({','.join('?' * len(kinds))})"
@@ -488,12 +619,90 @@ class Memory:
             allowed_rows.update({i: pool[i] for i in vec_ids})
         ranked = self.rrf([r["id"] for r in fts], vec_ids)
         rows = self._resolve([allowed_rows[i] for i in ranked if i in allowed_rows and i not in exclude], ctx)
+        if self.rr and len(rows) > 1:  # the reranker reads each memory against the query; importance tips close calls
+            got, scores = self.rr.rank(query, rows[:Reranker.MAX_DOCS], lambda r: r["text"], floor=Reranker.FLOOR,
+                                       boost=lambda r: 0.1 * (float(r.get("importance") or 0.5) - 0.5))
+            # empty_ok (the automatic recall): nothing the reranker believes in is nothing. A search someone asked
+            # for (a bare name, a tool call) falls back to the plain order instead of coming back empty.
+            if scores is not None and (got or empty_ok):
+                return got[:limit]
         # more important memories first among similarly relevant ones
         rows = [r for _, r in sorted(enumerate(rows), key=lambda p: p[0] - 6 * (float(p[1].get("importance") or 0.5) - 0.5))]
         return rows[:limit]
 
+    def dedup(self, limit=20, stop=None, max_calls=60):
+        """Idle housekeeping: merge memories that say the same thing, so recall does not fill up with near copies.
+        Only pairs of one owner (same scope, card, story, chat) whose text no turn has changed, and only when the
+        copy counts on no branch the kept one does not (made by the same turn, or the kept one made outside a turn).
+        A pair needs close vectors or many shared words, then the reranker's confirmation (or near-identical
+        words when it is not running). The copy is deleted through the memory log (Undo brings it back)."""
+        rows = self.store.q("SELECT m.* FROM memories m WHERE m.kind = 'fact' AND NOT EXISTS (SELECT 1 FROM memory_log l "
+                            "WHERE l.memory_id = m.id AND l.action IN ('update', 'hide') AND l.undone = 0) "
+                            "ORDER BY m.id DESC LIMIT 2000")
+        groups = {}
+        for r in rows:
+            groups.setdefault((r["scope"], r["card_id"], r["story_id"], r["chat_id"]), []).append(r)
+        vec = {}
+        if self.emb.ready():
+            ids, mat = self.emb._matrix("mem")
+            if mat is not None:
+                vec = {i: mat[k] for k, i in enumerate(ids)}
+        words = {r["id"]: set(TXT.content_words(r["text"])) for r in rows}  # once, not once per pair
+
+        def jac(a, b):
+            sa, sb = words[a["id"]], words[b["id"]]
+            return len(sa & sb) / len(sa | sb) if sa and sb else 0.0
+        merged, gone, calls = [], set(), 0
+        no = self.__dict__.setdefault("_dedup_no", set())  # pairs the reranker said differ (this run of the kernel)
+        if len(no) > 20000:
+            no.clear()
+        sig = {r["id"]: (r["id"], hash(r["text"])) for r in rows}  # by text too: a loaded database reuses the ids
+        for group in groups.values():
+            for a_i, a in enumerate(group):
+                if len(merged) >= limit or (stop is not None and stop.is_set()):
+                    return merged
+                if a["id"] in gone:
+                    continue
+                cands = []
+                for b in group[a_i + 1:]:
+                    if b["id"] in gone or (sig[a["id"]], sig[b["id"]]) in no:
+                        continue
+                    same_turn = a["message_id"] == b["message_id"]
+                    if not (same_turn or a["message_id"] is None or b["message_id"] is None):
+                        continue
+                    j = jac(a, b)
+                    cos = float(vec[a["id"]] @ vec[b["id"]]) if a["id"] in vec and b["id"] in vec else 0.0
+                    if j >= 0.6 or cos >= 0.9:
+                        cands.append((b, j, cos))
+                if not cands:
+                    continue
+                if calls >= max_calls:
+                    return merged
+                calls += 1
+                scores = self.rr.scores(a["text"], [b["text"] for b, _, _ in cands]) if self.rr else None
+                for k, (b, j, cos) in enumerate(cands):
+                    sure = (scores[k] >= 0.9 and (j >= 0.35 or cos >= 0.9)) if scores is not None else j >= 0.85
+                    if not sure:
+                        if scores is not None:
+                            no.add((sig[a["id"]], sig[b["id"]]))
+                        continue
+                    # keep the one that counts on more branches, then the more important, then the longer text
+                    keep, drop = sorted((a, b), key=lambda r: (r["message_id"] is not None,
+                                                               -float(r["importance"] or 0.5), -len(r["text"])))
+                    if drop["message_id"] is None and keep["message_id"] is not None:
+                        continue
+                    imp = max(float(keep["importance"] or 0.5), float(drop["importance"] or 0.5))
+                    self.store.x("UPDATE memories SET importance = ? WHERE id = ?", (imp, keep["id"]))
+                    self.forget(drop["id"], {"chat_id": drop["chat_id"]})
+                    gone.add(drop["id"])
+                    merged.append({"kept": keep["id"], "dropped": drop["id"], "text": drop["text"][:200],
+                                   "score": None if scores is None else round(scores[k], 3)})
+                    if drop["id"] == a["id"]:
+                        break
+        return merged
+
     def recall(self, text, ctx, exclude=(), limit=10, max_chars=500):
-        rows = self.search(text, ctx, limit=limit, kinds=("fact",), exclude=exclude, min_overlap=2)
+        rows = self.search(text, ctx, limit=limit, kinds=("fact",), exclude=exclude, min_overlap=2, empty_ok=True)
         return [{"id": r["id"], "scope": r["scope"], "text": r["text"][:max_chars], "importance": r.get("importance", 0.5)}
                 for r in rows]
 
@@ -511,7 +720,7 @@ class Memory:
 
     # ---------- facts ----------
 
-    def fact_lookup(self, query, world_card_id=None, limit=6):
+    def fact_lookup(self, query, world_card_id=None, limit=6, empty_ok=False):
         q = TXT.fts_query(query)
         where, args = ("AND (f2.world_card_id = ? OR f2.world_card_id IS NULL)", [world_card_id]) if world_card_id else ("", [])
         fts = self.store.q(f"SELECT f2.* FROM facts_fts f JOIN facts f2 ON f2.id = f.rowid WHERE facts_fts MATCH ? {where} "
@@ -526,9 +735,13 @@ class Memory:
         # a fact a turn saved counts only while that turn is on its chat's active path (a rollback takes it back)
         live = self.store.live_ids(r.get("message_id") for r in rows.values())
         rows = {i: r for i, r in rows.items() if not r.get("message_id") or r["message_id"] in live}
-        ranked = self.rrf([r["id"] for r in fts], vec)
+        ranked = [i for i in self.rrf([r["id"] for r in fts], vec) if i in rows]
+        if self.rr and len(ranked) > 1:
+            got, scores = self.rr.rank(query, ranked[:Reranker.MAX_DOCS], lambda i: rows[i]["claim"], floor=Reranker.FLOOR)
+            if scores is not None and (got or empty_ok):  # empty_ok: the automatic lookup of a turn
+                ranked = got
         return [{k: rows[i][k] for k in ("id", "claim", "source_url", "source_title", "status", "confidence")}
-                for i in ranked if i in rows][:limit]
+                for i in ranked][:limit]
 
     def fact_save(self, claim, source_url="", source_title="", world_card_id=None, confidence=0.8,
                   status="terverifikasi", tags="", message_id=None):
@@ -551,8 +764,10 @@ class Memory:
 
     # ---------- lore ----------
 
-    def lore_triggered(self, card_ids, text, limit=12):
-        """Lore entries (not core) whose keywords appear in `text`."""
+    def lore_triggered(self, card_ids, text, limit=12, query=None):
+        """Lore entries (not core) whose keywords appear in `text`. query: what the reranker reads them against (the
+        scene; default the text)."""
+        rq = (query or text or "")[:1500]
         if not card_ids:
             return []
         low = (text or "").lower()
@@ -566,9 +781,20 @@ class Memory:
         if len(hits) < limit and text and self.emb.ready():
             by_id = {r["id"]: r for r in rows}
             have = {r["id"] for r in hits}
-            for i, s in self.emb.search("lore", text[-2000:], limit=4, allowed=set(by_id) - have):
-                if s >= 0.55:
-                    hits.append(by_id[i])
+            near = [(by_id[i], s) for i, s in self.emb.search("lore", text[-2000:], limit=12, allowed=set(by_id) - have)
+                    if s >= 0.45]
+            # entries found only by meaning: the reranker confirms them (so a looser vector cut finds more); without
+            # it the old stricter cut
+            got, scores = self.rr.rank(rq, [r for r, _ in near], lambda r: f"{r['title']}: {r['text']}",
+                                       floor=0.3) if self.rr and near else ([], None)
+            if scores is None:
+                got = [r for r, s in near if s >= 0.55]
+            hits += got[:4]
+        # keyword hits stay (the lore's own trigger); with many, the reranker puts the ones the scene needs first
+        if len(hits) > limit and self.rr:
+            got, scores = self.rr.rank(rq, hits, lambda r: f"{r['title']}: {r['text']}")
+            if scores is not None:
+                hits = got
         return hits[:limit]
 
     def lore_core(self, card_ids):
@@ -688,7 +914,15 @@ class Knowledge:
             s = (3.0 - min(hit[r["id"]], 30) / 10) if r["id"] in hit else 0.0
             s += 4 * max(0.0, sim.get(r["id"], 0.0) - 0.3)
             return s + 2 * float(r["importance"] or 0.5) + (0.5 if r["id"] > newest - 20 else 0)
-        return sorted(rows, key=score, reverse=True)[:limit]
+        rows = sorted(rows, key=score, reverse=True)
+        if query and len(rows) > limit and RERANK.ready():
+            # the reranker reads the best 30 against the scene; importance and recency still tip close calls
+            head = rows[:30]
+            got, scores = RERANK.rank(query, head, lambda r: r["text"],
+                                      boost=lambda r: 0.15 * (float(r["importance"] or 0.5) - 0.5))
+            if scores is not None:
+                return got[:limit]
+        return rows[:limit]
 
     def forget(self, kid, chat_id=None, message_id=None):
         """From a turn: forgotten on the branches through that message. Each branch keeps its own forget in the list
@@ -718,5 +952,6 @@ class Knowledge:
 
 KNOW = Knowledge(STORE)
 EMB = Embedder(STORE, SERVERS)
-MEM = Memory(STORE, CARDS, STORIES, EMB)
+RERANK = Reranker(SERVERS)
+MEM = Memory(STORE, CARDS, STORIES, EMB, RERANK)
 CARDS.vectors = EMB  # lore vectors follow lore edits (the cards cell comes before the embedder)

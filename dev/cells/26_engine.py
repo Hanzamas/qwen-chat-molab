@@ -51,8 +51,11 @@ CONTINUITY_CHECK = """Check the continuity of the last answer against the data b
 - state: a character who is dead, gone, unconscious, or held acts as if they were not;
 - dice: the narration does not follow this turn's dice results;
 - voice: a character's way of speaking is far from their example lines.
-Do not flag things that are plausible or uncertain. Answer ONLY JSON:
-{{"issues": [{{"kind": "knowledge|location|state|dice|voice", "who": "name", "text": "what is wrong", "fix": "what it should be"}}]}}
+Do not flag things that are plausible or uncertain. severity: high = the story is now wrong (a dead character acts,
+someone knows what they cannot, the dice are ignored); mid = a clear slip the next turns must not repeat; low = minor.
+Answer ONLY JSON:
+{{"issues": [{{"kind": "knowledge|location|state|dice|voice", "who": "name", "text": "what is wrong", "fix": "what it should be",
+"evidence": "the words in the reply", "severity": "low|mid|high"}}]}}
 
 {data}"""
 
@@ -95,6 +98,27 @@ TIME_SKIP_NOTE = ("The player skips time: {label}. Narrate a short transition (1
                   "plausibly do during that time and what changes, then stop at the new situation. The system has already "
                   "moved the time forward; do not call world_advance again.")
 
+CHARACTER_GUARD = """Character guard. Check the reply for these, and ONLY clear cases:
+- voice: a character speaks far from their card and from how they have sounded so far (word choice, register, length,
+  verbal habits). A different mood is not a different voice.
+- acts_for_player: the narration decides the player character's words, thoughts, feelings or actions (beyond what the
+  player wrote in their message). Describing the result of the player's stated action is fine.
+- language: the narration is not in the narration language, or a character speaks a language they would not use.
+- knowledge: a character reacts to something they could not know in the scene.
+severity: high = a character is plainly someone else, or the reply plays the player's part; mid = a clear slip; low =
+minor drift. Quote the words that show it in evidence. Answer ONLY JSON:
+{"issues": [{"kind": "voice|acts_for_player|language|knowledge", "who": "name", "text": "what is wrong",
+"evidence": "quoted words", "fix": "what to do from now on", "severity": "low|mid|high"}]}"""
+
+GM_BRIEF = """You plan the next reply for the narrator (the examiner and navigator of a game master). Read the player's
+message at the end and the scene. Answer ONLY JSON, short, in English:
+{"verdict": "allowed|conditional|not_possible", "why": "one sentence", "steer": "none|consequences|npc|information",
+"dice": "what to roll and why, or none", "npcs": ["who reacts"], "beat": "where the scene moves next, one sentence",
+"threads": ["#id of an open thread this turn can touch"]}
+Never block the player flatly. When the action cannot work as the player intends, steer instead: show its consequences
+(the default), let an NPC who is present influence it, or give more information (puzzles, unclear situations). Never
+decide the player character's words, thoughts or actions."""
+
 AFK_NOTE = ("The player is away (AFK). Characters in the same scene as the player stay where they are and wait, unless the "
             "time is very long.")
 
@@ -132,6 +156,8 @@ class Engine(EngineView):
         self.bg_busy = False
         self.fact_jobs = []
         self.continuity_jobs = []
+        self.guard_jobs = []  # (chat id, message id): the character guard's background checks
+        self.dedup_at = 0.0   # the last idle memory merge
         self.offscreen_jobs = []  # chats whose off-screen world is due to move (world time passed in play)
         self.compact_backoff = {}  # chat id -> time before which idle compaction is not retried
         self.afk_lock = threading.Lock()
@@ -252,6 +278,7 @@ class Engine(EngineView):
             time.sleep(0.1)
         self.fact_jobs[:] = [j for j in self.fact_jobs if j[0] != chat_id]
         self.continuity_jobs[:] = [j for j in self.continuity_jobs if j[0] != chat_id]
+        self.guard_jobs[:] = [j for j in self.guard_jobs if j[0] != chat_id]
         self.offscreen_jobs[:] = [j for j in self.offscreen_jobs if j != chat_id]
         for d in (self.compact_backoff, self.last_used):
             d.pop(chat_id, None)
@@ -292,6 +319,7 @@ class Engine(EngineView):
                 self.queue.clear()
             self.fact_jobs.clear()
             self.continuity_jobs.clear()
+            self.guard_jobs.clear()
             self.last_used.clear()
             self.active_chat = 0
             EMB.reset()
@@ -626,10 +654,31 @@ class Engine(EngineView):
         if openers and not turn["ooc"]:
             extra.append("Vary how replies open. The last replies started with the same pattern as before ("
                          + ", ".join(f'"{o["text"]}…"' for o in openers[-3:]) + "). Start this turn a different way.")
+        head_msg = self.store.msg(turn["head"]) if turn["head"] else None
+        if not turn["ooc"] and c["kind"] in ("rp", "group") and not seg_after and (head_msg or {}).get("role") == "user":
+            # (a later speaker of a group round, or Continue after a tool call, resends the block this turn stored
+            # with the player's message, which holds the notes and the plan already)
+            board = NOTES.open(chat_id, self.store.path(chat_id, head=turn["head"]))
+            if board:
+                # the checkers' findings about the last replies: followed from now on, not a rewrite (redirect)
+                extra.append("Notes from the story checkers about the last replies (follow them from now on; never mention "
+                             "them in the story):\n" + "\n".join(NOTES.line(r) for r in board))
+            plan = self._turn_plan(chat_id, c, turn["head"], reuse=getattr(self, "_rewriting", False) or safe or think_off)
+            if plan:
+                extra.append(plan)
         error, state, acc = None, None, None
         seen_calls, fails_in_row = {}, 0
         garbled, prev_round = None, None
         sampling = self.prompt.sampling(c)
+        boost = c["settings"].get("rep_boost") or {}
+        if boost.get("left", 0) > 0 and not turn["ooc"] and not safe:
+            # the last replies repeated themselves (code-measured): for a turn or two, sequences already in the context
+            # cost more. llama.cpp has DRY for that (it leaves single words alone, so no language mixing); vLLM gets a
+            # small presence penalty on top.
+            if (c["preset"] or {}).get("backend") == "llama":
+                sampling = {**sampling, "dry_multiplier": 0.8, "dry_base": 1.75, "dry_allowed_length": 2}
+            else:
+                sampling = {**sampling, "presence_penalty": min(0.8, float(sampling.get("presence_penalty") or 0) + 0.2)}
         if safe:  # the second try after a broken reply: calmer sampling, repetition discouraged
             sampling = {**sampling, "temperature": min(float(sampling.get("temperature") or 1.0), 0.7), "frequency_penalty": 0.4}
         try:
@@ -1124,6 +1173,20 @@ class Engine(EngineView):
                 self.emit("live", {})
         # quality checks over the whole turn
         prev = before[-4:]
+        score = TXT.rep_score(full, before[-8:])
+        m["meta"]["rep_score"] = score
+        boost = (self.store.chat(chat_id) or {}).get("settings", {}).get("rep_boost") or {}
+        turn_user = (self._turn_user(chat_id, mid) or {}).get("id")
+        if score["overlap"] >= 0.15 or score["self"] >= 0.08:
+            self.store.chat_settings(chat_id, rep_boost={"left": 2, "score": score, "at": turn_user})
+            NOTES.add(chat_id, mid, "code", "repetition",
+                      f"The reply reused {score['overlap']:.0%} of its phrases from the recent replies"
+                      + (f" and repeated itself ({score['self']:.0%})" if score["self"] >= 0.08 else "") + ".",
+                      "mid" if score["overlap"] >= 0.25 or score["self"] >= 0.15 else "low",
+                      fix="New images, new sentence shapes, move the scene forward; do not restate what was said.", ttl=2)
+        elif boost.get("left", 0) > 0 and boost.get("at") != turn_user:  # once per player turn
+            self.store.chat_settings(chat_id, rep_boost={**boost, "left": boost["left"] - 1, "at": turn_user}
+                                     if boost["left"] > 1 else None)
         rep = TXT.repeated_phrases(full, prev)
         # catchphrases from the cards are meant to come back
         samples = " ".join(str(x) for ch in c["cards"]["character"] for x in (ch["data"].get("speech_samples") or [])).lower()
@@ -1215,6 +1278,12 @@ class Engine(EngineView):
         if acts:
             flags.append({"kind": "acts_for_user", "text": "Narration seems to decide the player's words or actions: "
                                                            + "; ".join(acts[:3])})
+            NOTES.add(chat_id, mid, "code", "acts_for_player", "The narration decided the player's words or actions.", "mid",
+                      persona, "; ".join(acts[:2]), "Stop where the player has to act; describe only the results of what "
+                                                     "the player wrote.")
+        if banned:
+            NOTES.add(chat_id, mid, "code", "banned", "Banned phrases used: " + ", ".join(banned[:5]), "low",
+                      fix="Never use these phrases.", ttl=4)
         m["meta"]["flags"] = flags
         self.store.update_message(mid, meta=m["meta"])
         again = bool(rewrite_lang and not getattr(self, "_rewriting", False) and not self.stop.is_set()
@@ -1265,21 +1334,38 @@ class Engine(EngineView):
                 return  # the new version ran its own checks
         elif mode == "latar":
             self.fact_jobs.append((chat_id, mid))
-        # continuity
+        # continuity (archivist) and the character guard: strict ones run now, side by side in the background slots;
+        # only a severe finding gets the reply rewritten (once); everything else is a note for the next turns
         cmode = self.prompt.gm(c).get("continuity_check") or "latar"
-        if cmode == "ketat" and not getattr(self, "_rewriting", False) and not self.stop.is_set():
-            self.emit("live", {"active": True, "content": m["content"], "phase": "Checking continuity…", "reasoning": "",
+        gmode = self.prompt.gm(c).get("character_guard") or "latar"
+        if os.environ.get("QCHAT_GUARD", "1") == "0":
+            gmode = "mati"
+        strict = [] if getattr(self, "_rewriting", False) or self.stop.is_set() else \
+            [k for k, mode in (("continuity", cmode), ("guard", gmode)) if mode == "ketat"]
+        if strict:
+            self.emit("live", {"active": True, "content": m["content"], "phase": "Checking the reply…", "reasoning": "",
                                "tools": [], "chat_id": chat_id})
-            issues = self._continuity_check(chat_id, mid, True, stop=self.stop)
-            self.emit("live", {})
-            if issues and not self.stop.is_set():
-                note = "Continuity corrections for this turn (the previous answer got these wrong):\n" + "\n".join(
-                    f"- {i.get('who', '')}: {i.get('text', '')} -> {i.get('fix', '')}" for i in issues)
-                self.emit("toast", {"text": f"{len(issues)} continuity issue(s); the reply was rewritten. Swipe to see the old version.",
-                                    "kind": "warn"})
+            fns = {"continuity": lambda: self._continuity_check(chat_id, mid, True, stop=self.stop),
+                   "guard": lambda: self._character_guard(chat_id, mid, True, stop=self.stop)}
+            try:
+                found = dict(zip(strict, self._parallel([fns[k] for k in strict])))
+            finally:
+                self.emit("live", {})
+            # an issue without a severity (an older model answer) counts as severe, as strict mode always did
+            severe = [(k, i) for k in strict for i in (found.get(k) or []) if i.get("severity") == "high"]
+            if severe and not self.stop.is_set():
+                note = "Corrections for this turn (the previous answer got these wrong):\n" + "\n".join(
+                    f"- {i.get('who', '')}: {i.get('text', '')} -> {i.get('fix', '')}" for _, i in severe)
+                self.emit("toast", {"text": f"{len(severe)} severe issue(s); the reply was rewritten once. Swipe to see the "
+                                            f"old version.", "kind": "warn"})
                 self._rewrite(chat_id, mid, note)
-        elif cmode == "latar":
+                return
+        # a strict mode's rewritten reply is not rewritten again: it is still checked, in the background
+        again = getattr(self, "_rewriting", False)
+        if cmode == "latar" or (cmode == "ketat" and again):
             self.continuity_jobs.append((chat_id, mid))
+        if (gmode == "latar" or (gmode == "ketat" and again)) and c["kind"] in ("rp", "group"):
+            self.guard_jobs.append((chat_id, mid))
 
     def _story_outcome(self, step, again):
         """The story run's outcome per kind (Gates.tally "story"): a reply no gate fired on passed first time; one the
@@ -1310,6 +1396,9 @@ class Engine(EngineView):
                 f"- {d['event']}: {'SUCCESS' if d['success'] else 'FAILURE'}" for d in dice)
         also = [note] + ([self._speaker_note(speaker)] if speaker else [])
         self.store.set_head(chat_id, start)
+        # the old version leaves the path: background checks queued for it would check an abandoned reply
+        for jobs in (self.fact_jobs, self.continuity_jobs, self.guard_jobs):
+            jobs[:] = [j for j in jobs if j != (chat_id, mid)]
         self._rewriting = True
         try:
             # focus: the @Name the original turn centred on (its setting was cleared when that turn took it)
@@ -1317,6 +1406,21 @@ class Engine(EngineView):
                        length_override=False if speaker else None, focus=meta.get("focus") or "")
         finally:
             self._rewriting = False
+        # the checkers' findings that were not the reason for the rewrite follow the new version, if this rewrite
+        # made one (the head may have moved meanwhile: a swipe, an error)
+        head = (self.store.chat(chat_id) or {}).get("head_id")
+        ids = self.store.path_ids(chat_id, head) if head else []
+        old = set(self.store.path_ids(chat_id, mid))
+        new = None
+        if start in ids:  # the newest narration after the turn's start, on the new branch (a tool call may follow it)
+            for i in reversed(ids[ids.index(start) + 1:]):
+                nm = self.store.msg(i)
+                if i not in old and nm and nm["role"] == "assistant" and (nm["content"] or "").strip():
+                    new = i
+                    break
+        if new:
+            NOTES.move(mid, new)
+        return new
 
     @traced("state", ids=True)
     def _state_check(self, chat_id, mid, c, path, full, auto_time=True, unmet=None):
@@ -1461,10 +1565,14 @@ class Engine(EngineView):
         if not m or not m["content"].strip():
             return
         path = self.store.path(chat_id, head=mid)
-        acc = self.llm.complete(self.prompt.side(chat_id, FACTCHECK_CLAIMS.format(kind="about the real world" if real else "about the story world"),
-                                                 path=path),
-                                kwargs=self.prompt.side_kwargs(c), sampling={"temperature": 0.3},
-                                max_tokens=3000 + self.prompt.think_budget(c), tools=self.tools.specs(c), stop=stop)
+        claims_task = FACTCHECK_CLAIMS.format(kind="about the real world" if real else "about the story world")
+        if self.prompt.checker_full(c):
+            msgs, tools = self.prompt.side(chat_id, claims_task, path=path), self.tools.specs(c)
+        else:
+            msgs, tools = self.prompt.audit_msgs(chat_id, claims_task, path, reply=self._turn_text(path, mid)[0],
+                                                 budget=12000), None
+        acc = self.llm.complete(msgs, kwargs=self.prompt.side_kwargs(c), sampling={"temperature": 0.3},
+                                max_tokens=3000 + self.prompt.think_budget(c), tools=tools, stop=stop)
         if acc["finish"] == "stopped" or stop.is_set():
             if not announce:
                 self.fact_jobs.insert(0, (chat_id, mid))  # interrupted by a new message: check it again later
@@ -1506,9 +1614,12 @@ class Engine(EngineView):
                 self.mem.fact_save(verdict["fact"], source, "", world["id"] if world else None, 0.8)
         self.store.side_log("fact_check", {"claims": data.get("claims") or [], "warnings": warnings}, chat_id, mid)
         m = self.store.msg(mid)
-        m["meta"]["fact_warnings"] = warnings
-        m["meta"]["fact_checked"] = True
-        self.store.update_message(mid, meta=m["meta"])
+        if not m:
+            return warnings  # deleted while it was being checked
+        for w in warnings:
+            NOTES.add(chat_id, mid, "archivist", "fact", f"Wrong fact: {w['claim']}", "high",
+                      evidence=str(w.get("source", ""))[:200], fix=w.get("correction", ""), ttl=5)
+        self.store.patch_meta(mid, fact_warnings=warnings, fact_checked=True)
         self.emit("history", chat_id)
         if announce:
             self.emit("toast", {"text": f"Fact check: {len(warnings)} wrong claim(s)." if warnings else "Fact check: nothing wrong."})
@@ -1620,12 +1731,17 @@ class Engine(EngineView):
         data, full = self.continuity_data(chat_id, mid)
         if not full.strip():
             return []
-        msgs = self.prompt.side(chat_id, CONTINUITY_CHECK.format(data=data), path=self.store.path(chat_id, head=mid))
+        path = self.store.path(chat_id, head=mid)
+        if self.prompt.checker_full(c):
+            msgs = self.prompt.side(chat_id, CONTINUITY_CHECK.format(data=data), path=path)
+        else:
+            msgs = self.prompt.audit_msgs(chat_id, CONTINUITY_CHECK.format(data=data), path, reply=full, cards=False)
+        tools = self.tools.specs(c) if self.prompt.checker_full(c) else None  # the story's prefix (cache) or none
         data_json = None
         for attempt in range(2):
             kw = self.prompt.side_kwargs(c, retry=attempt > 0)
             acc = self.llm.complete(msgs, kwargs=kw, sampling={"temperature": 0.2},
-                                    max_tokens=4000 + self.prompt.think_budget(c, kw), tools=self.tools.specs(c), stop=stop)
+                                    max_tokens=4000 + self.prompt.think_budget(c, kw), tools=tools, stop=stop)
             if acc["finish"] == "stopped" or stop.is_set():
                 if not announce:
                     self.continuity_jobs.insert(0, (chat_id, mid))
@@ -1634,25 +1750,220 @@ class Engine(EngineView):
             if data_json is not None:
                 break
         if data_json is None:  # empty or cut off: that is a failed check, not a clean one
-            m = self.store.msg(mid)
-            m["meta"]["continuity_error"] = f"empty or cut-off answer (finish={acc['finish']})"
-            self.store.update_message(mid, meta=m["meta"])
+            self.store.patch_meta(mid, continuity_error=f"empty or cut-off answer (finish={acc['finish']})")
             if announce:
                 self.emit("toast", {"text": "Continuity check failed: the model's answer was empty or cut off.", "kind": "warn"})
             return []
         issues = []
-        for i in data_json.get("issues") or []:
+        for i in (data_json.get("issues") or []) if isinstance(data_json, dict) else []:
             if isinstance(i, dict) and str(i.get("text", "")).strip():
-                issues.append({k: str(i.get(k, ""))[:400] for k in ("kind", "who", "text", "fix")})
-        m = self.store.msg(mid)
-        m["meta"]["continuity"] = issues[:8]
-        m["meta"]["continuity_checked"] = True
-        self.store.update_message(mid, meta=m["meta"])
+                issue = {k: str(i.get(k, ""))[:400] for k in ("kind", "who", "text", "fix", "evidence")
+                         if k in ("kind", "who", "text", "fix") or i.get(k)}
+                issue["severity"] = Notes.severity(i.get("severity"), "high")
+                issues.append(issue)
+        if not self.store.msg(mid):
+            return []  # deleted while it was being checked
+        for i in issues[:8]:
+            NOTES.add(chat_id, mid, "archivist", i.get("kind") or "continuity", i["text"], i.get("severity") or "mid",
+                      i.get("who", ""), i.get("evidence", ""), i.get("fix", ""), ttl=5 if i.get("severity") == "high" else 3)
+        self.store.patch_meta(mid, continuity=issues[:8], continuity_checked=True)
         self.store.side_log("continuity", {"issues": issues, "data": data}, chat_id, mid)
         self.emit("history", chat_id)
         if announce:
             self.emit("toast", {"text": f"Continuity check: {len(issues)} issue(s)." if issues else "Continuity check: all clear."})
         return issues
+
+    @traced("guard", ids=True)
+    def _character_guard(self, chat_id, mid, announce=False, stop=None):
+        """The character guard: voice (against the card and the voice bank: lines the character really said in this
+        story), the narrator playing the player's part, the language, knowledge in the scene. Small context; findings
+        go on the board (and in the reply's meta for the UI)."""
+        stop = stop or (self.stop if announce else self.bg_cancel)
+        c = self.prompt.ctx(chat_id)
+        m = self.store.msg(mid)
+        if not m or c["kind"] not in ("rp", "group"):
+            return []
+        path = self.store.path(chat_id, head=mid)
+        full, _ = self._turn_text(path, mid)
+        if not full.strip():
+            return []
+        start, _ = self._turn_start(path, mid)
+        user = (self._turn_user(chat_id, mid) or {}).get("content") or ""
+        got = self._guard_ask(chat_id, c, path, path[:start], full, user, stop)
+        if got is None:  # interrupted: checked again later
+            if not announce:
+                self.guard_jobs.insert(0, (chat_id, mid))
+            return []
+        issues, err = got
+        if not self.store.msg(mid):
+            return []
+        if err:
+            self.store.patch_meta(mid, guard_error=err)
+            return []
+        for i in issues[:8]:
+            NOTES.add(chat_id, mid, "guard", i["kind"], i["text"], i["severity"], i["who"], i["evidence"], i["fix"],
+                      ttl=5 if i["severity"] == "high" else 3)
+        self.store.patch_meta(mid, guard=issues[:8], guard_checked=True)
+        self.store.side_log("guard", {"issues": issues}, chat_id, mid)
+        self.emit("history", chat_id)
+        if announce:
+            self.emit("toast", {"text": f"Character guard: {len(issues)} issue(s)." if issues else "Character guard: all clear."})
+        return issues
+
+    def _guard_ask(self, chat_id, c, path, before, full, user, stop):
+        """The guard's request and its validated findings: (issues, error) or None when it was stopped. before: the
+        path up to the turn (the voice bank reads only what was said before this reply)."""
+        persona = (c["cards"].get("persona") or {}).get("name") or "the player"
+        lines = [f"Player character: {persona}", f"Narration language: {self.prompt.narration_lang(c) or 'English'}"]
+        low = full.lower()
+        if user:
+            lines.append("What the player wrote this turn (the reply may show its results, nothing more):\n" + user[:1500])
+        for ch in c["cards"]["character"]:
+            names = [ch["name"]] + list(ch["data"].get("aliases") or [])
+            if not any(n and n.lower() in low for n in names):
+                continue
+            bits = [f"- {ch['name']}"]
+            samples = [str(x) for x in (ch["data"].get("speech_samples") or [])][:4]
+            if samples:
+                bits.append("  card example lines: " + " / ".join(f'"{s}"' for s in samples))
+            voice = self.prompt.voice_lines(c, before, ch, full, k=4)
+            if voice:
+                bits.append("  lines they said earlier in this story: " + " / ".join(f'"{v}"' for v in voice))
+            lines.append("\n".join(bits))
+        data = "\n".join(lines)
+        full_mode = self.prompt.checker_full(c)
+        msgs = self.prompt.side(chat_id, CHARACTER_GUARD + "\n\n" + data, path=path) if full_mode else \
+            self.prompt.audit_msgs(chat_id, CHARACTER_GUARD, path, reply=full, data=data)
+        tools = self.tools.specs(c) if full_mode else None
+        got, acc = None, None
+        for attempt in range(2):
+            kw = self.prompt.side_kwargs(c, retry=attempt > 0)
+            acc = self.llm.complete(msgs, kwargs=kw, sampling={"temperature": 0.2},
+                                    max_tokens=3000 + self.prompt.think_budget(c, kw), tools=tools, stop=stop)
+            if acc["finish"] == "stopped" or (stop is not None and stop.is_set()):
+                return None
+            got = self._json(acc["content"])
+            if got is not None:
+                break
+        if not isinstance(got, dict):
+            return [], f"empty or cut-off answer (finish={(acc or {}).get('finish')})"
+        issues = []
+        for i in got.get("issues") or []:
+            if not isinstance(i, dict) or not str(i.get("text", "")).strip():
+                continue
+            kind = str(i.get("kind") or "voice").lower()
+            if kind not in ("voice", "acts_for_player", "language", "knowledge"):
+                kind = "voice"
+            issue = {"kind": kind, **{k: str(i.get(k, ""))[:400] for k in ("who", "text", "evidence", "fix")},
+                     "severity": Notes.severity(i.get("severity"), "mid")}
+            # a quote that is not in the reply is not evidence: the finding is kept, at most as a minor one
+            ev = issue["evidence"].strip().strip('"“”')
+            if ev and ev[:40].lower() not in full.lower() and issue["severity"] == "high":
+                issue["severity"] = "mid"
+            issues.append(issue)
+        return issues, ""
+
+    GM_BRIEF_TIMEOUT = 30  # seconds: a busy asked slot (a translation the reader asked for) never stalls the turn
+
+    def _turn_plan(self, chat_id, c, head, reuse=False):
+        """The GM plan of this player turn: asked once and kept on the player's message (meta gm_plan, \"\" for no plan),
+        so a strict or language rewrite and a retry after a broken reply follow the same verdict and dice plan.
+        A reroll (a new version the player asked for) asks again."""
+        path = self.store.path(chat_id, head=head)
+        if not path or path[-1]["role"] != "user" or path[-1].get("ooc"):
+            return None
+        if (self.prompt.gm(c).get("gm_brief") or "tidak") != "ya" or os.environ.get("QCHAT_GM_BRIEF") == "0":
+            return None
+        um = path[-1]
+        if reuse and "gm_plan" in um["meta"]:
+            return um["meta"]["gm_plan"] or None
+        if reuse:
+            return None  # a rewrite of a turn that ran without a plan stays without one
+        plan = self._gm_brief(chat_id, c, path) or ""
+        self.store.patch_meta(um["id"], gm_plan=plan)
+        return plan or None
+
+    @traced("gm_brief")
+    def _gm_brief(self, chat_id, c, path):
+        """The GM plan before a reply (GM setting gm_brief = ya): examiner + navigator in one small request (SENNA):
+        can the player's action work, how to steer if not (consequences, an NPC, more information; never a flat no),
+        dice, who reacts, where the scene goes. A failure costs nothing but the plan."""
+        if (self.prompt.gm(c).get("gm_brief") or "tidak") != "ya" or os.environ.get("QCHAT_GM_BRIEF") == "0":
+            return None
+        if not path or path[-1]["role"] != "user" or path[-1].get("ooc"):
+            return None
+        st = self.world.state(chat_id, [m["id"] for m in path])
+        data = [f"World time: {st['time_text']}"]
+        threads = THREADS.list(chat_id, now=st["time"])
+        if threads:
+            data.append("Open threads:\n" + "\n".join(THREADS.line(r) for r in threads[:10]))
+        gm = self.prompt.gm(c)
+        for k in ("consequences", "npc_behavior", "dice", "lethality", "realism"):
+            if gm.get(k):
+                data.append(f"GM {k}: {str(gm[k])[:400]}")
+        scen = (c["cards"].get("scenario") or {}).get("data") or {}
+        for k, v in scen.items():
+            if v and isinstance(v, (str, list)) and k not in ("greetings",):
+                data.append(f"Scenario {k}: {str(v)[:400]}")
+        typed = (path[-1].get("meta") or {}).get("typed") or path[-1]["content"] or ""
+        msgs = self.prompt.audit_msgs(chat_id, GM_BRIEF, path[:-1], reply=typed[:3000], data="\n".join(data)[:6000],
+                                      budget=16000, label="The player's message")
+        try:
+            with LLM_CLIENT.lane(LLM.ASKED):
+                acc = self.llm.complete(msgs, kwargs=self.prompt.side_kwargs(c, retry=True), sampling={"temperature": 0.4},
+                                        max_tokens=700, stop=self.stop, timeout=self.GM_BRIEF_TIMEOUT)
+        except Exception as e:
+            self.store.side_log("gm_brief", {"error": f"{type(e).__name__}: {e}"[:300]}, chat_id)
+            return None
+        got = self._json(acc.get("content") or "")
+        if not isinstance(got, dict):
+            return None
+        bits = []
+        verdict = str(got.get("verdict") or "").strip()
+        if verdict:
+            bits.append(f"the action is {verdict.replace('_', ' ')}" + (f" ({got.get('why')})" if got.get("why") else ""))
+        steer = str(got.get("steer") or "none")
+        if steer in ("consequences", "npc", "information"):
+            bits.append({"consequences": "steer by showing its consequences", "npc": "steer through an NPC who is present",
+                         "information": "steer by giving more information"}[steer])
+        for k, label in (("dice", "dice"), ("beat", "next beat")):
+            v = str(got.get(k) or "").strip()
+            if v and v.lower() != "none":
+                bits.append(f"{label}: {v}")
+        def as_list(v):  # a model may answer "Rina" instead of ["Rina"]
+            return v if isinstance(v, list) else [v] if isinstance(v, str) and v.strip() else []
+        npcs = [str(x) for x in as_list(got.get("npcs")) if x and str(x).lower() != "none"][:4]
+        if npcs:
+            bits.append("reacting: " + ", ".join(npcs))
+        th = [str(x) for x in as_list(got.get("threads")) if x and str(x).lower() != "none"][:2]
+        if th:
+            bits.append("threads to touch if natural: " + ", ".join(th))
+        if not bits:
+            return None
+        self.store.side_log("gm_brief", {"plan": got}, chat_id)
+        return (Prompt.GM_PLAN_HEAD + " (the GM's plan; follow it, never mention it; the player's own words and choices "
+                "always win): " + "; ".join(bits) + ".")[:1200]
+
+    def _parallel(self, fns):
+        """Run checkers side by side, each in its own thread in the background lane (llama.cpp slots 2-3, vLLM low
+        priority). Returns their results in order; one that fails gives None (logged) and never breaks the others."""
+        out = [None] * len(fns)
+
+        def run(i, fn):
+            try:
+                with LLM_CLIENT.lane(LLM.BACKGROUND):
+                    out[i] = fn()
+            except Exception as e:
+                self.store.side_log("checker_error", {"error": f"{type(e).__name__}: {e}"[:500]}, None)
+        if len(fns) == 1:
+            run(0, fns[0])
+            return out
+        ts = [threading.Thread(target=run, args=(i, fn), daemon=True) for i, fn in enumerate(fns)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        return out
 
     # ---------- tree operations ----------
 
@@ -1808,7 +2119,7 @@ class Engine(EngineView):
         # keep what the attachments added: their text blocks after the typed text, and the images/videos
         tail = m["content"][len(typed):] if m["content"].startswith(typed) else ""
         media = [{k: a[k] for k in ("kind", "mime", "name", "data")} for a in self.store.attachments([mid]).get(mid, [])]
-        meta = {k: v for k, v in m["meta"].items() if k not in ("ephemeral", "correction")}
+        meta = {k: v for k, v in m["meta"].items() if k not in ("ephemeral", "correction", "gm_plan")}
         meta["typed"] = text
         uid = self.store.add_message(chat_id, m["parent_id"], "user", text + tail, meta=meta, ooc=bool(m["ooc"]), media=media)
         self.emit("history", chat_id)
@@ -2091,10 +2402,19 @@ class Engine(EngineView):
             while self.fact_jobs and not self.busy and not self.bg_cancel.is_set():
                 chat_id, mid = self.fact_jobs.pop(0)
                 self._fact_check(chat_id, mid, False)
-            while self.continuity_jobs and not self.busy and not self.bg_cancel.is_set():
-                chat_id, mid = self.continuity_jobs.pop(0)
-                if self.store.msg(mid):
-                    self._continuity_check(chat_id, mid, False)
+            while (self.continuity_jobs or self.guard_jobs) and not self.busy and not self.bg_cancel.is_set():
+                # the archivist and the guard read the same reply side by side (two background slots)
+                fns = []
+                if self.continuity_jobs:
+                    chat_id, mid = self.continuity_jobs.pop(0)
+                    if self.store.msg(mid):
+                        fns.append(lambda chat_id=chat_id, mid=mid: self._continuity_check(chat_id, mid, False))
+                if self.guard_jobs:
+                    gchat, gmid = self.guard_jobs.pop(0)
+                    if self.store.msg(gmid):
+                        fns.append(lambda gchat=gchat, gmid=gmid: self._character_guard(gchat, gmid, False))
+                if fns:
+                    self._parallel(fns)
             while self.offscreen_jobs and not self.busy and not self.bg_cancel.is_set():
                 self._offscreen(self.offscreen_jobs.pop(0), stop=self.bg_cancel)
             chat_id = self.active_chat
@@ -2102,6 +2422,16 @@ class Engine(EngineView):
             if not chat:
                 return
             idle = time.time() - self.last_activity
+            if idle > 120 and time.time() - self.dedup_at > 1800 and not self.busy and not self.bg_cancel.is_set():
+                # memory housekeeping: near copies merged (reranker-confirmed, undoable), stale notes closed
+                self.dedup_at = time.time()
+                try:
+                    merged = self.mem.dedup(stop=self.bg_cancel)
+                    if merged:
+                        self.store.side_log("memory_dedup", {"merged": merged}, chat_id)
+                    NOTES.clean(chat_id, None)
+                except Exception as e:
+                    self.store.side_log("memory_dedup", {"error": f"{type(e).__name__}: {e}"[:300]}, chat_id)
             maxc = self.llm.max_context()
             used = self.last_used.get(chat_id, 0)
             if maxc and used > self.IDLE_COMPACT_AT * maxc and idle > 60 and not self.busy:
@@ -2368,7 +2698,7 @@ class Engine(EngineView):
             try:
                 SERVERS.start(preset, ctx, mtp=mtp, embed=embed, log=log, embed_model=embed_model)
                 self.store.meta_set("server", {"preset": preset, "ctx": ctx, "mtp": mtp, "embed": embed,
-                                               "embed_model": embed_model or SERVERS.state.get("embed_model") or "0.6B"})
+                                               "embed_model": embed_model or SERVERS.state.get("embed_model") or EMBED_DEFAULT})
                 self.emit("toast", {"text": f"{preset} is starting. Wait for READY in the top bar."})
             except Exception as e:
                 self.emit("toast", {"text": f"Model switch failed: {e}", "kind": "error"})

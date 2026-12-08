@@ -11,6 +11,7 @@ CFG = SimpleNamespace(
     PORT=int(os.environ.get("QCHAT_PORT", "8000")),  # what the chat talks to (vLLM, or the llama.cpp proxy)
     LLAMA_PORT=int(os.environ.get("QCHAT_PORT", "8000")) + 2,
     EMBED_PORT=int(os.environ.get("QCHAT_PORT", "8000")) + 3,
+    RERANK_PORT=int(os.environ.get("QCHAT_PORT", "8000")) + 4,
     API_KEY=os.environ.get("QWEN_CHAT_API_KEY", _key_file.read_text().strip()),
     SERVED_NAME="qwen-chat",
     # QCHAT_BASE_URL points the chat at another OpenAI-compatible server (tests use a fake one).
@@ -87,6 +88,7 @@ _Q4_LPF = ("LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA", "qwen4-35b-a3b-multili
 # vLLM only: lm_lora = (repo, revision, folder) of a PEFT LoRA on lm_head, merged into the checkpoint at start;
 # spec_extra = keys added to --speculative-config.
 # llama.cpp only: lora = (repo, file, revision) of a GGUF LoRA; slots = parallel requests (default 1);
+# slot_ctx = KV each extra slot adds to the shared pool (default 262144);
 # spec_n = draft tokens per step (default 3 with a drafter, 2 with the model's own MTP heads).
 # max_ctx = native context; yarn_max = limit with YaRN; yarn_exp = YaRN without an official recipe.
 PRESETS = {
@@ -122,7 +124,7 @@ PRESETS = {
 }
 
 _EMB_PREFIX = "Instruct: Given a roleplay or chat query, retrieve relevant memories, lore and facts\nQuery: "
-# 0.6B: ~1 GB VRAM, default. 4B: better recall, ~4.5 GB VRAM (vLLM then leaves more room). Vectors of one model cannot
+# 4B: default, better recall, ~4.5 GB VRAM (vLLM then leaves more room). 0.6B: ~1 GB VRAM. Vectors of one model cannot
 # be compared with the other's, so switching rebuilds them.
 EMBEDDERS = {
     "0.6B": dict(repo="Qwen/Qwen3-Embedding-0.6B-GGUF", revision="370f27d7550e0def9b39c1f16d3fbaa13aa67728",
@@ -130,10 +132,27 @@ EMBEDDERS = {
     "4B": dict(repo="Qwen/Qwen3-Embedding-4B-GGUF", revision="f4602530db1d980e16da9d7d3a70294cf5c190be",
                file="Qwen3-Embedding-4B-Q8_0.gguf", dim=2560, query_prefix=_EMB_PREFIX, vllm_util="0.88"),
 }
-EMBEDDER = EMBEDDERS["0.6B"]
+EMBED_DEFAULT = "4B"
+EMBEDDER = EMBEDDERS[EMBED_DEFAULT]
+
+# Reranker: runs beside the embedder (same switch). After the hybrid search (BM25 + vectors, RRF) it reads each
+# (query, text) pair and keeps the best (memories, fact book, lore, what characters know, the auditors' small context).
+# Official Qwen3-Reranker weights: 0.6B as converted by ggml-org (default, ~0.7 GB); 4B Q8_0 converted with the official
+# convert_hf_to_gguf.py and benchmarked through llama-server /v1/rerank (~4.3 GB). vram: share of the GPU vLLM leaves it.
+RERANKERS = {
+    "0.6B": dict(repo="ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF", revision="a02f48bb4f057028298c21fa033da2b30d7742d5",
+                 file="qwen3-reranker-0.6b-q8_0.gguf", vram=0.01),
+    "4B": dict(repo="Voodisss/Qwen3-Reranker-4B-GGUF-llama_cpp", revision="1b452c803342e73ac3644551b727dfd51a09fd5b",
+               file="Qwen3-Reranker-4B.Q8_0.gguf", vram=0.05),
+}
+RERANK_DEFAULT = os.environ.get("QCHAT_RERANK_MODEL") if os.environ.get("QCHAT_RERANK_MODEL") in RERANKERS else "0.6B"
 
 # Above a preset's max_ctx the server turns on YaRN (Qwen3.8: above 262K). Qwen4 reads 1M (1,048,576) natively.
-CTX_CHOICES = {"128K": 131072, "262K": 262144, "512K": 524288, "1M": 1000000, "1M penuh (Qwen4)": 1048576}
+# The choice is the story's window (compaction at 80% of it); a llama.cpp preset with several slots gets a larger KV
+# pool on top (see _llama_cmd). 400K is the default: past ~256K a 3B-active model starts to drift, and compaction
+# starts at ~320K.
+CTX_CHOICES = {"128K": 131072, "262K": 262144, "400K": 409600, "512K": 524288, "1M": 1000000,
+               "1M penuh (Qwen4)": 1048576}
 
 
 def quant_of(preset):

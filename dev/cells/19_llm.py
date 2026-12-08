@@ -133,7 +133,10 @@ class LLM:
                               "prompt_tokens": usage.get("prompt_tokens"), "output_tokens": usage.get("completion_tokens"),
                               "finish": acc.get("finish") or ("error" if err is not None else None), "try": attempt,
                               "error": self._short_error(err) if err is not None else "",
-                              "extra": {k: f[k] for k in ("by", "test", "tpl", "pv") if f.get(k)}})
+                              "extra": {**{k: f[k] for k in ("by", "test", "tpl", "pv") if f.get(k)},
+                                        **({"slot": self._local.last_slot}
+                                           if getattr(self._local, "last_slot", None) is not None else {})}})
+            self._local.last_slot = None
             if rid:
                 for fr in self._trace_stack():
                     fr.made.append((rid, kind, attempt))
@@ -147,6 +150,14 @@ class LLM:
         return p.get("backend") == "vllm" and bool(self.servers.state.get("priority"))
 
     SLOT0_FROM = 8192
+    _slot_lock = threading.Lock()
+    # The checkers' own small context (Prompt.audit_msgs) starts with this. It shares nothing with the story's prefix:
+    # in slot 0 it would only push the story's cache out, so it keeps a background slot whatever its length.
+    OWN_PREFIX = "You check one reply of an interactive story"
+
+    def _own_prefix(self, messages):
+        first = messages[0] if messages else None
+        return isinstance(first, dict) and str(first.get("content") or "").startswith(self.OWN_PREFIX)
 
     def slot(self, messages=None):
         """llama.cpp started with several slots: the slot the current thread's request goes to (id_slot). The story
@@ -162,12 +173,14 @@ class LLM:
         if p.get("backend") != "llama" or n < 2:
             return None
         lane = self.priority()
-        if lane == self.STORY or (messages and self.estimate(messages) >= self.SLOT0_FROM):
+        if lane == self.STORY or (messages and not self._own_prefix(messages)
+                                  and self.estimate(messages) >= self.SLOT0_FROM):
             return 0
         if lane == self.ASKED or n == 2:
             return 1
-        self._bg_slot = (getattr(self, "_bg_slot", -1) + 1) % (n - 2)
-        return 2 + self._bg_slot
+        with self._slot_lock:  # two checkers started together get different slots
+            self._bg_slot = (getattr(self, "_bg_slot", -1) + 1) % (n - 2)
+            return 2 + self._bg_slot
 
     def _hdr(self):
         return {"Content-Type": "application/json", "Authorization": f"Bearer {CFG.API_KEY}"}
@@ -248,6 +261,7 @@ class LLM:
             body["priority"] = self.priority()
         if (slot := self.slot(messages)) is not None:
             body["id_slot"] = slot
+        self._local.last_slot = slot  # the trace shows which llama.cpp slot served it
         req = urllib.request.Request(cur["base_url"] + "/chat/completions", data=json.dumps(body).encode(), headers=self._hdr())
         acc = {"content": "", "reasoning": "", "calls": {}, "usage": None, "finish": None, "t_think": None, "t_answer": None}
         resp = urllib.request.urlopen(req, timeout=timeout)

@@ -55,8 +55,8 @@ def _(mo):
     from pathlib import Path as _Path
 
     # Most of the notebook's code: core/qcm_core.json in the repo, at this commit, with this sha256 (line ends as LF).
-    _COMMIT = '3ab26a22c854e4200413c3498ad6b54935450eb9'
-    _SHA256 = '839c0df6b86619cea71d4d58cc1ba7704054d441e58cf08a9dd49bafd79b5fce'
+    _COMMIT = ''
+    _SHA256 = '11b4ea72aa0a6d49fd9b30f309d6a99608362f9ee6834515c2b9b638079f48bd'
     _URL = f"https://raw.githubusercontent.com/Hanzamas/qwen-chat-molab/{_COMMIT}/core/qcm_core.json"
 
 
@@ -113,6 +113,7 @@ def _(mo):
     CARDS = _shared['CARDS']
     CARD_PROPOSALS = _shared['CARD_PROPOSALS']
     CFG = _shared['CFG']
+    CHARACTER_GUARD = _shared['CHARACTER_GUARD']
     CHOICES_INSTRUCTION = _shared['CHOICES_INSTRUCTION']
     CONFLICTS = _shared['CONFLICTS']
     CONTINUITY_CHECK = _shared['CONTINUITY_CHECK']
@@ -128,6 +129,7 @@ def _(mo):
     EMB = _shared['EMB']
     EMBEDDER = _shared['EMBEDDER']
     EMBEDDERS = _shared['EMBEDDERS']
+    EMBED_DEFAULT = _shared['EMBED_DEFAULT']
     ERA_INSTRUCTION = _shared['ERA_INSTRUCTION']
     Embedder = _shared['Embedder']
     Engine = _shared['Engine']
@@ -165,6 +167,7 @@ def _(mo):
     GATES = _shared['GATES']
     GATE_LABEL = _shared['GATE_LABEL']
     GATE_WHY = _shared['GATE_WHY']
+    GM_BRIEF = _shared['GM_BRIEF']
     GameMixin = _shared['GameMixin']
     Gate = _shared['Gate']
     GateHit = _shared['GateHit']
@@ -192,6 +195,8 @@ def _(mo):
     MEM = _shared['MEM']
     Memory = _shared['Memory']
     NEXT_SPEAKER = _shared['NEXT_SPEAKER']
+    NOTES = _shared['NOTES']
+    Notes = _shared['Notes']
     OOC_NOTE = _shared['OOC_NOTE']
     PRESETS = _shared['PRESETS']
     PROFILE = _shared['PROFILE']
@@ -207,10 +212,14 @@ def _(mo):
     RECORD_MARK_OLD = _shared['RECORD_MARK_OLD']
     RECORD_SELF = _shared['RECORD_SELF']
     RELATIONS = _shared['RELATIONS']
+    RERANK = _shared['RERANK']
+    RERANKERS = _shared['RERANKERS']
+    RERANK_DEFAULT = _shared['RERANK_DEFAULT']
     ROLES = _shared['ROLES']
     Reader = _shared['Reader']
     ReaderMixin = _shared['ReaderMixin']
     Relations = _shared['Relations']
+    Reranker = _shared['Reranker']
     SCHEMA_VERSION = _shared['SCHEMA_VERSION']
     SERVERS = _shared['SERVERS']
     SIGNALS = _shared['SIGNALS']
@@ -265,6 +274,7 @@ def _(mo):
     WebTools = _shared['WebTools']
     World = _shared['World']
     base64 = _shared['base64']
+    contextlib = _shared['contextlib']
     datetime = _shared['datetime']
     difflib = _shared['difflib']
     en_fix_keywords = _shared['en_fix_keywords']
@@ -302,6 +312,7 @@ def _(mo):
         Cards,
         DEFAULT_CARDS,
         EMBEDDERS,
+        EMBED_DEFAULT,
         Engine,
         EngineView,
         GATES,
@@ -346,19 +357,20 @@ def _(mo):
 
 
 @app.cell(hide_code=True)
-def _(CTX_CHOICES, EMBEDDERS, PRESETS, STORE, mo):
+def _(CTX_CHOICES, EMBEDDERS, EMBED_DEFAULT, PRESETS, STORE, mo):
     # Last used server settings are stored in the database, so a restored backup starts with them selected.
     _last = STORE.meta_get("server", {}) or {}
     _preset = _last.get("preset") if _last.get("preset") in PRESETS else next(iter(PRESETS))
-    # no saved context: a model that reads 1M natively (Qwen4) starts at its full context, the others at 512K
+    # no saved context: 400K for a model that reads that far natively (Qwen4), else its native context
     _ctx_label = next((k for k, v in CTX_CHOICES.items() if v == _last.get("ctx")),
-                      next((k for k, v in CTX_CHOICES.items() if v == PRESETS[_preset]["max_ctx"]), "512K"))
+                      "400K" if PRESETS[_preset]["max_ctx"] >= 409600 else
+                      next((k for k, v in CTX_CHOICES.items() if v == PRESETS[_preset]["max_ctx"]), "262K"))
     ctl_preset = mo.ui.dropdown(options=list(PRESETS), value=_preset, label="Model", full_width=True)
     ctl_ctx = mo.ui.dropdown(options=CTX_CHOICES, value=_ctx_label, label="Context")
     ctl_mtp = mo.ui.switch(value=_last.get("mtp", True), label="MTP (faster)")
     ctl_embed = mo.ui.switch(value=_last.get("embed", True), label="Embedder (smarter memory search)")
     ctl_embed_model = mo.ui.dropdown(options=list(EMBEDDERS), value=_last.get("embed_model") if _last.get("embed_model") in EMBEDDERS
-                                     else "0.6B", label="Embedder size")
+                                     else EMBED_DEFAULT, label="Embedder size (+ reranker)")
     ctl_hf = mo.ui.text(kind="password", full_width=True,
                          label="Hugging Face token (optional; for gated models, faster downloads, and backup)")
     ctl_install = mo.ui.run_button(label="Install")
@@ -452,6 +464,8 @@ def _(SERVERS, Sys, mo, time):
             head += f" {st['preset']} · context {st['ctx']:,} · MTP {'on' if st.get('mtp') else 'off'}"
         if st.get("embed"):
             head += f" · embedder {'ready' if st.get('embed_ready') else 'loading'}"
+            if st.get("rerank_state", "off") != "off":
+                head += f" · reranker {st['rerank_state']}"
         parts = [mo.callout(mo.md(head), kind=kinds.get(phase, "neutral"))]
         for w in st.get("warnings") or []:
             parts.append(mo.callout(mo.md(w), kind="warn"))
@@ -531,6 +545,7 @@ def _(
     Cards,
     DEFAULT_CARDS,
     EMBEDDERS,
+    EMBED_DEFAULT,
     Engine,
     EngineView,
     GATES,
@@ -999,7 +1014,8 @@ def _(
             return {"phase": "ready" if SERVERS.ready() else st["phase"],
                     "preset": st.get("preset") or ("External server" if CFG.BASE_URL else None), "ctx": st.get("ctx"),
                     "mtp": st.get("mtp"), "embed": st.get("embed"), "embed_ready": st.get("embed_ready"),
-                    "embed_model": SERVERS.state.get("embed_model") or "0.6B",
+                    "embed_model": SERVERS.state.get("embed_model") or EMBED_DEFAULT, "embed_default": EMBED_DEFAULT,
+                    "rerank_ready": st.get("rerank_ready"), "rerank_state": st.get("rerank_state") or "off",
                     "warnings": st.get("warnings") or [], "error": st.get("error") or "", "gpu": gpu,
                     "installed": SERVERS.installed() or bool(CFG.BASE_URL), "stt": STT.status()}
 

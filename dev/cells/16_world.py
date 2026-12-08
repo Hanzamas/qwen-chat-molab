@@ -759,4 +759,144 @@ class Reader:
 
 
 RELATIONS = Relations(STORE)
+
+
+class Notes:
+    """The blackboard: what the checkers (archivist, character guard, the code checks) found in a reply, as structured
+    notes the narrator reads on the next turns instead of a rewrite (redirect, do not block). Writes are validated
+    (known kinds and severities, cut to size, no duplicate of an open note) and only append or change a status.
+    A note belongs to the reply it is about: it counts on the branches that reply is on, for `ttl` player turns."""
+
+    SEVERITY = ("low", "mid", "high")
+    STATUS = ("open", "done", "dismissed")
+    AGENTS = ("archivist", "guard", "code", "gm", "user")
+
+    def __init__(self, store):
+        self.store = store
+
+    WORDS = {"minor": "low", "small": "low", "medium": "mid", "moderate": "mid", "major": "high",
+             "severe": "high", "critical": "high", "serious": "high", "rendah": "low", "sedang": "mid",
+             "tinggi": "high", "berat": "high"}
+
+    @classmethod
+    def severity(cls, s, default="mid"):
+        """A model's severity word as low/mid/high; missing or unknown: default."""
+        s = str(s or "").strip().lower()
+        s = cls.WORDS.get(s, s)
+        return s if s in cls.SEVERITY else default
+
+    def add(self, chat_id, message_id, agent, kind, text, severity="mid", who="", evidence="", fix="", ttl=3):
+        text = " ".join(str(text or "").split())[:400]
+        if not text:
+            return None
+        agent = agent if agent in self.AGENTS else "code"
+        severity = self.severity(severity)
+        kind = re.sub(r"[^a-z_]+", "_", str(kind or "other").lower()).strip("_")[:30] or "other"
+        who = str(who or "")[:80]
+        try:
+            ttl = max(1, min(10, int(ttl)))
+        except (TypeError, ValueError):
+            ttl = 3
+        with self.store.lock:  # check-then-insert: two checkers writing the same finding at once keep one
+            for r in self.store.q("SELECT id, text FROM notes WHERE chat_id = ? AND status = 'open' AND kind = ? AND who = ? "
+                                  "AND (message_id = ? OR message_id IS NULL) ORDER BY id DESC LIMIT 30",
+                                  (chat_id, kind, who, message_id)):
+                if TXT.jaccard(r["text"], text) >= 0.6:
+                    return r["id"]
+            return self.store.x("INSERT INTO notes (chat_id, message_id, agent, kind, severity, who, text, evidence, fix, ttl, "
+                                "created) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                                (chat_id, message_id, agent, kind, severity, who, text,
+                                 " ".join(str(evidence or "").split())[:300], " ".join(str(fix or "").split())[:300], ttl,
+                                 time.time()))
+
+    def move(self, old_mid, new_mid, below="high"):
+        """Strict mode rewrote a reply: its open findings below `below` were not part of the correction, so they follow
+        the new version (copied: the old version keeps them, for a player who swipes back to it)."""
+        keep = self.SEVERITY[:self.SEVERITY.index(below)] if below in self.SEVERITY else self.SEVERITY
+        if not keep or not new_mid or new_mid == old_mid:
+            return 0
+        n = 0
+        with self.store.lock:
+            have = self.store.q("SELECT kind, who, text FROM notes WHERE message_id = ? AND status = 'open'", (new_mid,))
+            # the code's own checks (repetition, phrases) measured the new version already: only the checkers' move
+            for r in self.store.q(f"SELECT * FROM notes WHERE message_id = ? AND status = 'open' AND agent IN "
+                                  f"('archivist', 'guard') AND severity IN ({','.join('?' * len(keep))})",
+                                  (old_mid, *keep)):
+                if any(h["kind"] == r["kind"] and h["who"] == r["who"] and TXT.jaccard(h["text"], r["text"]) >= 0.6
+                       for h in have):
+                    continue
+                self.store.x("INSERT INTO notes (chat_id, message_id, agent, kind, severity, who, text, evidence, fix, "
+                             "status, ttl, created) SELECT chat_id, ?, agent, kind, severity, who, text, evidence, fix, "
+                             "status, ttl, ? FROM notes WHERE id = ?", (new_mid, time.time(), r["id"]))
+                n += 1
+        return n
+
+    def set_status(self, nid, status):
+        if status in self.STATUS:
+            self.store.x("UPDATE notes SET status = ? WHERE id = ?", (status, int(nid)))
+
+    def for_message(self, mid):
+        return self.store.q("SELECT * FROM notes WHERE message_id = ? ORDER BY id", (int(mid),))
+
+    def open(self, chat_id, path, limit=8):
+        """Open notes about replies on this path that are still fresh: fewer than `ttl` player turns came after the
+        reply. Most severe first, then newest. Nothing is changed by reading (no race with the checkers writing)."""
+        chats = self.store.lineage(chat_id)
+        if not chats or not path:
+            return []
+        pos = {m["id"]: i for i, m in enumerate(path)}
+        users_after = [0] * (len(path) + 1)
+        for i in range(len(path) - 1, -1, -1):
+            # an out-of-character question is not a story turn: it does not use up a note
+            users_after[i] = users_after[i + 1] + (1 if path[i]["role"] == "user" and not path[i].get("ooc") else 0)
+        rows = self.store.q(f"SELECT * FROM notes WHERE chat_id IN ({','.join('?' * len(chats))}) AND status = 'open' "
+                            f"ORDER BY id DESC LIMIT 300", list(chats))
+        out = []
+        for r in rows:
+            i = pos.get(r["message_id"])
+            if i is None:
+                continue  # about a reply on another branch, or one deleted or swiped away
+            # the turn's own player message is after the reply's parent: the reply itself is followed by 0 user turns
+            # until the player answers it; the note is read on the next `ttl` turns
+            if users_after[i + 1] > r["ttl"]:
+                continue
+            out.append(r)
+        rank = {"high": 0, "mid": 1, "low": 2}
+        out.sort(key=lambda r: (rank.get(r["severity"], 1), -r["id"]))
+        return out[:limit]
+
+    @staticmethod
+    def line(r):
+        who = f" · {r['who']}" if r["who"] else ""
+        fix = f" → {r['fix']}" if r["fix"] else ""
+        return f"- [{r['severity']}] {r['kind']}{who}: {r['text']}{fix}"
+
+    def counts(self, chat_id=None, mids=None):
+        """{kind: n} and {severity: n} of notes (a chat's, or the given replies'), for the bench and the trace."""
+        if mids is not None:
+            mids = [int(m) for m in mids]
+            if not mids:
+                return {"kinds": {}, "severity": {}, "total": 0}
+            rows = self.store.q(f"SELECT kind, severity FROM notes WHERE message_id IN ({','.join('?' * len(mids))})", mids)
+        else:
+            rows = self.store.q("SELECT kind, severity FROM notes WHERE chat_id = ?", (chat_id,))
+        kinds, sev = {}, {}
+        for r in rows:
+            kinds[r["kind"]] = kinds.get(r["kind"], 0) + 1
+            sev[r["severity"]] = sev.get(r["severity"], 0) + 1
+        return {"kinds": kinds, "severity": sev, "total": len(rows)}
+
+    def clean(self, chat_id, path):
+        """The blackboard's cleaner: open notes of this chat about replies no longer on any path it can reach (deleted
+        messages) are closed, so the table does not grow with notes nobody can read."""
+        ids = [r["id"] for r in self.store.q("SELECT n.id FROM notes n LEFT JOIN messages m ON m.id = n.message_id "
+                                             "WHERE n.chat_id = ? AND n.status = 'open' AND n.message_id IS NOT NULL "
+                                             "AND m.id IS NULL", (chat_id,))]
+        for i in range(0, len(ids), 500):
+            part = ids[i:i + 500]
+            self.store.x(f"UPDATE notes SET status = 'done' WHERE id IN ({','.join('?' * len(part))})", part)
+        return len(ids)
+
+
+NOTES = Notes(STORE)
 WORLD = World(STORE, CARDS, STORIES)

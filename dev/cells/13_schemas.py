@@ -142,7 +142,7 @@ DEFAULT_SCHEMAS = {
         _f("banned", "Banned phrases", "Restrictions", "list"),
         _f("rules", "Extra rules", "Restrictions", "list"),
     ]},
-    "gm": {"type": "gm", "label": "GM", "version": 4, "fields": [
+    "gm": {"type": "gm", "label": "GM", "version": 5, "fields": [
         _f("format", "Format", "Format", "select", options=["prosa", "game"], visibility="ui"),
         _f("realism", "Realism", "World", "select", options=["santai", "membumi", "keras"]),
         _f("lethality", "Lethality", "World", "select", options=["rendah", "sedang", "tinggi"]),
@@ -168,7 +168,19 @@ DEFAULT_SCHEMAS = {
            visibility="ui", help="Fills in the time, status and character memories the model forgot to record"),
         _f("continuity_check", "Continuity check", "Continuity", "select", options=["latar", "ketat", "mati"], visibility="ui",
            help="Flags characters who know things outside their memory, are in the wrong place, are dead, or ignore the "
-                "dice. latar (background): flags only; ketat (strict): the reply is rewritten; mati: off"),
+                "dice. latar (background): notes the narrator follows on the next turns; ketat (strict): a severe issue "
+                "gets the reply rewritten once, the rest become notes; mati: off"),
+        _f("character_guard", "Character guard", "Continuity", "select", options=["latar", "ketat", "mati"], visibility="ui",
+           help="Checks each reply for a character's voice, the narrator deciding the player's words or actions, and the "
+                "narration language. latar: notes for the next turns; ketat: a severe break gets the reply rewritten "
+                "once; mati: off"),
+        _f("gm_brief", "GM brief before each turn", "Continuity", "select", options=["tidak", "ya"], visibility="ui",
+           help="A short plan before the reply: whether the player's action can work (never a flat no: consequences, an "
+                "NPC, or more information steer the story), dice, which NPCs react, where the plot goes. Costs a few "
+                "seconds per turn"),
+        _f("audit_context", "Checkers read", "Continuity", "select", options=["kecil", "penuh"], visibility="ui",
+           help="kecil: a small focused context (the chronicle, the cards involved, recent turns), runs beside the story; "
+                "penuh: the whole chat, as the story reads it"),
     ]},
     "status": {"type": "status", "label": "Character status", "version": 3, "fields": [
         _f("location", "Location", "Status"),

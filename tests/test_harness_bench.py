@@ -59,7 +59,7 @@ STORY = {
 def _story_rules(fake, seen=None):
     for has, text in STORY.items():
         def reply(t, text=text, has=has):
-            if seen is not None:
+            if seen is not None and "[The reply to check]" not in t:  # the character guard reads the scene too
                 seen.append((has, t))
             return {"content": text}
         fake["match"].append({"has": has, "reply": reply})
@@ -167,14 +167,15 @@ def test_bench_story_turns_follow_each_other_in_memory(engine, nb, fake, learner
     assert res["total"] == 5 and [r["kind"] for r in res["rows"]] == ["story"] * 5
     assert [h for h, _ in seen] == list(STORY)
     # the second turn's prompt holds the first scene and its reply, then its own scene; never stored
-    msgs = fake["log"][n + 1]["messages"]
+    turns = [b for b in fake["log"][n:] if b.get("tool_choice") == "none"]  # the story turns (the guard reads between)
+    msgs = turns[1]["messages"]
     texts = [m["content"] if isinstance(m["content"], str) else "" for m in msgs]
     assert any("Aku melihat sekeliling" in t for t in texts[:-1]) and STORY["Aku melihat sekeliling"] in texts
     assert "Wie geht's" in texts[-1] and "[Player message]" in texts[-1]
     assert msgs[0]["role"] == "system" and CAFE in texts
     # the story's tools are offered as in a turn, never called
     body = fake["log"][n]
-    assert body.get("tool_choice") == "none" and body.get("tools")
+    assert body.get("tool_choice") == "none" and body.get("tools") and len(turns) == 5
     assert not [m for m in S.path(chat) if "Aku melihat sekeliling" in (m["content"] or "")]
 
 

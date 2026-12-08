@@ -231,6 +231,14 @@ CREATE TABLE IF NOT EXISTS profile (
     hist TEXT NOT NULL DEFAULT '', hover REAL NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS profile_lang ON profile (lang);
+CREATE TABLE IF NOT EXISTS notes (
+    id INTEGER PRIMARY KEY, chat_id INTEGER NOT NULL, message_id INTEGER, agent TEXT NOT NULL, kind TEXT NOT NULL,
+    severity TEXT NOT NULL DEFAULT 'mid', who TEXT NOT NULL DEFAULT '', text TEXT NOT NULL,
+    evidence TEXT NOT NULL DEFAULT '', fix TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'open',
+    ttl INTEGER NOT NULL DEFAULT 3, created REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS notes_chat ON notes (chat_id);
+CREATE INDEX IF NOT EXISTS notes_message ON notes (message_id);
 """
 
 
@@ -678,7 +686,7 @@ class Store:
             for (cid_,) in self.conn.execute("SELECT id FROM canon_log WHERE chat_id = ?", (chat_id,)).fetchall():
                 self.conn.execute("DELETE FROM vectors WHERE kind = 'canon' AND ref_id = ?", (cid_,))
             self.conn.execute("DELETE FROM thread_events WHERE thread_id IN (SELECT id FROM threads WHERE chat_id = ?)", (chat_id,))
-            for table in ("knowledge", "threads", "thread_events", "relations_log", "canon_log", "card_proposals"):
+            for table in ("knowledge", "threads", "thread_events", "relations_log", "canon_log", "card_proposals", "notes"):
                 self.conn.execute(f"DELETE FROM {table} WHERE chat_id = ?", (chat_id,))
             self.conn.execute("DELETE FROM chats WHERE id = ?", (chat_id,))
             self.conn.commit()
@@ -721,6 +729,17 @@ class Store:
             self.x(f"UPDATE messages SET {sets} WHERE id = ?", (*fields.values(), mid))
             if "content" in fields:  # changed text: its old vectors would match words that are gone
                 self.x("DELETE FROM vectors WHERE kind = 'msg' AND ref_id BETWEEN ? AND ?", (mid * 100, mid * 100 + 99))
+
+    def patch_meta(self, mid, **kv):
+        """Set some keys of a message's meta, read and written under the lock: two checkers finishing on one reply at
+        once (continuity and the guard side by side) each keep their keys. False when the message is gone."""
+        with self.lock:
+            m = self.msg(mid)
+            if not m:
+                return False
+            m["meta"].update(kv)
+            self.update_message(mid, meta=m["meta"])
+            return True
 
     def msg(self, mid):
         m = self.one("SELECT * FROM messages WHERE id = ?", (mid,))
@@ -785,7 +804,8 @@ class Store:
             self.conn.execute(f"UPDATE memories SET forgotten_at = (SELECT MAX(message_id) FROM memory_log WHERE memory_id = "
                               f"memories.id AND action = 'hide' AND undone = 0) WHERE forgotten_at IN ({marks})", part)
             self.conn.execute(f"DELETE FROM thread_events WHERE thread_id IN (SELECT id FROM threads WHERE message_id IN ({marks}))", part)
-            for table in ("threads", "thread_events", "relations_log", "pending_changes"):
+            # notes too: SQLite gives a deleted id to the next message, which must not inherit old findings
+            for table in ("threads", "thread_events", "relations_log", "pending_changes", "notes"):
                 self.conn.execute(f"DELETE FROM {table} WHERE message_id IN ({marks})", part)
             for (eid,) in self.conn.execute(f"SELECT id FROM world_events WHERE message_id IN ({marks})", part).fetchall():
                 self.conn.execute("DELETE FROM vectors WHERE kind = 'event' AND ref_id = ?", (eid,))

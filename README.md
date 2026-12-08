@@ -39,9 +39,13 @@ Kalau MTP/drafter membuat server gagal start, server otomatis dijalankan ulang t
 - **Format game** (opsional per kartu GM): panel status dan panel Dunia dihitung kode, pilihan sebagai kartu yang bisa
   diklik, tombol lompat waktu. Panjang narasi diacak dalam rentang kartu Gaya dan dicek setelah selesai.
 - **Memory**: lingkup user / kartu / cerita / chat, `memory_update`, catatan + undo, 10 memory relevan per giliran,
-  pencarian hybrid BM25 + embedding (Qwen3-Embedding-0.6B).
+  pencarian hybrid BM25 + embedding (Qwen3-Embedding-4B) lalu Qwen3-Reranker. Recall otomatis tiap giliran
+  dari adegan (pemain, tokoh, tempat, utas), adegan lama yang sudah di-compact, bank suara tokoh, utas yang tertidur.
 - **Buku fakta + anti-halusinasi**: `fact_lookup`, `wiki_search`/`wiki_read` (Wikipedia API), web search Camoufox,
   pemeriksa fakta (mati / latar belakang / ketat).
+- **Papan catatan + pemeriksa kecil**: penjaga kontinuitas, fakta, dan tokoh jalan di slot belakang dengan konteks
+  kecil, menulis catatan yang dibaca narator giliran berikutnya. Rencana GM opsional, detektor pengulangan + DRY,
+  jejak per giliran.
 - **Compaction**: buang thinking/lampiran lama dulu, lalu simpan memory, ringkasan per potongan ~100K token
   (sampai 32K token per potongan), cek nama yang hilang, kronik bertingkat. Pesan asli tetap bisa dibaca ulang.
 - **Pohon pesan**: jawab ulang + geser versi, edit, lanjutkan, hapus, cabang, pin, bab, pencarian di semua chat,
@@ -74,5 +78,6 @@ Semua tes jalan dengan server palsu. Uji pertama di molab:
    fix · vLLM**, konteks 1M → Start → cek log: "Merge the LoRA into lm_head" selesai, `GPU KV cache size`, MTP jalan.
 2. Laci → Model: ganti ke **Qwen4 35B-A3B StyleTune Q8_0 + multilingual fix · llama.cpp** → cek log: `--lora`,
    MTP dari GGUF-nya diterima, VRAM muat untuk 1M × 4 slot.
+3. Cek log reranker (`--reranking`, port +4) dan header status: reranker siap.
 4. Studio → susun satu cerita kecil → Mulai RP dengan kartu GM format game → kirim beberapa giliran.
 5. Compact manual di chat yang sudah panjang → cek ringkasan dan "Lihat prompt".

@@ -424,7 +424,8 @@ class ChatApp:
         return {"phase": "ready" if SERVERS.ready() else st["phase"],
                 "preset": st.get("preset") or ("External server" if CFG.BASE_URL else None), "ctx": st.get("ctx"),
                 "mtp": st.get("mtp"), "embed": st.get("embed"), "embed_ready": st.get("embed_ready"),
-                "embed_model": SERVERS.state.get("embed_model") or "0.6B",
+                "embed_model": SERVERS.state.get("embed_model") or EMBED_DEFAULT, "embed_default": EMBED_DEFAULT,
+                "rerank_ready": st.get("rerank_ready"), "rerank_state": st.get("rerank_state") or "off",
                 "warnings": st.get("warnings") or [], "error": st.get("error") or "", "gpu": gpu,
                 "installed": SERVERS.installed() or bool(CFG.BASE_URL), "stt": STT.status()}
 

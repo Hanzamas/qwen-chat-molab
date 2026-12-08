@@ -289,6 +289,16 @@ class Handler(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
         if self.path == "/v1/embeddings":
             return self._json({"data": [{"index": i, "embedding": _embed(t)} for i, t in enumerate(body["input"])]})
+        if self.path == "/v1/rerank":  # like llama-server --reranking: P(yes) per document, from shared words here
+            STATE.setdefault("rerank_log", []).append(body)
+            def words(s):
+                return {w.strip(".,!?;:\"'()") for w in s.lower().split()} - {""}
+            q = {w for w in words(body.get("query", "")) if len(w) > 3}
+            res = []
+            for i, d in enumerate(body.get("documents") or []):
+                w = {x for x in words(d) if len(x) > 3}
+                res.append({"index": i, "relevance_score": round(len(q & w) / (len(w) or 1), 4)})
+            return self._json({"results": sorted(res, key=lambda r: -r["relevance_score"])})
         if self.path == "/tokenize":
             return self._json({"count": len(json.dumps(body.get("messages", []), ensure_ascii=False)) // 3})
         if self.path != "/v1/chat/completions":

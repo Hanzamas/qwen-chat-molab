@@ -347,6 +347,7 @@ def test_story_first_background_translation_and_idle_checks_last(engine, nb, fak
     mid = engine.display(chat)["items"][-1]["id"]
     engine.fact_jobs[:] = [(chat, mid)]
     engine.continuity_jobs.clear()
+    engine.guard_jobs.clear()
     engine.offscreen_jobs.clear()
     engine.active_chat = 0
     n = len(fake["log"])

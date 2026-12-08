@@ -10,6 +10,8 @@ def _status_view():
         head += f" {st['preset']} · context {st['ctx']:,} · MTP {'on' if st.get('mtp') else 'off'}"
     if st.get("embed"):
         head += f" · embedder {'ready' if st.get('embed_ready') else 'loading'}"
+        if st.get("rerank_state", "off") != "off":
+            head += f" · reranker {st['rerank_state']}"
     parts = [mo.callout(mo.md(head), kind=kinds.get(phase, "neutral"))]
     for w in st.get("warnings") or []:
         parts.append(mo.callout(mo.md(w), kind="warn"))

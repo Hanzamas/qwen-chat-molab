@@ -124,8 +124,8 @@ class ServerManager:
         """adopt: the manager of the previous run of this cell (already retired). Its model server processes keep
         running and are watched from here on."""
         self.lock = threading.RLock()
-        self.pid = {k: CFG.WORK / f"{k}.pid" for k in ("vllm", "llama", "embed")}
-        self.logf = {k: CFG.LOG_DIR / f"{k}.log" for k in ("vllm", "llama", "embed")}
+        self.pid = {k: CFG.WORK / f"{k}.pid" for k in ("vllm", "llama", "embed", "rerank")}
+        self.logf = {k: CFG.LOG_DIR / f"{k}.log" for k in ("vllm", "llama", "embed", "rerank")}
         self.state_file = CFG.WORK / "server.json"
         self.proxy = None
         self.procs = dict(adopt.procs) if adopt is not None else {}
@@ -195,7 +195,7 @@ class ServerManager:
         log = self.logf.get(backend) if backend else None
         return {**self.state, "backend": backend,
                 "log": Sys.tail(log, 40) if log else "", "errors": Sys.log_errors(log) if log else "",
-                "embed_ready": self.embed_ready()}
+                "embed_ready": self.embed_ready(), **self._rerank_status()}
 
     def check(self):
         """A server that was loading or ready and whose process has ended is failed now, with the log's error lines,
@@ -406,7 +406,7 @@ class ServerManager:
                "--host", "127.0.0.1", "--port", str(CFG.PORT), "--api-key", CFG.API_KEY,
                "--max-model-len", str(ctx),
                # One long conversation: all the memory for its KV cache.
-               "--gpu-memory-utilization", self.embed_spec()["vllm_util"] if self.state.get("embed") else "0.94",
+               "--gpu-memory-utilization", self.vllm_util(),
                # Several requests at once (the story reply, what the reader asked for, background work), the lowest
                # priority number first (LLM.lane). They share the one KV cache: a long story still gets all of it, and
                # when it runs short vLLM preempts the request with the lowest priority. Nothing here is sized by the
@@ -444,10 +444,14 @@ class ServerManager:
         # (-kvu): the story can still use all of -c, and side jobs run beside it instead of waiting. LLM.slot pins each
         # lane to its slots. --no-cache-idle-slots: else an idle slot is moved to the RAM prompt cache (8 GB) and
         # cleared whenever another slot starts, and a long story would be read again from the start.
+        # -c is the pool, not the story's window: the story's ctx plus slot_ctx (262K) for each other slot, so their work
+        # never takes the story's room (llama.cpp cannot size slots one by one). The chat still sees ctx (the proxy's
+        # max_model_len) and compacts at 80% of it. Qwen4 KV is ~11 KB per token at q8_0: 400K + 3 x 262K is ~13 GB.
         slots = int(p.get("slots") or 1)
+        pool = ctx + (slots - 1) * int(p.get("slot_ctx") or 262144) if slots > 1 else ctx
         cmd = [str(self.llama_bin()), "-m", str(files["model"]), "--alias", CFG.SERVED_NAME,
                "--host", "127.0.0.1", "--port", str(CFG.LLAMA_PORT), "--api-key", CFG.API_KEY,
-               "-c", str(ctx), "-ngl", "999", "-np", str(slots),
+               "-c", str(pool), "-ngl", "999", "-np", str(slots),
                *(["-kvu", "--no-cache-idle-slots"] if slots > 1 else []),
                "-fa", "on", "--jinja", "--reasoning-format", "deepseek",
                "-ctk", "q8_0", "-ctv", "q8_0", "--metrics"]
@@ -693,17 +697,31 @@ class ServerManager:
     # ---------- embedder ----------
 
     def embed_spec(self):
-        return EMBEDDERS.get(self.state.get("embed_model") or "0.6B", EMBEDDER)
+        return EMBEDDERS.get(self.state.get("embed_model") or EMBED_DEFAULT, EMBEDDER)
+
+    def rerank_spec(self):
+        return RERANKERS.get(self.state.get("rerank_model") or RERANK_DEFAULT, RERANKERS["0.6B"])
+
+    def vllm_util(self):
+        """vLLM's share of the GPU: all of it but what the embedder and the reranker beside it need."""
+        if not self.state.get("embed"):
+            return "0.94"
+        util = float(self.embed_spec()["vllm_util"])
+        if os.environ.get("QCHAT_RERANK", "1") != "0":
+            util -= self.rerank_spec()["vram"]
+        return f"{util:.2f}"
 
     def embed_start(self, log=None):
         spec = self.embed_spec()
+        model = self.state.get("embed_model") or EMBED_DEFAULT
         running = (CFG.LOG_DIR / "embed.model").read_text().strip() if (CFG.LOG_DIR / "embed.model").exists() else "0.6B"
         if self.embed_ready() or Sys.pid_alive(self.pid["embed"]):
-            if running == (self.state.get("embed_model") or "0.6B"):
+            if running == model:
+                self._rerank_start_quiet(log)
                 return
-            self.embed_stop()  # another embedder model was chosen
+            self.embed_stop(keep_rerank=True)  # another embedder model was chosen
         path = self.fetch(spec["repo"], spec["revision"], spec["file"], log=log)
-        (CFG.LOG_DIR / "embed.model").write_text(self.state.get("embed_model") or "0.6B")
+        (CFG.LOG_DIR / "embed.model").write_text(model)
         cmd = [str(self.llama_bin()), "-m", str(path), "--embedding", "--pooling", "last", "--host", "127.0.0.1",
                "--port", str(CFG.EMBED_PORT), "--api-key", CFG.API_KEY, "-ngl", "999", "-c", "8192", "-ub", "8192",
                "-np", "1"]
@@ -712,11 +730,75 @@ class ServerManager:
         self.pid["embed"].write_text(str(proc.pid))
         self.procs["embed"] = proc
         self.state["embed"] = True
+        self._rerank_start_quiet(log)
 
-    def embed_stop(self):
+    def embed_stop(self, keep_rerank=False):
         Sys.kill_group(self.pid["embed"])
         self.procs.pop("embed", None)
         self.state["embed"] = False
+        if not keep_rerank:
+            self.rerank_stop()
+
+    # ---------- reranker (starts and stops with the embedder) ----------
+
+    def _rerank_start_quiet(self, log=None):
+        """Search works without the reranker (RRF order): a failed download or start is a warning, never an error."""
+        if os.environ.get("QCHAT_RERANK", "1") == "0":
+            return
+        try:
+            self.rerank_start(log=log)
+        except Exception as e:
+            with self.lock:
+                self.state["warnings"] = list(self.state.get("warnings") or []) + [
+                    Sys.redact(f"The reranker could not be started (search keeps its plain order): "
+                               f"{type(e).__name__}: {str(e)[:200]}")]
+
+    def rerank_start(self, log=None):
+        spec = self.rerank_spec()
+        model = self.state.get("rerank_model") or RERANK_DEFAULT
+        mark = CFG.LOG_DIR / "rerank.model"
+        running = mark.read_text().strip() if mark.exists() else ""
+        if self.rerank_ready() or Sys.pid_alive(self.pid["rerank"]):
+            if running == model:
+                return
+            self.rerank_stop()
+        path = self.fetch(spec["repo"], spec["revision"], spec["file"], log=log)
+        mark.write_text(model)
+        # One request scores up to ~40 (query, text) pairs; 8 slots score them side by side. Every pair must fit one
+        # slot (2048 tokens) and one micro-batch: the client cuts texts well below that.
+        cmd = [str(self.llama_bin()), "-m", str(path), "--reranking", "--host", "127.0.0.1",
+               "--port", str(CFG.RERANK_PORT), "--api-key", CFG.API_KEY, "-ngl", "999", "-c", "16384", "-np", "8",
+               "-b", "4096", "-ub", "4096"]
+        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=open(self.logf["rerank"], "w"),
+                                stderr=subprocess.STDOUT, start_new_session=True, env=self._llama_env())
+        self.pid["rerank"].write_text(str(proc.pid))
+        self.procs["rerank"] = proc
+        self.state["rerank"] = True
+
+    def rerank_stop(self):
+        Sys.kill_group(self.pid["rerank"])
+        self.procs.pop("rerank", None)
+        self.state["rerank"] = False
+
+    def rerank_url(self):
+        return os.environ.get("QCHAT_RERANK_URL") or f"http://127.0.0.1:{CFG.RERANK_PORT}"
+
+    def rerank_ready(self):
+        return Sys.http("GET", self.rerank_url() + "/health", timeout=1)[0] == 200
+
+    def _rerank_status(self):
+        ready = self.rerank_ready()
+        return {"rerank_ready": ready, "rerank_state": self.rerank_state(ready)}
+
+    def rerank_state(self, ready=None):
+        """For the status line: ready / loading (its process runs) / failed (started, but the process is gone) / off."""
+        if os.environ.get("QCHAT_RERANK", "1") == "0":
+            return "off"
+        if self.rerank_ready() if ready is None else ready:
+            return "ready"
+        if Sys.pid_alive(self.pid["rerank"]):
+            return "loading"
+        return "failed" if self.state.get("rerank") else "off"
 
     def embed_url(self):
         return os.environ.get("QCHAT_EMBED_URL") or f"http://127.0.0.1:{CFG.EMBED_PORT}"

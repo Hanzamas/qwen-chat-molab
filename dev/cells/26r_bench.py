@@ -37,6 +37,9 @@ class BenchMixin:
         ("story_s", "Seconds per story reply", False, "s"),
         ("story_ttft", "Seconds to the first token", False, "s"),
         ("story_tps", "Tokens per second", True, ""),
+        ("story_rep", "Phrases reused from the last replies", False, "%"),
+        ("story_guard", "Story turns the character guard passes", True, "%"),
+        ("story_issues", "Guard issues per story turn", False, ""),
         ("corr_caught", "Mistakes caught", True, "%"),
         ("corr_type", "Caught with the right type", True, "%"),
         ("corr_false", "False alarms on right sentences", False, "%"),
@@ -259,6 +262,18 @@ class BenchMixin:
         GATES.check("story", full, STORY_GATES, sg, store=self.store)  # in the bench's sink: counted for it alone
         names = self._bench_names(full, c["cards"])
         acts = TXT.acts_for_user(full, (c["cards"].get("persona") or {}).get("name", ""))
+        # the blackboard's measures: code repetition against the replies before it, and the character guard's findings
+        # (asked about the reply, nothing stored; off with QCHAT_GUARD=0)
+        prev = [m["content"] for m in path if m["role"] == "assistant"][-8:]
+        row["rep"] = TXT.rep_score(full, prev)["overlap"]
+        if os.environ.get("QCHAT_GUARD", "1") != "0" and not (stop is not None and stop.is_set()):
+            try:
+                with LLM_CLIENT.lane(LLM.BACKGROUND), self.llm.trace(kind="guard", by="bench"):
+                    got = self.engine._guard_ask(sid, c, path, path[:-1], full, scene["text"], stop)
+                if got is not None and not got[1]:
+                    row["guard_n"] = len([i for i in got[0] if i["severity"] in ("mid", "high")])
+            except Exception:
+                pass
         row.update(lang=(lv or {}).get("code") or "",
                    amount_ok=(sg.get("much") is None) if lv and lv.get("reader_band") in Reader.LIMITS else None,
                    slop=len(sg.get("slop") or []) if expected == "en" else None,
@@ -381,6 +396,9 @@ class BenchMixin:
              "story_s": avg([r["ms"] / 1000 for r in ss if isinstance(r.get("ms"), (int, float))], 1),
              "story_ttft": avg([r["ttft_ms"] / 1000 for r in ss if isinstance(r.get("ttft_ms"), (int, float))]),
              "story_tps": avg([r.get("tps") for r in ss], 1),
+             "story_rep": avg([r.get("rep") for r in ss], 3),
+             "story_guard": share([r["guard_n"] == 0 for r in ss if isinstance(r.get("guard_n"), int)]),
+             "story_issues": avg([r.get("guard_n") for r in ss]),
              "corr_caught": share([r.get("caught") for r in done if r.get("want")]),
              "corr_type": share([r.get("type_ok") for r in done if r.get("caught")]),
              "corr_false": share([r.get("false_alarm") for r in done if not r.get("want")]),
