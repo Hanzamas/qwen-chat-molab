@@ -55,8 +55,8 @@ def _(mo):
     from pathlib import Path as _Path
 
     # Most of the notebook's code: core/qcm_core.json in the repo, at this commit, with this sha256 (line ends as LF).
-    _COMMIT = '8b34a29ae953574da0a2a44b9c15d37aaa3b1673'
-    _SHA256 = '11b4ea72aa0a6d49fd9b30f309d6a99608362f9ee6834515c2b9b638079f48bd'
+    _COMMIT = 'd25b90867e69e45a6f62b71ef6c27f830aacbc48'
+    _SHA256 = 'b21fd2e82086c189152eb0db864822f46135bb951baaf08c714d93e129b85110'
     _URL = f"https://raw.githubusercontent.com/Hanzamas/qwen-chat-molab/{_COMMIT}/core/qcm_core.json"
 
 
@@ -116,10 +116,15 @@ def _(mo):
     CHARACTER_GUARD = _shared['CHARACTER_GUARD']
     CHOICES_INSTRUCTION = _shared['CHOICES_INSTRUCTION']
     CONFLICTS = _shared['CONFLICTS']
+    CONSIST_FACTS = _shared['CONSIST_FACTS']
+    CONSIST_FILLERS = _shared['CONSIST_FILLERS']
+    CONSIST_JUDGE = _shared['CONSIST_JUDGE']
     CONTINUITY_CHECK = _shared['CONTINUITY_CHECK']
+    CORRECTION = _shared['CORRECTION']
     CTX_CHOICES = _shared['CTX_CHOICES']
     Cards = _shared['Cards']
     Compactor = _shared['Compactor']
+    ConsistencyBench = _shared['ConsistencyBench']
     ContextFull = _shared['ContextFull']
     DEFAULTS_CHANGED = _shared['DEFAULTS_CHANGED']
     DEFAULT_CARDS = _shared['DEFAULT_CARDS']
@@ -174,6 +179,7 @@ def _(mo):
     GateSink = _shared['GateSink']
     GateStop = _shared['GateStop']
     Gates = _shared['Gates']
+    Invariants = _shared['Invariants']
     KIND_LABEL = _shared['KIND_LABEL']
     KNOW = _shared['KNOW']
     Knowledge = _shared['Knowledge']
@@ -224,6 +230,7 @@ def _(mo):
     SERVERS = _shared['SERVERS']
     SIGNALS = _shared['SIGNALS']
     SLOP = _shared['SLOP']
+    SOURCE_CHECK = _shared['SOURCE_CHECK']
     STATE_CHECK = _shared['STATE_CHECK']
     STIFF_ID = _shared['STIFF_ID']
     STORE = _shared['STORE']
@@ -310,6 +317,7 @@ def _(mo):
         CFG,
         CTX_CHOICES,
         Cards,
+        ConsistencyBench,
         DEFAULT_CARDS,
         EMBEDDERS,
         EMBED_DEFAULT,
@@ -322,6 +330,7 @@ def _(mo):
         LearnError,
         Learner,
         MEM,
+        NOTES,
         PRESETS,
         PROMPT,
         SERVERS,
@@ -543,6 +552,7 @@ def _(
     CFG,
     CTX_CHOICES,
     Cards,
+    ConsistencyBench,
     DEFAULT_CARDS,
     EMBEDDERS,
     EMBED_DEFAULT,
@@ -555,6 +565,7 @@ def _(
     LearnError,
     Learner,
     MEM,
+    NOTES,
     PRESETS,
     PROMPT,
     SERVERS,
@@ -685,6 +696,8 @@ def _(
             self.engine = Engine(emit=self.on_event)
             self.tr = Translator(self.engine)
             self.learner = Learner(self.engine, self.tr)
+            self.consist = ConsistencyBench(self.engine)
+            self.consist.listeners.append(lambda st: self._aux("consist", st))
             self.limit = EngineView.DISPLAY_LIMIT
             self._live_t = 0.0
             self._aux_n, self._aux_lock = 0.0, threading.Lock()
@@ -723,6 +736,8 @@ def _(
                     old.tr.retire()
                 if getattr(old, "learner", None):
                     old.learner.retire()
+                if getattr(old, "consist", None):
+                    old.consist.close()
                 if old._after_import in STORE.import_hooks:
                     STORE.import_hooks.remove(old._after_import)
             reg.app = self
@@ -1735,6 +1750,58 @@ def _(
                 return self._toast("The continuity check is only for story chats.", "warn")
             if self.engine.run(ChatApp._laned(self.engine._continuity_check), self._cur(), int(mid), True):
                 self._toast("Checking continuity…")
+
+        def c_guard(self, mid):
+            """The character guard on one reply, now (voice, the player's part, language, who knows what)."""
+            if (STORE.chat(self._cur()) or {}).get("kind") not in ("rp", "group"):
+                return self._toast("The character guard is only for story chats.", "warn")
+            if self.engine.run(ChatApp._laned(self.engine._character_guard), self._cur(), int(mid), True):
+                self._toast("Checking the characters…")
+
+        def c_consist_state(self):
+            """The consistency bench's runs and whether one is going (aux consist)."""
+            self._aux("consist", self.consist.state(), self._req, None)
+
+        def c_consist_start(self, turns=None, keep=False):
+            """Start the consistency bench on the open story: real turns in a test chat (ConsistencyBench)."""
+            req = self._req
+            try:
+                self.consist.begin(self._cur(), turns, bool(keep))
+            except ValueError as e:
+                self._toast(str(e), "warn")
+                return self._aux("consist", {**self.consist.state(), "error": str(e)}, req, None)
+            self._aux("consist", self.consist.state(), req, None)
+            self._toast("Consistency bench started: it plays real turns in a test chat. Stop ends it.")
+            ChatApp._spawn(self.consist.run)
+
+        def c_consist_stop(self):
+            self._aux("consist", self.consist.stop(), self._req, None)
+
+        def c_board(self):
+            """The story board (aux board): open notes on this branch and the record now."""
+            cid = self._cur()
+            if cid:
+                self._aux("board", self.engine.board(cid), self._req, cid)
+
+        def c_note_status(self, nid, status):
+            """Close a note on the board (done: handled; dismissed: wrong), then the board again."""
+            if status in ("done", "dismissed", "open"):
+                NOTES.set_status(int(nid), status)
+            self.c_board()
+
+        def c_board_correct(self, text):
+            """The board's correction box: the same as typing /koreksi."""
+            cid = self._cur()
+            if cid and str(text or "").strip():
+                self.engine.slash(cid, "koreksi", str(text).strip())
+
+        def c_board_sources(self):
+            """Compare the story's sources now (the archivist's source check), instead of waiting for idle time."""
+            cid = self._cur()
+            if (STORE.chat(cid) or {}).get("kind") not in ("rp", "group"):
+                return self._toast("The source check is only for story chats.", "warn")
+            if self.engine.run(ChatApp._laned(self.engine._source_check), cid, True):
+                self._toast("Comparing the story's sources…")
 
         def c_fact_check(self, mid):
             if self.engine.run(ChatApp._laned(self.engine._fact_check), self._cur(), int(mid), True):
