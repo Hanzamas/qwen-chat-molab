@@ -393,12 +393,16 @@ def test_thinking_budget_for_presets_that_always_think(nb, engine, fake, learner
     qwen = next(p for p in P.values() if p["family"] == "qwen" and "off" in p["thinking"])
     build2 = dict(qwen, thinking=("low", "medium", "high", "xhigh"))  # a model that cannot turn thinking off
     assert budget(build2, "off") > 0 and budget(qwen, "off") == 0
+    # the Learner and the translator think at the chat's level (never off), with its budget on top of the answer
+    P_ = nb["PROMPT"]
     n = len(fake["log"])
     _answer(fake, {"items": []})
-    learner._ask_json({"preset": build2}, "Give the meaning.", 500, None)
-    learner.tr._ask_json({"preset": qwen}, "Translate.", 900, None)
-    assert fake["log"][n]["max_tokens"] == 500 + budget(build2, "off")
-    assert fake["log"][n + 1]["max_tokens"] == 900
+    c1, c2 = {"preset": build2, "settings": {}}, {"preset": qwen, "settings": {"thinking": "xhigh"}}
+    learner._ask_json(c1, "Give the meaning.", 500, None)
+    learner.tr._ask_json(c2, "Translate.", 900, None)
+    assert fake["log"][n]["max_tokens"] == 500 + P_.think_budget(c1)
+    assert fake["log"][n + 1]["max_tokens"] == 900 + 32000
+    assert fake["log"][n + 1]["chat_template_kwargs"]["reasoning_effort"] == "xhigh"
 
 
 def test_empty_meaning_is_a_failure_not_no_story_line(app, engine, nb, fake):
