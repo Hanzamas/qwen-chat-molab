@@ -863,10 +863,11 @@ class Knowledge:
     def _hides(r):
         return {int(x) for x in (r.get("hidden_at") or "").split(",") if x.strip().isdigit()}
 
-    def _rows(self, chat_id, sql="", args=(), hidden=False):
-        """Rows that count on the active branch; hidden=True: the ones forgotten on it instead."""
+    def _rows(self, chat_id, sql="", args=(), hidden=False, upto=None):
+        """Rows that count on the active branch; hidden=True: the ones forgotten on it instead. upto: the message ids
+        of another path to read instead (a checker looking at an older reply, or one on a branch swiped away since)."""
         chats = self.store.lineage(chat_id)
-        vis = self.store.visible_ids(chat_id)
+        vis = set(upto) if upto is not None else self.store.visible_ids(chat_id)
         rows = self.store.q(f"SELECT * FROM knowledge WHERE chat_id IN ({','.join('?' * len(chats))}) {sql}",
                             list(chats) + list(args)) if chats else []
 
@@ -935,12 +936,13 @@ class Knowledge:
         rows = self._rows(chat_id, "AND holder = ?", (holder,))
         return sorted(rows, key=lambda r: -r["id"])[:limit]
 
-    def secrets_from(self, chat_id, holder, path_ids, card_ids=(), limit=6, raw=False):
+    def secrets_from(self, chat_id, holder, path_ids, card_ids=(), limit=6, raw=False, upto=None):
         """What `holder` must NOT know (for the character guard's and the code's knowledge checks): other characters'
         secrets (kind rahasia) the holder holds nothing like, SECRET lore not shared with them, and off-screen events
         known only to others. Secrets and lore first; events (many, mostly mundane) get at least a third of the places.
-        Short texts; raw: [{text, source: secret | lore | event}] with the bare text (no "X's secret:", no lore title)."""
-        mine = [r["text"] for r in self._rows(chat_id, "AND holder = ?", (holder,))]
+        Short texts; raw: [{text, source: secret | lore | event}] with the bare text (no "X's secret:", no lore title).
+        upto: read knowledge as it stood on that path (the checked reply's), not on the chat's active branch."""
+        mine = [r["text"] for r in self._rows(chat_id, "AND holder = ?", (holder,), upto=upto)]
 
         def knows(text):
             return any(TXT.jaccard(text, m) >= 0.5 for m in mine)
@@ -958,7 +960,8 @@ class Knowledge:
             if not knows(r["text"]):
                 events.append({"text": r["text"], "source": "event", "show": r["text"]})
         seen = set()
-        for r in sorted(self._rows(chat_id, "AND kind = 'rahasia' AND holder != ?", (holder,)), key=lambda r: -r["id"]):
+        for r in sorted(self._rows(chat_id, "AND kind = 'rahasia' AND holder != ?", (holder,), upto=upto),
+                        key=lambda r: -r["id"]):
             if not knows(r["text"]) and r["text"] not in seen:  # one secret several people keep: once
                 seen.add(r["text"])
                 secrets.append({"text": r["text"], "source": "secret", "show": f"{r['holder']}'s secret: {r['text']}"})
@@ -974,9 +977,10 @@ class Knowledge:
             return [{"text": " ".join(x["text"].split())[:400], "source": x["source"]} for x in picked]
         return [" ".join(x["show"].split())[:220] for x in picked]
 
-    def relevant(self, chat_id, holder, query, limit=6):
-        """The holder's knowledge most related to the scene: keyword match first, then importance, then recency."""
-        rows = self._rows(chat_id, "AND holder = ?", (holder,))
+    def relevant(self, chat_id, holder, query, limit=6, upto=None):
+        """The holder's knowledge most related to the scene: keyword match first, then importance, then recency.
+        upto: as it stood on that path (see _rows)."""
+        rows = self._rows(chat_id, "AND holder = ?", (holder,), upto=upto)
         if not rows:
             return []
         q = TXT.fts_query(query or "")

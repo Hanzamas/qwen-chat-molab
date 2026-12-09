@@ -1279,6 +1279,7 @@ mungkin (sampling acak, pemeriksa juga LLM), jadi yang bisa dicek pasti dicek ol
   memory user/kartu bocor dari chat uji dan jadi permanen saat dihapus; load database di tengah run; urutan probe
   bocor; kata kunci "kopi" (kopi minuman) dan penyangkalan; gerbang/jejak bench terhitung sebagai data asli; Stop
   membatalkan antrean pemain; `run_state` macet; chat uji yatim; perebutan antrean job checker; label jejak `correction`
-  dobel. Belum: penjaga yang jalan di belakang membaca pengetahuan dari head chat, bukan dari balasan yang diperiksa
-  (beda hanya kalau pemain geser versi di antaranya).
+  dobel; penjaga tokoh, cek kontinuitas, dan cek pengetahuan `Invariants` membaca pengetahuan tokoh dari jalur sampai
+  balasan yang diperiksa (`Knowledge` `upto`), bukan dari head chat, jadi pemain yang geser versi di tengah
+  pemeriksaan tidak mengubah hasilnya.
 

@@ -1906,7 +1906,7 @@ class Engine(EngineView):
                 core = self.cards.render(ch, mode="all", limit=1500)
                 if core:
                     lines.append("  card (what they know themselves):\n  " + core.replace("\n", "\n  "))
-                heads = KNOW.relevant(chat_id, ch["name"], full, limit=12)
+                heads = KNOW.relevant(chat_id, ch["name"], full, limit=12, upto=ids)
                 if heads:
                     lines.append("  memories:\n" + "\n".join("  " + KNOW.line(r) for r in heads))
                 samples = ch["data"].get("speech_samples") or []
@@ -2028,10 +2028,11 @@ class Engine(EngineView):
             if voice:
                 bits.append("  lines they said earlier in this story: " + " / ".join(f'"{v}"' for v in voice))
             ids = [x["id"] for x in before]
-            heads = KNOW.relevant(chat_id, ch["name"], full, limit=5)
+            upto = [x["id"] for x in path]  # knowledge as it stood at this reply (it may be swiped away by now)
+            heads = KNOW.relevant(chat_id, ch["name"], full, limit=5, upto=upto)
             if heads:
                 bits.append("  knows or believes: " + " / ".join(r["text"][:200] for r in heads))
-            hidden = KNOW.secrets_from(chat_id, ch["name"], ids, c["mem"].get("card_ids") or [])
+            hidden = KNOW.secrets_from(chat_id, ch["name"], ids, c["mem"].get("card_ids") or [], upto=upto)
             if hidden:
                 bits.append("  does NOT know: " + " / ".join(hidden))
             lines.append("\n".join(bits))

@@ -204,6 +204,21 @@ def test_guard_reads_what_each_character_does_not_know(engine, nb, fake):
     assert "does NOT know: Raka menyembunyikan uang di loteng." in body and "knows or believes: Raka suka teh melati." in body
 
 
+def test_guard_reads_knowledge_as_it_stood_at_the_checked_reply(engine, nb, fake):
+    chat = _story(nb, engine)
+    S, K = nb["STORE"], nb["KNOW"]
+    uid, mid_a = _turn(nb, chat, "Halo Lotte.", "Lotte melirik brankas.")
+    K.add(chat, mid_a, ["Lotte Braun"], "Lotte tahu kode brankas.")
+    mid_b = S.add_message(chat, uid, "assistant", "Lotte menguap.")  # a swipe: the head moves to the other reply
+    S.set_head(chat, mid_b)
+    assert not K.relevant(chat, "Lotte Braun", "brankas")
+    for mid, seen in ((mid_a, True), (mid_b, False)):
+        fake["script"].append({"content": json.dumps({"issues": []})})
+        engine._character_guard(chat, mid, True)
+        body = json.dumps(fake["log"][-1]["messages"], ensure_ascii=False)
+        assert ("Lotte tahu kode brankas." in body) == seen
+
+
 def test_koreksi_records_the_truth_on_this_branch(engine, nb, fake):
     chat = _story(nb, engine)
     S, N, W = nb["STORE"], nb["NOTES"], nb["WORLD"]

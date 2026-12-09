@@ -1109,7 +1109,8 @@ class Invariants:
             said = " ".join(self.QUOTE.findall(sp["para"])).lower()
             if not said:
                 continue
-            for secret in KNOW.secrets_from(chat_id, name, ids[:start], card_ids, limit=12, raw=True):
+            for secret in KNOW.secrets_from(chat_id, name, ids[:start], card_ids, limit=12, raw=True,
+                                            upto=ids[:end + 1]):
                 tells = self.telltales(secret["text"], known_words, strong_only=secret["source"] == "event")
                 hit = sorted(t for t in tells if re.search(r"(?<!\w)" + re.escape(t) + r"(?!\w)", said))
                 if hit:
