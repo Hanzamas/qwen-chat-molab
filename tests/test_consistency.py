@@ -219,6 +219,40 @@ def test_guard_reads_knowledge_as_it_stood_at_the_checked_reply(engine, nb, fake
         assert ("Lotte tahu kode brankas." in body) == seen
 
 
+def test_story_book_keeps_no_copy_of_the_player_stats(engine, nb, fake):
+    chat, _ = _story_full(nb, engine)
+    T = engine.tools
+    _, mid = _turn(nb, chat, "Halo.", "Lotte tersenyum.")
+    res, failed, _ = T.call(chat, mid, "canon_set", json.dumps({"section": "Status Raka",
+                                                                "text": "Lapar 57, Energi: 80, uang 287 EUR"}))
+    assert failed and "status_update" in res and "Lapar, Energi" in res
+    res, failed, _ = T.call(chat, mid, "canon_set", json.dumps({"section": "Kucing", "text": "Lapar itu nama kucing Lotte."}))
+    assert not failed
+    fake["script"].append({"content": json.dumps({"conflicts": []})})
+    engine._source_check(chat, True)
+    body = json.dumps(fake["log"][-1]["messages"], ensure_ascii=False)
+    assert "Player stats: Lapar" in body and "remove the numbers from the story book" in body
+
+
+def test_state_check_moves_people_left_with_the_player(engine, nb, fake):
+    chat = _story(nb, engine, chars=2)
+    S, T = nb["STORE"], engine.tools
+    _, mid = _turn(nb, chat, "Aku ke stasiun.", "Raka pergi ke stasiun.")
+    for subject, changes in (("Lotte Braun", {"location": "Ruang tengah", "activity": "ngobrol bareng Raka"}),
+                             ("Otto Weber", {"location": "Ruang tengah", "activity": "baca buku"}),
+                             ("player", {"location": "Stasiun"})):
+        assert not T.call(chat, mid, "status_update", json.dumps({"subject": subject, "changes": changes}))[1]
+    c = engine.prompt.ctx(chat)
+    st = nb["WORLD"].state(chat, S.path_ids(chat))
+    assert engine._left_behind(c, st) == ["Lotte Braun (Ruang tengah: activity 'ngobrol bareng Raka')"]
+    fake["script"].append({"content": "done"})
+    path = S.path(chat, head=mid)
+    engine._state_check(chat, mid, c, path, "Raka pergi ke stasiun.", auto_time=False)
+    body = json.dumps(fake["log"][-1]["messages"], ensure_ascii=False)
+    assert "Still recorded with the player at a place the player is not at now: Lotte Braun (Ruang tengah" in body
+    assert "Otto Weber (" not in body.split("Still recorded with the player")[1][:300]
+
+
 def test_koreksi_records_the_truth_on_this_branch(engine, nb, fake):
     chat = _story(nb, engine)
     S, N, W = nb["STORE"], nb["NOTES"], nb["WORLD"]

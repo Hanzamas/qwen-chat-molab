@@ -167,6 +167,7 @@ class Learner(GameMixin, ReaderMixin, BenchMixin):
         self.halt = threading.Event()  # set only when this pack is retired (the reader's Stop is for the reply)
         self._seen = None  # (chat, head, rev) last looked at for work
         self._tries = {}   # (root, text hash) -> failed attempts; a reply is given up after two
+        self._errors, self._pause = 0, 0.0  # server errors in a row; background work waits until _pause after one
         self._recent = []  # lines the last challenges used, not offered again soon
         self._game_init()
         self._bench_init()
@@ -412,9 +413,13 @@ class Learner(GameMixin, ReaderMixin, BenchMixin):
             pass  # the game never stops a turn
         if not (chat.get("settings") or {}).get("learn_correct", True):
             return
+        if self.CHOICE_PICK.match(str(text or "")):
+            return  # a picked choice ("A) Jawab German kalem ...") is the narrator's text, not the player's own
         if not self.foreign_part(text)[0]:
             return
         threading.Thread(target=self._correct_quietly, args=(chat_id, uid), daemon=True).start()
+
+    CHOICE_PICK = re.compile(r"\s*\(?[A-Ha-h]\)\s")  # a message that starts like a menu option: "A) ", "(b) "
 
     @staticmethod
     def _typed(m):
@@ -886,27 +891,39 @@ class Learner(GameMixin, ReaderMixin, BenchMixin):
 
     def _once(self):
         e = self.engine
-        if self.dead or e.busy or e.bg_busy or e.importing or e.dead or not e.servers.ready():
+        if self.dead or e.busy or e.bg_busy or e.importing or e.dead or time.time() < self._pause or not e.servers.ready():
             return
         if not e.try_bg():  # claim first: finding the next job reads the database for a while
             return
         try:
-            job = self._next_auto()
-            if e.busy:
-                return
-            if job:
-                with LLM_CLIENT.lane(LLM.BACKGROUND):
-                    self.study(*job, stop=e.bg_cancel)
-            elif self._rarity_due():  # game mode: old word cards get a rarity, a batch at a time
-                with LLM_CLIENT.lane(LLM.BACKGROUND):
-                    self.fill_rarity(stop=e.bg_cancel)
-            else:
-                quiz = self._next_quiz()  # game mode: the comprehension quiz after a German reply (every 4 at most)
-                if quiz and not e.busy:
-                    with LLM_CLIENT.lane(LLM.BACKGROUND):
-                        self.quiz_make(*quiz, stop=e.bg_cancel)
+            self._work(e)
+            self._errors = 0
+        except Exception:
+            # the server refused (or something broke): wait before the next try, longer each time in a row (1 minute,
+            # doubling, at most 15), instead of asking again every tick
+            if not e.bg_cancel.is_set():
+                self._errors += 1
+                self._pause = time.time() + min(900, 60 * 2 ** (self._errors - 1))
+            raise
         finally:
             e.end_bg()
+
+    def _work(self, e):
+        """One piece of background work (the caller holds the background claim)."""
+        job = self._next_auto()
+        if e.busy:
+            return
+        if job:
+            with LLM_CLIENT.lane(LLM.BACKGROUND):
+                self.study(*job, stop=e.bg_cancel)
+        elif self._rarity_due():  # game mode: old word cards get a rarity, a batch at a time
+            with LLM_CLIENT.lane(LLM.BACKGROUND):
+                self.fill_rarity(stop=e.bg_cancel)
+        else:
+            quiz = self._next_quiz()  # game mode: the comprehension quiz after a German reply (every 4 at most)
+            if quiz and not e.busy:
+                with LLM_CLIENT.lane(LLM.BACKGROUND):
+                    self.quiz_make(*quiz, stop=e.bg_cancel)
 
     def _save_part(self, root, part, h, **values):
         with self.store.lock:  # read and write at once: the Translator writes into the same meta
@@ -931,6 +948,14 @@ class Learner(GameMixin, ReaderMixin, BenchMixin):
         if not item or not m or not (item.get("content") or "").strip():
             return False
         content, h = item["content"], Translator.digest(item["content"])
+        try:
+            return self._study(chat_id, root, chat, m, content, h, stop)
+        except Exception:
+            if not stop.is_set():  # a failed request counts as a failed try: the reply is given up after two
+                self._tries[(root, h)] = self._tries.get((root, h), 0) + 1
+            raise
+
+    def _study(self, chat_id, root, chat, m, content, h, stop):
         c = self.prompt.ctx(chat_id)
         assume = Lang.code(c["cards"]) == "de"
         parts = self._needs(content, m.get("meta") or {}, assume)

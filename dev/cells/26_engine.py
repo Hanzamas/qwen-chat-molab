@@ -117,7 +117,9 @@ their condition, what they carry, how they feel about each other: the newest rec
 memories, and the cards (how the story started); the recent turns show what happened last. Compare them and list ONLY
 clear contradictions (one source says X, another says not-X), never gaps or things one source simply leaves out.
 When they disagree, this holds: the recent turns and the current state over the story book, the story book over
-memories, memories over the cards. Answer ONLY JSON:
+memories, memories over the cards. The player's stats are counted by the code (the "Player stats" line): they hold over
+every other source, so a story book section or a status block in a reply with other numbers is an old copy: report it
+once, severity low, fix "remove the numbers from the story book". Answer ONLY JSON:
 {"conflicts": [{"who": "name or empty", "text": "what says what (name both sources)", "holds": "state|story book|memory|card|recent turns",
 "fix": "what is true now", "severity": "low|mid|high"}]}
 severity: high = the next reply would likely go wrong (a dead or absent person, a wrong place, a lost item); mid = a
@@ -610,6 +612,8 @@ class Engine(EngineView):
         ids = [m["id"] for m in path]
         st = self.world.state(chat_id, ids)
         data = [f"Current state (time {st['time_text']}): " + json.dumps(st["status"], ensure_ascii=False)[:4000]]
+        if st["stats"]:
+            data.append("Player stats: " + ", ".join(f"{s['label']} {s['value']:g}" for s in st["stats"]))
         rel = [f"{a} -> {b}: {Relations.word(v['score'])}{' [' + v['kind'] + ']' if v.get('kind') else ''}"
                for (a, b), v in RELATIONS.scores(chat_id).items()]
         if rel:
@@ -1649,6 +1653,11 @@ class Engine(EngineView):
         instr = STATE_CHECK.format(done="\n".join(done_lines) or "- (nothing yet)", now="\n".join(now))
         if self.prompt.narration_lang(c):
             instr += f"\nWrite the notes in {self.prompt.narration_lang(c)}."
+        behind = self._left_behind(c, st)
+        if behind:
+            instr += (f"\nStill recorded with the player at a place the player is not at now: {'; '.join(behind)}. Unless "
+                      "the narration has them with the player, record with status_update where each is now and what they "
+                      "do (their own plans, schedule, or home), so the record stops placing them with the player.")
         if unmet:
             instr += (f"\nA first meeting with the player may happen in this turn: {', '.join(unmet)}. For each character who "
                       "really meets or interacts with the player in the narration, record knowledge_add kind 'kenalan' (who: "
@@ -1687,6 +1696,30 @@ class Engine(EngineView):
         self.store.side_log("state_check", {"recorded": recorded,
                                             "transcript": [x for x in msgs if x["role"] in ("assistant", "tool")]}, chat_id, mid)
         return recorded
+
+    def _left_behind(self, c, st):
+        """Characters whose record still has them with the player (the player's name in their activity, mood or plans)
+        at another place than the player's: "Emma (Kafe deket kampus: lunch bareng Hanz)". Stale since the player left."""
+        persona = ((c["cards"].get("persona") or {}).get("name") or "").strip()
+        status = st.get("status") or {}
+        here = (status.get("player") or {}).get("location")
+        if not persona or not isinstance(here, str) or not here.strip():
+            return []
+        names = {persona.lower(), persona.split()[0].lower()}
+        out = []
+        for who, s in status.items():
+            if who == "player" or not isinstance(s, dict):
+                continue
+            loc = s.get("location")
+            if not isinstance(loc, str) or not loc.strip() or Invariants.same_place(loc, here):
+                continue
+            for key, val in s.items():
+                if key == "location" or not isinstance(val, str):
+                    continue
+                if any(re.search(r"(?i)(?<!\w)" + re.escape(n) + r"(?!\w)", val) for n in names):
+                    out.append(f"{who} ({loc}: {key} '{val[:80]}')")
+                    break
+        return out[:8]
 
     @staticmethod
     def _range(text, default):

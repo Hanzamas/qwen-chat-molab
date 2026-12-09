@@ -1283,3 +1283,20 @@ mungkin (sampling acak, pemeriksa juga LLM), jadi yang bisa dicek pasti dicek ol
   balasan yang diperiksa (`Knowledge` `upto`), bukan dari head chat, jadi pemain yang geser versi di tengah
   pemeriksaan tidak mengubah hasilnya.
 
+### Dari trace Molab pemain (cerita München, 117 giliran): perbaikan kode (belum dites di Molab/GPU)
+- **Study tidak lagi berputar**: request yang ditolak server dulu lolos dari `study()` sebelum percobaannya dihitung,
+  dan `_loop` menelannya, jadi balasan yang sama ditanya lagi tiap 3 detik (4.751 error di trace). Sekarang kegagalan
+  dihitung (menyerah setelah 2x per balasan) dan kerja latar belakang Learner menunggu 1 menit, dobel tiap error
+  beruntun, paling lama 15 menit.
+- **Alasan HTTP error masuk trace**: `LLM._chat` membaca isi error server (`server_reason`, 160 karakter), jadi trace
+  menulis misalnya "Bad Request: the request exceeds the available context size", bukan cuma "Bad Request".
+- **Menu pilihan bukan satu kalimat Jerman**: regex dialog di UI tidak lagi melewati tanda kutip di tengah (`"Ja." B)
+  ... "Na?" (...)` dulu jadi satu baris dengan terjemahan baris lain). Pesan pemain yang mulai seperti opsi menu
+  (`A) `, `(b) `) tidak dikoreksi: itu teks narator, bukan kalimat pemain.
+- **Stat pemain tidak disalin ke Story Book**: `canon_set` menolak teks dengan dua atau lebih stat pemain plus angka
+  (salinan itu basi tiap jam). Source check menerima baris "Player stats" dari kode; angka itu selalu menang, salinan
+  lama dilaporkan sekali, low.
+- **Tokoh yang tertinggal**: state check diberi daftar tokoh yang catatannya masih menyebut pemain (aktivitas, mood,
+  rencana) di tempat yang bukan tempat pemain sekarang, dan diminta memindahkan mereka (rencana, jadwal, atau rumah).
+- Thinking tidak diubah (xhigh tetap untuk semua tugas, atas permintaan pemain).
+

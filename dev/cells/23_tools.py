@@ -554,6 +554,13 @@ class ToolBox:
         sid, _ = self._story(chat_id)
         if not sid:
             return {"error": "this chat is not linked to a story"}
+        # the player's stats change every hour and the code counts them: a copy in the story book only goes stale
+        stats = self.world.state(chat_id, self.store.path_ids(chat_id)).get("stats") or []
+        copied = [s["label"] for s in stats if s.get("label") and
+                  re.search(r"(?i)(?<!\w)" + re.escape(s["label"]) + r"\W{0,4}[-+]?\d", str(text or ""))]
+        if len(copied) >= 2:
+            return {"error": f"The player's stats ({', '.join(copied)}) are counted by the system: change them with "
+                             "status_update and keep them out of the story book, where a copy goes stale."}
         # logged on this branch (mid); a turn always has one, a side task passes the head
         self.stories.canon_set(sid, section, text, chat_id, message_id=mid or (self.store.chat(chat_id) or {}).get("head_id"))
         return {"ok": True, "note": "Applies now through the system note; enters the frozen prompt at the next epoch."}

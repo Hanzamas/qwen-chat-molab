@@ -185,6 +185,26 @@ class LLM:
     def _hdr(self):
         return {"Content-Type": "application/json", "Authorization": f"Bearer {CFG.API_KEY}"}
 
+    @staticmethod
+    def server_reason(err):
+        """The message in an HTTP error's body (llama.cpp and vLLM: {"error": {"message": ...}}; the proxy wraps the
+        backend's body as a string). Short, one line; "" when there is none."""
+        try:
+            text = err.read(4000).decode("utf-8", "replace")
+        except Exception:
+            return ""
+        for _ in range(3):  # the proxy's string may hold the backend's JSON
+            try:
+                obj = json.loads(text)
+            except ValueError:
+                break
+            if isinstance(obj, dict):
+                obj = obj.get("error", obj.get("message", obj.get("detail", "")))
+                if isinstance(obj, dict):
+                    obj = obj.get("message") or obj.get("type") or ""
+            text = str(obj)
+        return re.sub(r"\s+", " ", text).strip()[:160]
+
     def info(self):
         cur = self.servers.current()
         return cur
@@ -264,7 +284,13 @@ class LLM:
         self._local.last_slot = slot  # the trace shows which llama.cpp slot served it
         req = urllib.request.Request(cur["base_url"] + "/chat/completions", data=json.dumps(body).encode(), headers=self._hdr())
         acc = {"content": "", "reasoning": "", "calls": {}, "usage": None, "finish": None, "t_think": None, "t_answer": None}
-        resp = urllib.request.urlopen(req, timeout=timeout)
+        try:
+            resp = urllib.request.urlopen(req, timeout=timeout)
+        except urllib.error.HTTPError as e:
+            # the server's own reason ("the request exceeds the available context size", "invalid slot") into the
+            # error, so the trace says why and not only "Bad Request"
+            raise urllib.error.HTTPError(e.url, e.code, f"{e.reason}: {LLM.server_reason(e)}".rstrip(": "),
+                                         e.headers, None) from None
         done = threading.Event()
         if stop is not None:
             # Stop must also work while the server is still reading a long prompt and sends nothing:

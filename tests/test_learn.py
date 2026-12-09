@@ -273,6 +273,45 @@ def _items():
                      {"text": "dabei", "role": "place", "gloss": "with you", "gender": "x"}])]
 
 
+def test_a_refused_request_waits_and_is_not_asked_every_tick(engine, nb, fake, learner, monkeypatch):
+    """A server error used to escape study() before its try was counted: the same reply was asked again every 3 s,
+    thousands of times. Now the try counts, the background waits, and the trace keeps the server's reason."""
+    chat = _german_story(nb, engine)
+    root = _reply(nb, chat, STUDY)
+    engine.active_chat = chat
+    monkeypatch.setitem(fake, "enforce_len", True)
+    monkeypatch.setitem(fake, "max_len", 10)
+    n = len(fake["log"])
+    with pytest.raises(Exception) as err:
+        learner._once()
+    assert "maximum context length is 10" in str(err.value)  # the server's own reason, not only "Bad Request"
+    assert len(fake["log"]) == n + 1 and list(learner._tries.values()) == [1]
+    assert [k[0] for k in learner._tries] == [root]
+    assert learner._errors == 1 and learner._pause > time.time() + 50
+    learner._once()  # waiting: nothing is asked
+    assert len(fake["log"]) == n + 1
+    learner._pause = 0
+    with pytest.raises(Exception):
+        learner._once()
+    assert list(learner._tries.values()) == [2] and learner._pause > time.time() + 110  # longer the second time
+    learner._pause = 0
+    learner._once()  # given up after two tries: the next tick asks nothing about this reply
+    assert len(fake["log"]) == n + 2 and learner._errors == 0
+
+
+def test_a_picked_choice_is_not_corrected(engine, nb, learner, monkeypatch):
+    chat = _german_story(nb, engine)
+    started = []
+    monkeypatch.setattr(learner, "_correct_quietly", lambda *a, **k: started.append(a[1]))
+    pick = 'A) Jawab German kalem "Ja. Ich bin hier." D) Switch ke English C) Jawab English santai'
+    learner.on_player_message(chat, _user(nb, chat, pick), pick)
+    own = "Ich bin heute sehr müde, weil ich lange gelernt habe."
+    uid = _user(nb, chat, own)
+    learner.on_player_message(chat, uid, own)
+    time.sleep(0.3)
+    assert started == [uid]
+
+
 def test_background_breakdown_nouns_words_and_hard_words(engine, nb, fake, learner):
     chat = _german_story(nb, engine)
     S = nb["STORE"]
