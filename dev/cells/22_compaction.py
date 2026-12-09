@@ -142,7 +142,8 @@ class Compactor:
         if self.cancel.is_set():
             return used
         budget = min(32768, max(4096, maxc // 16))
-        think = 12000 if self.prompt.kwargs(self.prompt.ctx(chat_id)).get("enable_thinking", True) else 0
+        # room for the chat's whole thinking budget (32000 at xhigh): with less, the summary can end inside thinking
+        think = self.prompt.think_budget(self.prompt.ctx(chat_id))
         done_any = False
         chapters = [r["message_id"] for r in self.store.q("SELECT message_id FROM chapters WHERE chat_id = ?", (chat_id,))]
         try:
@@ -304,11 +305,12 @@ class Compactor:
         msgs = self.prompt.side(chat_id, instr)
         c = self.prompt.ctx(chat_id)
         limit = min(32768, maxc // 16)
-        if self.llm.estimate(msgs) + limit + 12000 > maxc - 1024:
-            msgs = self.prompt.side(chat_id, instr, path=[])  # the summaries alone, without the chat history
         kw = self.prompt.side_kwargs(c)
+        think = self.prompt.think_budget(c, kw)
+        if self.llm.estimate(msgs) + limit + think > maxc - 1024:
+            msgs = self.prompt.side(chat_id, instr, path=[])  # the summaries alone, without the chat history
         acc = self.llm.complete(msgs, kwargs=kw, sampling={"temperature": 0.6},
-                                max_tokens=max(2048, min(limit + 12000, maxc - self.llm.estimate(msgs) - 1024)),
+                                max_tokens=max(2048, min(limit + think, maxc - self.llm.estimate(msgs) - 1024)),
                                 tools=tools, stop=self.cancel, on_delta=self.progress(phase, label, limit))
         text = (acc["content"] or "").strip()
         if not text or acc["finish"] == "stopped" or self.cancel.is_set():
