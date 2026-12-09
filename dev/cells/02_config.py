@@ -178,7 +178,9 @@ def thinking_kwargs(preset, level):
     if preset["family"] == "gemma":
         return {"enable_thinking": level != "off", "preserve_thinking": True}
     if level == "off":
-        return {"enable_thinking": False, "preserve_thinking": True}
+        # reasoning_effort named too: vLLM merges the server's default kwargs under the request's, and Qwen4's
+        # encoder refuses enable_thinking=False next to a default effort ("conflict thinking settings").
+        return {"enable_thinking": False, "reasoning_effort": "off", "preserve_thinking": True}
     return {"enable_thinking": True, "reasoning_effort": level, "preserve_thinking": True}
 
 

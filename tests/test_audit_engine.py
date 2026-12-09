@@ -365,9 +365,9 @@ def test_vocab_review_counts_a_double_click_once(engine, nb):
     assert v["reps"] == 1 and v["interval"] == 1.0
 
 
-# ---------- 12. an empty reply is written again with thinking off ----------
+# ---------- 12. an empty reply is written again, thinking still on, with more room ----------
 
-def test_thinking_only_reply_is_retried_without_thinking(engine, nb, fake):
+def test_thinking_only_reply_is_retried_with_thinking_on(engine, nb, fake):
     chat, _ = _story(nb, engine)
     S = nb["STORE"]
     S.chat_settings(chat, length="pendek")
@@ -379,7 +379,8 @@ def test_thinking_only_reply_is_retried_without_thinking(engine, nb, fake):
     bot = engine.display(chat)["items"][-1]
     assert "UNIQUEMARK" in bot["content"] and not bot.get("error")
     assert fake["log"][n]["chat_template_kwargs"].get("enable_thinking") is not False
-    assert fake["log"][n + 1]["chat_template_kwargs"].get("enable_thinking") is False
+    assert fake["log"][n + 1]["chat_template_kwargs"] == fake["log"][n]["chat_template_kwargs"]
+    assert fake["log"][n + 1]["max_tokens"] > fake["log"][n]["max_tokens"]
     assert S.side_logs(chat, "empty_reply")
 
 

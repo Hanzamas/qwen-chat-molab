@@ -211,9 +211,9 @@ class Translator:
     def _ask_json(self, c, text, max_tokens, stop, temperature=0.6):
         msgs = [{"role": "system", "content": "You translate fiction. Answer only with JSON."},
                 {"role": "user", "content": text}]
-        acc = self.llm.complete(msgs, kwargs=thinking_kwargs(c["preset"], "off"),
-                                sampling={"temperature": temperature, "top_p": 0.95},
-                                max_tokens=max_tokens + thinking_budget(c["preset"], "off"), stop=stop or self.halt)
+        kw = self.prompt.side_kwargs(c)  # the chat's thinking level: nothing here turns it down
+        acc = self.llm.complete(msgs, kwargs=kw, sampling={"temperature": temperature, "top_p": 0.95},
+                                max_tokens=max_tokens + self.prompt.think_budget(c, kw), stop=stop or self.halt)
         return self.engine._json(acc["content"]) or {}
 
     @traced("translate", ids=True)

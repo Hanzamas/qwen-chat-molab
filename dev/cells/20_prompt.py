@@ -127,13 +127,9 @@ class Prompt:
     def side_kwargs(self, c, retry=False):
         """Thinking settings for side tasks (state check, summaries, choices, checks): the chat's own. Some templates
         put the thinking switch in the system turn (Gemma's <|think|>), so another setting changes the prompt prefix
-        and the whole history is processed again instead of read from cache. Only a retry after an empty answer turns
-        thinking off."""
-        kw = dict(self.kwargs(c))
-        if retry:
-            kw.pop("reasoning_effort", None)
-            kw["enable_thinking"] = False
-        return kw
+        and the whole history is processed again instead of read from cache. A retry after an empty answer keeps
+        thinking at the chat's level too: nothing turns it down (the player's rule)."""
+        return dict(self.kwargs(c))
 
     def think_budget(self, c, kw=None):
         """Tokens to leave for thinking on top of an answer."""

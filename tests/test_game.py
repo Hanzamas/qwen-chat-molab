@@ -50,7 +50,7 @@ def _answer(fake, obj):
 
 def _sent(fake, n):
     body = fake["log"][n]
-    return body["messages"][-1]["content"], body["chat_template_kwargs"].get("enable_thinking") is False
+    return body["messages"][-1]["content"], body["chat_template_kwargs"].get("enable_thinking") is not False
 
 
 def _user(nb, chat, text):
@@ -222,8 +222,8 @@ def test_quest_new_judge_reward_and_skip(engine, nb, fake, learner):
     n = len(fake["log"])
     fake["script"].append({"content": "Sure! Here it is:\n```json\n" + json.dumps(QUEST) + "\n```"})
     q = learner.quest_new(chat)
-    prompt, thinking_off = _sent(fake, n)
-    assert thinking_off and "learning German" in prompt and "at level A0" in prompt
+    prompt, thinking_on = _sent(fake, n)
+    assert thinking_on and "learning German" in prompt and "at level A0" in prompt
     assert "one short phrase of 1-4 words" in prompt and "de_kaffee_bitte:" in prompt and "Return ONLY JSON" in prompt
     assert q["title"] == "Order a coffee" and q["hint_chunks"] == ["de_kaffee_bitte", "de_bitte"] and q["xp"] == 1.5
     assert q["done_at"] is None and q["lang"] == "de" and q["reward"].startswith("The barista")
@@ -241,8 +241,8 @@ def test_quest_new_judge_reward_and_skip(engine, nb, fake, learner):
     _answer(fake, {"done": [q["id"], "q-unknown"], "quote": {q["id"]: "Einen Kaffee, bitte"},
                    "why": {q["id"]: "You ordered it!"}})
     res = learner.quest_judge(chat, uid)
-    prompt, thinking_off = _sent(fake, n)
-    assert thinking_off and q["id"] in prompt and '"Einen Kaffee, bitte!"' in prompt and "Be generous" in prompt
+    prompt, thinking_on = _sent(fake, n)
+    assert thinking_on and q["id"] in prompt and '"Einen Kaffee, bitte!"' in prompt and "Be generous" in prompt
     assert res == {"done": [q["id"]], "why": {q["id"]: "You ordered it!"}}
     assert _value(learner) == pytest.approx(before + 1.5)
     qs = learner.quests(chat)
@@ -484,8 +484,8 @@ def test_boss_ready_score_pass_and_fail(engine, nb, fake, learner):
     _answer(fake, BOSS)
     boss_rules(fake)
     b = learner.boss(chat)
-    prompt, thinking_off = _sent(fake, n)
-    assert thinking_off and "Frau Weber" in prompt and "reads at level A1" in prompt and "at A2:" in prompt
+    prompt, thinking_on = _sent(fake, n)
+    assert thinking_on and "Frau Weber" in prompt and "reads at level A1" in prompt and "at A2:" in prompt
     assert len(fake["log"]) == n + 4  # written twice, then solved blind and guessed
     assert b["from"] == "Frau Weber" and b["kind"] == "voicemail" and b["lang"] == "de" and b["text"] == BOSS["text"]
     assert [q["options"][q["answer"]] for q in b["questions"]] == ["In the canteen", "Tomorrow at nine", "Your book"]

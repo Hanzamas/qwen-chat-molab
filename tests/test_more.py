@@ -745,6 +745,7 @@ def test_thinking_level_fallback(nb):
     assert tk(gemma, "high")["enable_thinking"] is True
     assert tk(qwen, "on")["reasoning_effort"] == "high"
     assert tk(qwen, "off")["enable_thinking"] is False
+    assert tk(qwen, "off")["reasoning_effort"] == "off"  # vLLM's default effort would clash with enable_thinking=False
 
 
 def test_stop_returns_queued_text(engine, nb, fake):
@@ -1272,7 +1273,7 @@ def test_idle_compaction_failure_is_shown_and_backs_off(engine, nb, monkeypatch)
     assert len(calls) == 1  # no retry every 30 s
 
 
-def test_summary_retries_without_thinking_and_fits_the_context(engine, nb, fake):
+def test_summary_retries_with_thinking_on_and_fits_the_context(engine, nb, fake):
     chat, _ = _story(nb, engine)
     for i in range(3):
         engine.send(chat, f"giliran {i}")
@@ -1286,7 +1287,8 @@ def test_summary_retries_without_thinking_and_fits_the_context(engine, nb, fake)
     text = comp.summarize(chat, path, 0, len(path) - 1, 4096, 2000, tools)
     assert text.startswith("## Inti")
     second = fake["log"][n0 + 1]
-    assert second["chat_template_kwargs"].get("enable_thinking") is False
+    assert second["chat_template_kwargs"] == fake["log"][n0]["chat_template_kwargs"]
+    assert second["chat_template_kwargs"].get("enable_thinking") is not False
     # a small context: only the piece is sent, and max_tokens fits what is left
     fake["max_len"] = 3000
     nb["LLM_CLIENT"]._ctx_cache = {}

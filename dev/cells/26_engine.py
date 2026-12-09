@@ -564,15 +564,17 @@ class Engine(EngineView):
         msgs = self.prompt.side(chat_id, CORRECTION.format(text=text, now="\n".join(now)),
                                 path=self.store.path(chat_id, head=anchor))
         tools, kw, recorded = self.tools.specs(c), self.prompt.side_kwargs(c), []
+        retried, extra_room = False, 0
         self.emit("live", {"active": True, "content": "", "phase": "Correcting the record…", "reasoning": "", "tools": [],
                            "chat_id": chat_id})
         try:
             for _ in range(3):
                 acc = self.llm.chat(msgs, tools=tools, kwargs=kw, sampling={"temperature": 0.2},
-                                    max_tokens=3000 + self.prompt.think_budget(c, kw), stop=self.stop)
+                                    max_tokens=3000 + self.prompt.think_budget(c, kw) + extra_room, stop=self.stop)
                 got = [v for _, v in sorted(acc["calls"].items())]
-                if not got and acc["finish"] == "length" and kw.get("enable_thinking", True):
-                    kw = self.prompt.side_kwargs(c, retry=True)
+                if not got and acc["finish"] == "length" and kw.get("enable_thinking", True) and not retried:
+                    retried = True  # thinking used up the budget: once more, same thinking, more room
+                    extra_room += self.prompt.think_budget(c, kw)
                     continue
                 if not got or self.stop.is_set() or acc["finish"] == "stopped":
                     break
@@ -781,7 +783,8 @@ class Engine(EngineView):
         """One reply. also: lines for every round of this turn, not stored (a group speaker, a correction).
         seg_after: a group round's later speaker; its checks cover only its own part. focus: the @Name a group turn
         centres on, once taken from the chat settings (None: take it now). think_off: the second try after an empty
-        reply, with thinking off. Returns the error, if any."""
+        reply; thinking stays at the chat's level, the reply gets another thinking budget of room. Returns the error,
+        if any."""
         if not self.servers.ready():
             raise RuntimeError("The model server is not READY yet. Click Start and wait for READY.")
         c = self.prompt.ctx(chat_id)
@@ -823,8 +826,8 @@ class Engine(EngineView):
             if focus is None:  # taken once: a retry or a rewrite of this turn gets it passed along
                 focus = self._take_speaker(chat_id, c)
             extra.append(self._group_note(c, focus))
-        # thinking off: the retry after an empty reply, as side tasks retry (same template switch, no reasoning effort)
-        kw_main = self.prompt.side_kwargs(c, retry=True) if think_off else self.prompt.kwargs(c)
+        # Thinking is never turned off, not even for the retry after an empty reply (the player's rule).
+        kw_main = self.prompt.kwargs(c)
         avoid = c["settings"].get("avoid") or []
         if avoid and not turn["ooc"]:
             extra.append("Avoid these phrases that keep coming back: " + "; ".join(f'"{p}"' for p in avoid[:8]))
@@ -864,6 +867,8 @@ class Engine(EngineView):
             sampling = {**sampling, "temperature": min(float(sampling.get("temperature") or 1.0), 0.7), "frequency_penalty": 0.4}
         try:
             want = c["settings"].get("max_tokens") or self._default_max_tokens(c)
+            if think_off:  # the retry after an empty reply: the same thinking, with room for it and the answer
+                want += self.prompt.think_budget(c, kw_main)
             _round = -1
             while True:
                 _round += 1
@@ -1048,7 +1053,7 @@ class Engine(EngineView):
         if not error and not garbled and not self.stop.is_set() and not any(
                 ((self.store.msg(i) or {}).get("content") or "").strip() for i in turn["replies"]):
             # Nothing written in the whole turn: thinking used up the budget (finish=length), or the model stopped
-            # after its tool calls. Set it aside like a broken reply and ask once more with thinking off.
+            # after its tool calls. Set it aside like a broken reply and ask once more, thinking on, with more room.
             self.store.side_log("empty_reply", {"finish": (acc or {}).get("finish"), "think_off": think_off}, chat_id,
                                 start_head)
             self._trace_turn(["story_empty"], ["no reply text"], ok=False)
@@ -1056,12 +1061,12 @@ class Engine(EngineView):
                 self.store.set_head(chat_id, start_head)
                 turn["head"] = start_head
                 self.emit("live", {})
-                self.emit("toast", {"text": "The reply came back empty; it is being written again with thinking off.",
+                self.emit("toast", {"text": "The reply came back empty; it is being written again with more room.",
                                     "kind": "warn"})
                 note = "The previous try ended without any reply text. Write the reply now."
                 return self._turn(chat_id, also=also_in + [note], safe=safe, think_off=True, **again)
-            error = ("The model returned an empty reply twice (the second time with thinking off). Use Retry; if it keeps "
-                     "happening, raise max tokens or lower the thinking level.")
+            error = ("The model returned an empty reply twice (the second time with more room). Use Retry; if it keeps "
+                     "happening, raise max tokens.")
         if final_id is None and state and state.get("mid"):
             final_id = state["mid"]  # the error came mid-stream: keep what was written as one cut-off reply
             self.store.update_message(final_id, status="partial")
@@ -1664,13 +1669,14 @@ class Engine(EngineView):
                       "that character): whether they know the player's name, their first impression, and how they met (or "
                       "'already knew each other' if that is the case). Record relationship if there is a first feeling.")
         msgs = self.prompt.side(chat_id, instr, path=path)
-        recorded = []
+        recorded, retried, extra_room = [], False, 0
         for _ in range(3):
             acc = self.llm.chat(msgs, tools=tools, kwargs=kw, sampling={"temperature": 0.3},
-                                max_tokens=3000 + self.prompt.think_budget(c, kw), stop=self.stop)
+                                max_tokens=3000 + self.prompt.think_budget(c, kw) + extra_room, stop=self.stop)
             got = [v for _, v in sorted(acc["calls"].items())]
-            if not got and acc["finish"] == "length" and kw.get("enable_thinking", True):
-                kw = self.prompt.side_kwargs(c, retry=True)  # thinking used up the budget: once more without it
+            if not got and acc["finish"] == "length" and kw.get("enable_thinking", True) and not retried:
+                retried = True  # thinking used up the budget: once more, same thinking, more room
+                extra_room += self.prompt.think_budget(c, kw)
                 continue
             if not got or self.stop.is_set() or acc["finish"] == "stopped":
                 break
@@ -2102,7 +2108,7 @@ class Engine(EngineView):
             issues.append(issue)
         return issues, ""
 
-    GM_BRIEF_TIMEOUT = 30  # seconds: a busy asked slot (a translation the reader asked for) never stalls the turn
+    GM_BRIEF_TIMEOUT = 600  # seconds: it thinks at the chat's level first; a busy asked slot still gives up at last
 
     def _turn_plan(self, chat_id, c, head, reuse=False):
         """The GM plan of this player turn: asked once and kept on the player's message (meta gm_plan, \"\" for no plan),
@@ -2149,8 +2155,10 @@ class Engine(EngineView):
                                       budget=16000, label="The player's message")
         try:
             with LLM_CLIENT.lane(LLM.ASKED):
-                acc = self.llm.complete(msgs, kwargs=self.prompt.side_kwargs(c, retry=True), sampling={"temperature": 0.4},
-                                        max_tokens=700, stop=self.stop, timeout=self.GM_BRIEF_TIMEOUT)
+                kw = self.prompt.side_kwargs(c)
+                acc = self.llm.complete(msgs, kwargs=kw, sampling={"temperature": 0.4},
+                                        max_tokens=700 + self.prompt.think_budget(c, kw), stop=self.stop,
+                                        timeout=self.GM_BRIEF_TIMEOUT)
         except Exception as e:
             self.store.side_log("gm_brief", {"error": f"{type(e).__name__}: {e}"[:300]}, chat_id)
             return None

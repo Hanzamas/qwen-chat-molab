@@ -42,7 +42,7 @@ def _answer(fake, obj):
 def _sent(fake, n):
     """The user prompt of request n, and whether thinking was off."""
     body = fake["log"][n]
-    return body["messages"][-1]["content"], body["chat_template_kwargs"].get("enable_thinking") is False
+    return body["messages"][-1]["content"], body["chat_template_kwargs"].get("enable_thinking") is not False
 
 
 def _wait(cond, timeout=10):
@@ -104,8 +104,8 @@ def test_correction_of_german_in_a_player_message(engine, nb, fake, learner):
                    "natural_id": 'Aku duduk. "Kemarin aku makan di Mensa."',
                    "why": ["Where something happens takes 'der' here: 'in der Mensa'."]})
     data = learner.correct(chat, uid)
-    prompt, thinking_off = _sent(fake, n)
-    assert thinking_off and "German and English" in prompt and "Keep their meaning" in prompt
+    prompt, thinking_on = _sent(fake, n)
+    assert thinking_on and "German and English" in prompt and "Keep their meaning" in prompt
     assert "plain English" in prompt and "street Indonesian" in prompt and "text in parentheses stay" in prompt
     assert "B1 learner" in prompt and len(fake["log"]) == n + 1
     assert data["lang"] == "de" and data["ok"] is False and data["original"] == text
@@ -211,8 +211,8 @@ def test_help_write_gives_three_levels_in_story_format(engine, nb, fake, learner
         {"level": "native", "text": "\"Is hier noch frei?\"", "en": "This seat free?", "id": "Sini kosong?"}],
         "action": "I put my tray down next to her."})
     data = learner.help_write(chat, "aku taruh nampan terus tanya boleh duduk sini nggak")
-    prompt, thinking_off = _sent(fake, n)
-    assert thinking_off and "German" in prompt and "B1" in prompt and "doch, mal, halt" in prompt and "„...“" in prompt
+    prompt, thinking_on = _sent(fake, n)
+    assert thinking_on and "German" in prompt and "B1" in prompt and "doch, mal, halt" in prompt and "„...“" in prompt
     assert data["input"] == "aku taruh nampan terus tanya boleh duduk sini nggak" and data["lang"] == "de"
     assert [o["level"] for o in data["options"]] == ["A2", "level", "native"]
     assert [o["text"] for o in data["options"]] == ["„Darf ich hier sitzen?“", "„Ist der Platz neben dir noch frei?“",
@@ -326,8 +326,8 @@ def test_background_breakdown_nouns_words_and_hard_words(engine, nb, fake, learn
     _answer(fake, {"hard": [{"word": "inscrutable", "id": "susah dimengerti"}, {"word": "flabbergasted", "id": "kaget"}]})
     assert learner.study(chat, root)
     assert len(fake["log"]) == n + 2  # one request for all German lines, one for the English words
-    prompt, thinking_off = _sent(fake, n)
-    assert thinking_off and "1. Die Mensa ist heute geschlossen." in prompt and "3. Hast du einen Schirm dabei?" in prompt
+    prompt, thinking_on = _sent(fake, n)
+    assert thinking_on and "1. Die Mensa ist heute geschlossen." in prompt and "3. Hast du einen Schirm dabei?" in prompt
     assert '"gender"' in prompt and "B1 learner" in prompt
     hard_prompt, _ = _sent(fake, n + 1)
     assert "inscrutable timetable" in hard_prompt and "Hast du einen Schirm" not in hard_prompt
@@ -407,8 +407,8 @@ def test_challenge_and_its_check(engine, nb, fake, learner):
                    "natural_tr": "Lend me your pen for a sec?", "natural_id": "Pinjem pulpen bentar?",
                    "why": ["Kuli is masculine: 'deinen Kuli'."]})
     res = learner.challenge_check(chat, "Kannst du mir deine Kuli leihen?", ch["ref"], "de", ch["prompt_id"])
-    prompt, thinking_off = _sent(fake, n)
-    assert thinking_off and "Pinjem pulpen kamu bentar dong?" in prompt and ch["ref"] in prompt
+    prompt, thinking_on = _sent(fake, n)
+    assert thinking_on and "Pinjem pulpen kamu bentar dong?" in prompt and ch["ref"] in prompt
     assert res["score"] == 75 and res["ref"] == ch["ref"] and not res["ok"] and res["lang"] == "de"
     assert {"op": "del", "text": "deine"} in res["diff"] and {"op": "add", "text": "deinen"} in res["diff"]
     assert learner.skills(chat)["de"]["write"] == write + 1

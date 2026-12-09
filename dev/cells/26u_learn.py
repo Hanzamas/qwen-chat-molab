@@ -307,10 +307,10 @@ class Learner(GameMixin, ReaderMixin, BenchMixin):
 
     def _ask_json(self, c, text, max_tokens, stop, temperature=0.4):
         msgs = [{"role": "system", "content": self.SYSTEM}, {"role": "user", "content": text}]
-        # a preset that cannot turn thinking off reasons first: its budget comes on top, or the answer would be empty
-        acc = self.llm.complete(msgs, kwargs=thinking_kwargs(c["preset"], "off"),
-                                sampling={"temperature": temperature, "top_p": 0.95},
-                                max_tokens=max_tokens + thinking_budget(c["preset"], "off"), stop=stop or self.halt)
+        # the chat's thinking level (nothing here turns it down): its budget comes on top, or the answer would be empty
+        kw = self.engine.prompt.side_kwargs(c)
+        acc = self.llm.complete(msgs, kwargs=kw, sampling={"temperature": temperature, "top_p": 0.95},
+                                max_tokens=max_tokens + self.engine.prompt.think_budget(c, kw), stop=stop or self.halt)
         return self.engine._json(acc["content"]) or {}
 
     def _ctx(self, chat_id):

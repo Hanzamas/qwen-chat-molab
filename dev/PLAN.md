@@ -1299,4 +1299,10 @@ mungkin (sampling acak, pemeriksa juga LLM), jadi yang bisa dicek pasti dicek ol
 - **Tokoh yang tertinggal**: state check diberi daftar tokoh yang catatannya masih menyebut pemain (aktivitas, mood,
   rencana) di tempat yang bukan tempat pemain sekarang, dan diminta memindahkan mereka (rencana, jadwal, atau rumah).
 - Thinking tidak diubah (xhigh tetap untuk semua tugas, atas permintaan pemain).
+- **Tidak ada lagi yang mematikan thinking** (aturan pemain: semua nyala). Retry setelah balasan kosong dulu
+  mengirim `enable_thinking=False`; vLLM menggabungkan default server (`reasoning_effort` xhigh) di bawahnya dan
+  encoder Qwen4 menolak: HTTP 400 "conflict thinking settings". Sekarang retry cerita, koreksi, state check, ringkasan,
+  GM brief, terjemahan, dan Learner memakai level thinking chat; retry dapat tambahan satu think budget di
+  max_tokens. GM brief menunggu sampai 600 detik (dulu 30, tanpa thinking). Level "off" yang dipilih pemain sendiri
+  sekarang mengirim `reasoning_effort: "off"` juga, jadi tidak bentrok dengan default server.
 
