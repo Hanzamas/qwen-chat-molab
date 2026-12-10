@@ -55,8 +55,8 @@ def _(mo):
     from pathlib import Path as _Path
 
     # Most of the notebook's code: core/qcm_core.json in the repo, at this commit, with this sha256 (line ends as LF).
-    _COMMIT = 'd649803e8a5c9d068e9a216efb030107a790b233'
-    _SHA256 = '44852cf88a669fa815cb0e56a09c713aad365c4491e3add424266cc07f4599f4'
+    _COMMIT = 'e644513f8805e3e88a4b83de41035de3ea498539'
+    _SHA256 = '0333fdf65bf2a4122d23908aaf87238a8ef72a9bbe029cb5f1d0ebbe0281c264'
     _URL = f"https://raw.githubusercontent.com/Hanzamas/qwen-chat-molab/{_COMMIT}/core/qcm_core.json"
     # With no pinned commit (or the pinned file gone), the branch heads are tried too: the sha256 still decides.
     _URLS = ([_URL] if _COMMIT else []) + [f"https://raw.githubusercontent.com/Hanzamas/qwen-chat-molab/{_b}/core/qcm_core.json"
