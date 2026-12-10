@@ -58,6 +58,9 @@ def _(mo):
     _COMMIT = 'a883e1065d0351c9be83281a8702525808b64402'
     _SHA256 = 'b2be05f15296bab82200fe733300e768777f360d7f88be2e6fbf73a781aa3304'
     _URL = f"https://raw.githubusercontent.com/Hanzamas/qwen-chat-molab/{_COMMIT}/core/qcm_core.json"
+    # With no pinned commit (or the pinned file gone), the branch heads are tried too: the sha256 still decides.
+    _URLS = ([_URL] if _COMMIT else []) + [f"https://raw.githubusercontent.com/Hanzamas/qwen-chat-molab/{_b}/core/qcm_core.json"
+                                           for _b in ("main", "rp-v2")]
 
 
     def _good(_data):
@@ -74,22 +77,28 @@ def _(mo):
         for _p in _local:
             if _p and _Path(_p).is_file() and _good(_Path(_p).read_bytes()):
                 return _Path(_p).read_bytes()
-        if not _COMMIT:
-            raise RuntimeError("core/qcm_core.json of this build is not committed yet, and no local copy matches it. "
-                               "Commit it, run dev/build.py again, and commit the notebook.")
         _err = None
         for _try in range(5):
-            try:
-                with _urlreq.urlopen(_urlreq.Request(_URL, headers={"User-Agent": "qwen-chat-molab"}), timeout=60) as _r:
-                    _data = _r.read()
-                if not _good(_data):
-                    raise RuntimeError("the downloaded core/qcm_core.json has another sha256")
-                _cache.parent.mkdir(parents=True, exist_ok=True)
-                _cache.write_bytes(_data)
-                return _data
-            except Exception as _e:
-                _err = _e
-                _time.sleep(2 * (_try + 1))
+            for _u in _URLS:
+                try:
+                    with _urlreq.urlopen(_urlreq.Request(_u, headers={"User-Agent": "qwen-chat-molab"}), timeout=60) as _r:
+                        _data = _r.read()
+                    if not _good(_data):
+                        raise RuntimeError(f"{_u} has another sha256")
+                    _cache.parent.mkdir(parents=True, exist_ok=True)
+                    _cache.write_bytes(_data)
+                    return _data
+                except Exception as _e:
+                    _err = _e
+                    if isinstance(_e, RuntimeError) and _u != _URL:
+                        continue  # a branch head that moved on: no use retrying it
+            if not _COMMIT:
+                break
+            _time.sleep(2 * (_try + 1))
+        if not _COMMIT:
+            raise RuntimeError("core/qcm_core.json of this build is not committed yet, and no local copy or branch head "
+                               "matches it. Commit it, run dev/build.py again, and commit the notebook. Or open the "
+                               "notebook again from GitHub: this copy is older than the repo.")
         raise RuntimeError(f"Could not download the notebook's core from {_URL}: {_err}")
 
 
