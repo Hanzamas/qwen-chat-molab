@@ -652,3 +652,18 @@ def test_widget_boss_check_passes_the_phrase_chips(app, engine, nb, learner, aux
     assert a["data"]["id"] == "b1" and a["data"]["score"] == 25
     _run(app, auxes, "boss_check", 72, "boss_result", id="b1", answers=[0], reply="Ja.")
     assert got["inserted"] == []                                    # no chips: nothing goes as inserted
+
+
+def test_pick_quest_takes_indonesian_translations_with_indonesian_options(engine, nb, learner):
+    chat = _german_story(nb, engine, game=True)
+    nb["STORE"].chat_settings(chat, learn_correct=False)
+    for x in ('Lena nengok. "Zehn Minuten." (Sepuluh menit.) Dia lalu pergi ke Mensa.',
+              'Timo ketawa. "Ich habe keine Zeit." (Aku nggak punya waktu.) Terus dia duduk.',
+              'Gerald angkat bahu. "Das ist mir egal." (Aku nggak peduli.) Dia buka botolnya.'):
+        _reply(nb, chat, x)
+    lines = learner._pick_lines(chat)
+    assert ("Zehn Minuten.", "Sepuluh menit.") in [(q, tr) for q, tr, _ in lines]
+    learner._rng = random.Random(3)
+    opts = learner._pick_options("Sepuluh menit.", [x for x in lines if x[1] != "Sepuluh menit."], "de")
+    assert opts and "Sepuluh menit." in opts
+    assert all(nb["TXT"].lang_of(o) != "en" for o in opts), opts

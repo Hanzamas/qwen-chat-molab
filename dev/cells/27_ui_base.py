@@ -84,6 +84,32 @@ const readB64 = (f) => new Promise((ok, fail) => {
   r.readAsDataURL(f);
 });
 
+// The language of a short text from its common words: "de", "en", "id", or "" when none clearly wins (a line like
+// "Zehn Minuten." has none of them).
+const GUESS_WORDS = {
+  de: new Set(("aber alle also auch auf aus bei bin bist dann das dass dein deine dem den denn der des dich die diese doch dort "
+    + "du ein eine einem einen einer euch für habe haben hast hat hier ich ihm ihn ihr ist jetzt kann kein keine mal mein "
+    + "meine mich mir mit muss nach nicht noch nur oder schon sehr sein sich sie sind über uns und von vor waren weil wenn "
+    + "wer wie wir wird zu zum zur ja nein danke bitte").split(" ")),
+  en: new Set(("the a an and but is are be been i you he she it we they me him her us them my your his our their this that "
+    + "what why how not no do does did don't can't i'm it's you're have has had will would can could to of on at for with "
+    + "from just yes thanks").split(" ")),
+  id: new Set(("yang dan di ke dari ini itu aku kamu dia kita kami mereka gue gua lo lu nggak gak enggak tidak bukan ya sih kok "
+    + "dong deh kan nih tuh udah sudah belum akan lagi juga aja saja buat untuk dengan sama ada apa kenapa gimana mau bisa "
+    + "harus jangan tapi karena kalau kayak banget cuma terus lalu pada oleh atau seperti dalam saya anda aja kali dulu "
+    + "biar baru masih").split(" ")),
+};
+function guessLang(s) {
+  const w = String(s ?? "").toLowerCase().replace(/&#39;|&apos;/g, "'").match(/[\p{L}']+/gu) || [];
+  const n = {};
+  for (const k in GUESS_WORDS) n[k] = w.filter((x) => GUESS_WORDS[k].has(x)).length;
+  const top = Math.max(...Object.values(n));
+  const best = Object.keys(n).filter((k) => n[k] === top);
+  return top > 0 && best.length === 1 ? best[0] : "";
+}
+// The narration language of the text md() is drawing (outside quotes and brackets): the language a translation in
+// brackets is written in when its own words do not tell.
+let MD_NARR = "";
 // Markdown subset, escape-first: nothing from the model is ever inserted as raw HTML.
 function inline(s, learn) {
   let t = esc(String(s ?? "").replace(/\u0000/g, ""));
@@ -97,9 +123,16 @@ function inline(s, learn) {
   t = t.replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,!?;:]|$)/g, "$1<em>$2</em>");
   t = t.replace(/(^|[\s(])_([^_\n]+)_(?=[\s).,!?;:]|$)/g, "$1<em>$2</em>");
   // dialogue: quoted speech, then a translation in parentheses right after it. The speech holds no quote mark of
-  // its own: a choice menu ("Ja." B) ... "Na?" (...)) used to become one long line from its first quote to its last
+  // its own: a choice menu ("Ja." B) ... "Na?" (...)) used to become one long line from its first quote to its last.
+  // Indonesian speech, or speech in the narration's own language, is no foreign line: the brackets after it are
+  // narration. data-trl is the translation's language (its own words, else the narration's).
   t = t.replace(/(&quot;|“|„|«)((?:(?!&quot;)[^\n“”„«»]){1,600}?)(&quot;|”|“|»)(\s*)\(([^()\n]{1,400})\)/g,
-    (m, a, q, b, sp, tr) => `<span class="qq" data-q="${plain(q)}" data-tr="${plain(tr)}" tabindex="0">${a}${q}${b}</span>${sp}<span class="qtr">(${tr})</span>`);
+    (m, a, q, b, sp, tr) => {
+      const ql = guessLang(plain(q));
+      if (ql === "id" || (ql && ql === MD_NARR)) return m;
+      const trl = guessLang(plain(tr)) || MD_NARR || "en";
+      return `<span class="qq" data-q="${plain(q)}" data-tr="${plain(tr)}" data-trl="${trl === "id" ? "id" : "en"}" tabindex="0">${a}${q}${b}</span>${sp}<span class="qtr">(${tr})</span>`;
+    });
   return restore(t);
   // a kept link can hold a kept code span: restore until none is left
   function restore(x) {
@@ -113,6 +146,7 @@ function inline(s, learn) {
 }
 function md(src, learn) {
   const text = String(src || "").replace(/\r\n/g, "\n");
+  MD_NARR = guessLang(text.replace(/["“„«][^"“”„«»\n]*["”“»]/g, " ").replace(/\([^()\n]*\)/g, " "));
   const out = [];
   const lines = text.split("\n");
   let i = 0, para = [];

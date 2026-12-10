@@ -1518,7 +1518,8 @@ function render({ model, el }) {
     clearTimeout(lcTimer);
     if (state.lc && state.lc.q !== q) { state.lc.q.classList.remove("lc-on"); state.lc.q.removeAttribute("aria-expanded"); }
     const root = Number(((q.closest(".qr-msg") || {}).dataset || {}).root) || null;
-    state.lc = { q, text: lineText(q), en: q.dataset.tr || "", root, pinned: !!pinned };
+    const tr = q.dataset.tr || "", trId = q.dataset.trl === "id";  // the translation in brackets: English or Indonesian
+    state.lc = { q, text: lineText(q), en: trId ? "" : tr, id: trId ? tr : "", root, pinned: !!pinned };
     q.classList.add("lc-on");
     q.setAttribute("aria-expanded", "true");
     askWo(state.lc.text, false);
@@ -1543,7 +1544,9 @@ function render({ model, el }) {
     if (!c) return;
     const wo = state.wo.get(c.text), gap = clozeGap(c.q);
     const shown = gap ? c.text.replace(termRe([gap]), "____") : c.text;
-    const idText = wo ? (wo.id || []).map((x) => x.text).join(" ") : "";
+    // the story's own translation first; the other language from the word-order breakdown
+    const idText = c.id || (wo ? (wo.id || []).map((x) => x.text).join(" ") : "");
+    const enText = c.en || (wo ? (wo.en || []).map((x) => x.text).join(" ") : "");
     const nouns = gap ? [] : [...new Map([...c.q.querySelectorAll("[data-g]")].map((n) => [n.textContent, n.dataset.g])).entries()];
     const asking = !wo && !gap && woPending(c.text), err = state.woErr.get(c.text);
     clearTimeout(woTimer);
@@ -1555,9 +1558,10 @@ function render({ model, el }) {
       : `${err ? `<div class="qr-muted">${esc(err)}</div>` : ""}<button type="button" class="qr-btn qr-sm" data-act="lc-wo" aria-label="${err ? "Try the word order again" : "Show the word order"}">${icon("learn")}${err ? "Try again" : "Word order"}</button>`;
     lcBox.innerHTML = `<div class="qr-lc-head"><span class="qr-lc-de" lang="de">${esc(shown)}</span>
         <button type="button" class="qr-icon qr-xs" data-act="lc-close" title="Close" aria-label="Close">${icon("x")}</button></div>
-      ${c.en ? `<div class="qr-lc-mean"><span class="qr-lc-tag">EN</span><span>${esc(c.en)}</span></div>` : ""}
       ${idText ? `<div class="qr-lc-mean"><span class="qr-lc-tag">ID</span><span lang="id">${esc(idText)}</span></div>`
         : asking ? '<div class="qr-lc-mean"><span class="qr-lc-tag">ID</span><span class="qr-muted">…</span></div>' : ""}
+      ${enText ? `<div class="qr-lc-mean"><span class="qr-lc-tag">EN</span><span lang="en">${esc(enText)}</span></div>`
+        : asking ? '<div class="qr-lc-mean"><span class="qr-lc-tag">EN</span><span class="qr-muted">…</span></div>' : ""}
       ${nouns.length ? `<div class="qr-lc-nouns">${nouns.map(([w, g]) => `<span class="g-${esc(g)}">${GENDER_ART[g] || ""} ${esc(w)}</span>`).join(" · ")}</div>` : ""}
       <div class="qr-lc-wo">${woPart}</div>
       <div class="qr-lc-btns">
@@ -3318,9 +3322,9 @@ function render({ model, el }) {
       case "lc-switch": if (state.lc) { state.swWait = ask("switch_subject", "switch", { text: state.lc.text }); toast("Switching the subject…"); } break;
       case "lc-save": if (state.lc) {
         const c = state.lc, wo = state.wo.get(c.text);
-        send("save_card", { kind: "sentence", term: c.text, translation: c.en, note: wo ? (wo.id || []).map((x) => x.text).join(" ") : "", example: "" }); }
+        send("save_card", { kind: "sentence", term: c.text, translation: c.en || (wo ? (wo.en || []).map((x) => x.text).join(" ") : "") || c.id, note: c.id || (wo ? (wo.id || []).map((x) => x.text).join(" ") : ""), example: "" }); }
         break;
-      case "lc-shadow": if (state.lc) { const c = state.lc; closeCard(); openModal("Shadow", shadowHTML(c.text, "de", c.en)); } break;
+      case "lc-shadow": if (state.lc) { const c = state.lc; closeCard(); openModal("Shadow", shadowHTML(c.text, "de", c.en || c.id)); } break;
       case "lc-explain": if (state.lc) send("learn", { text: state.lc.text }); break;
       case "lc-wo": if (state.lc) { askWo(state.lc.text, true); renderCard(); } break;
       case "lc-wo-full": { const wo = state.lc && state.wo.get(state.lc.text); if (wo) { closeCard(); openModal("Word order", woHTML(wo)); } break; }

@@ -234,13 +234,14 @@ class ReaderMixin:
     # ---------- the planner: German ----------
 
     def _pick_lines(self, chat_id):
-        """German lines of the newest replies with an English meaning, newest first: [(line, meaning, root)]."""
+        """German lines of the newest replies with an English or Indonesian meaning (the translation in brackets, in
+        the story's narration language), newest first: [(line, meaning, root)]."""
         out, seen = [], set()
         try:
             for it in self._replies(chat_id, self.PICK_REPLIES):
                 for q, tr in self.german_lines(it["content"], True):
                     tr = re.sub(r"\s+", " ", str(tr or "")).strip()
-                    if q in seen or not tr or len(tr) > self.PICK_MAX or TXT.lang_of(tr) != "en" \
+                    if q in seen or not tr or len(tr) > self.PICK_MAX or TXT.lang_of(tr) not in ("en", "id") \
                             or not 1 <= len(TXT.words(q)) <= 12:
                         continue
                     seen.add(q)
@@ -356,10 +357,13 @@ class ReaderMixin:
     # ---------- comprehension quests (Pick the meaning, Listen and pick) ----------
 
     def _pick_options(self, right, lines, lang):
-        """Three English options for a line: its meaning, then other lines' meanings and the kit's meanings that are
-        not alike. None when there are not enough."""
+        """Three options for a line: its meaning, then other lines' meanings and the kit's meanings that are not
+        alike, all in the meaning's language (English or Indonesian). None when there are not enough."""
         out = [right]
-        pool = [tr for _, tr, _ in lines] + [ch["en"] for ch in GAME_CHUNKS.get(lang, []) if "___" not in ch["en"]]
+        ml = "id" if TXT.lang_of(right) == "id" else "en"
+        key = "id_" if ml == "id" else "en"
+        pool = [tr for _, tr, _ in lines if (TXT.lang_of(tr) == "id") == (ml == "id")] \
+            + [ch[key] for ch in GAME_CHUNKS.get(lang, []) if ch.get(key) and "___" not in ch[key]]
         self._rng.shuffle(pool)
         for o in pool:
             o = str(o).strip()
@@ -402,12 +406,12 @@ class ReaderMixin:
                 "created": round(time.time(), 1), "turn": head, "done_at": None}
 
     def _story_lines_en(self, chat_id):
-        """More English meanings for wrong options: lines of older replies (not asked about)."""
+        """More meanings (English or Indonesian) for wrong options: lines of older replies (not asked about)."""
         try:
             out = []
             for it in self._replies(chat_id, 8)[self.PICK_REPLIES:]:
                 for q, tr in self.german_lines(it["content"], True):
-                    if tr and TXT.lang_of(tr) == "en" and len(tr) <= self.PICK_MAX:
+                    if tr and TXT.lang_of(tr) in ("en", "id") and len(tr) <= self.PICK_MAX:
                         out.append((q, tr, it["root"]))
             return out
         except Exception:
