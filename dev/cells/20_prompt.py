@@ -93,6 +93,13 @@ RECORD_CHECKER = ("- What characters newly learn, changes in feelings, and story
                   "mysteries) are " + RECORD_MARK + " from your narration: write what happens clearly in the narration, and do "
                   "not call knowledge_add, tell, relationship, thread_open, or thread_close yourself.")
 
+# The recording calls of every story turn, in the note at the end of the prompt (where the model reads it last): a model
+# that thinks long often writes the narration straight away and forgets them.
+TURN_TOOLS = ("Tools for this turn, called together in one round BEFORE the narration, with no lead-in text: world_advance "
+              "(always: the minutes this turn takes), status_update for every change to someone's location, stats, "
+              "injuries, items, mood, or plans, roll before an uncertain outcome, and memory_save for a new fact worth "
+              "keeping for later chapters. Then write the narration.")
+
 OOC_NOTE = ("This player message is OOC (outside the story). Answer as the author, outside the story, briefly, without "
             "continuing the scene, without playing a character, and without the world-recording tools (world_advance, "
             "status_update, roll, knowledge_add, tell, thread_open, relationship, canon_set).")
@@ -773,10 +780,12 @@ class Prompt:
             system = self.system_text(chat_id) if system is None else system
             if RECORD_MARK in system or RECORD_MARK_OLD in system:  # this epoch's prompt already leaves them to the checker
                 lines.append("What characters know, relationships, and story threads are recorded by the checker from your "
-                             "narration; focus on the narration. Still record time, dice, and status yourself.")
+                             "narration; focus on the narration.")
             else:
                 lines.append("Character knowledge, story threads, and relationships you do not get to record are filled in by "
-                             "the checker after the turn; focus on the narration. Still record time, dice, and status yourself.")
+                             "the checker after the turn; focus on the narration.")
+        if c["kind"] in ("rp", "group"):
+            lines.append(TURN_TOOLS)
         lang_lines, lv = self.lang_lines(c, st)
         lines += lang_lines
         if lv:

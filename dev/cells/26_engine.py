@@ -36,7 +36,11 @@ recorded yet in this turn:
 - new promises, appointments, debts, or mysteries (thread_open), and threads that are resolved (thread_close);
 - moods, plans, or activities of characters that have changed or settled compared with the recorded status (status_update);
 - changes in how characters feel about each other or about the player because of events in the narration (relationship;
-  with kind when the bond itself starts or turns, e.g. they become friends, rivals, lovers).
+  with kind when the bond itself starts or turns, e.g. they become friends, rivals, lovers);
+- new durable facts worth keeping for later chapters: what the player reveals about themselves, a character's secret,
+  past, or preference that comes out, an agreement or a decision that changes the story (memory_save; scope story, or
+  card with the character's name for a fact about that character, or user for a fact about the player as a person;
+  importance 0.9 for what must never be lost). Not passing details, not what the status already holds.
 Use only the tools named above.
 Already recorded in this turn:
 {done}
@@ -1643,7 +1647,7 @@ class Engine(EngineView):
                     done_lines.append(f"- {fn.get('name')}: {(fn.get('arguments') or '')[:300]}")
                     advanced = advanced or fn.get("name") == "world_advance"
         names = {"world_advance", "status_update", "knowledge_add", "tell", "world_event", "thread_open", "thread_close",
-                 "relationship"}
+                 "relationship", "memory_save"}
         tools = self.tools.specs(c)  # the chat's full list: same prompt prefix as the turn (cache); names limits what runs
         kw = self.prompt.side_kwargs(c)
         st = self.world.state(chat_id, ids)

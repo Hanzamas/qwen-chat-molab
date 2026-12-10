@@ -1315,3 +1315,21 @@ def test_summary_retries_with_thinking_on_and_fits_the_context(engine, nb, fake)
     finally:
         fake["max_len"] = 200_000
         nb["LLM_CLIENT"]._ctx_cache = {}
+
+
+def test_state_check_saves_a_memory_the_model_forgot(engine, nb, fake, monkeypatch):
+    monkeypatch.setenv("QCHAT_STATE_CHECK", "1")
+    chat, _ = _story(nb, engine)
+    S = nb["STORE"]
+    S.chat_settings(chat, length="pendek")
+    fake["script"] += [
+        {"content": "Lotte menyodorkan roti. Dia cerita pelan kalau dia sebenarnya anak kepala desa yang kabur dari rumah."},
+        {"tool_calls": [{"name": "memory_save", "arguments": json.dumps({"text": "Lotte anak kepala desa yang kabur",
+                                                                         "scope": "story", "importance": 0.9})}]},
+        {"content": "selesai"}]
+    engine.send(chat, "Aku duduk di meja.")
+    wait_idle(engine, 60)
+    rows = S.q("SELECT text FROM memories WHERE text LIKE '%kepala desa%'")
+    assert rows, "the state check saved the memory"
+    note = json.dumps(next(b for b in fake["log"] if "Aku duduk di meja" in json.dumps(b["messages"][-1]))["messages"][-1])
+    assert "world_advance" in note and "memory_save" in note and "BEFORE the narration" in note
