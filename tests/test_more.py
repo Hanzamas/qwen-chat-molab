@@ -169,10 +169,24 @@ def test_server_failure_diagnosis(nb, tmp_path):
 
 OBL = "Qwen4 35B-A3B OBLITERATED FP8 + multilingual fix · vLLM"
 RP = "Qwen4 35B-A3B StyleTune Q8_0 + multilingual fix · llama.cpp"
+UNB = "Qwen4 35B-A3B Unbound v1.2 FP8 · vLLM"
 
 
-def test_only_the_two_qwen4_presets_are_left(nb):
-    assert list(nb["PRESETS"]) == [OBL, RP]
+def test_only_the_qwen4_presets_are_left(nb):
+    assert list(nb["PRESETS"]) == [OBL, UNB, RP]
+
+
+def test_unbound_runs_like_obliterated_without_the_lpf_lora(nb):
+    SM, P = nb["SERVERS"], nb["PRESETS"]
+    p, o = P[UNB], P[OBL]
+    assert p["repo"] == "nokeepai/Qwen4-35B-A3B-Unbound-FP8" and len(p["revision"]) == 40
+    assert "lm_lora" not in p and "lora" not in p  # its own multilingual cleanup; LPF was fitted to stock lm_head
+    SM.state["embed"] = False
+    cmd, ref = SM._vllm_cmd(p, {"model": "/m"}, 1048576, True), SM._vllm_cmd(o, {"model": "/m"}, 1048576, True)
+    assert cmd == ref  # same architecture and FP8 layout: the same flags
+    smp = p["sampling"]
+    assert (smp["temperature"], smp["top_p"], smp["top_k"], smp["min_p"], smp["repetition_penalty"]) == \
+        (0.7, 0.95, 20, 0.05, 1.0)  # the card's RP sampler
 
 
 def test_vllm_draft_model_goes_into_the_speculative_config(nb):

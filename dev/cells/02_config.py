@@ -71,6 +71,11 @@ _ST_SAMPLING = {"temperature": 1.0, "top_p": 1.0, "top_k": 0, "min_p": 0.10,
 _OBL_SAMPLING = {"temperature": 0.7, "top_p": 0.95, "top_k": 0, "min_p": 0.08,
                  "presence_penalty": 0.0, "frequency_penalty": 0.0, "repetition_penalty": 1.0}
 
+# nokeepai Unbound card (RP and creative writing): temp 0.6-0.8, top_p 0.95, top_k 20, repetition penalty 1.0 (never
+# above 1.05: loop suppression is in the weights); its SillyTavern preset adds min_p 0.05.
+_UNB_SAMPLING = {"temperature": 0.7, "top_p": 0.95, "top_k": 20, "min_p": 0.05,
+                 "presence_penalty": 0.0, "frequency_penalty": 0.0, "repetition_penalty": 1.0}
+
 # Official Qwen4 GGUF side files: the vision projector (and an MTP head sidecar, for GGUFs without their own).
 _Q4_GGUF = ("ggml-org/Qwen4-35B-A3B-GGUF", "d41263c4956a3c8eaec6b6f3b7139b0f82fb7f2e")
 # LPFchan Multilingual-Fix v3.1: a rank-37 LoRA on the output head only (lm_head / output.weight), no training. It stops
@@ -105,6 +110,21 @@ PRESETS = {
         vllm_args=["--trust-remote-code", "--disable-flashinfer-autotune", "--attention-config.indexer_kv_dtype", "fp8"],
         max_ctx=1048576, yarn_max=1048576, yarn_exp=False, reasoning_parser="qwen4", tool_parser="qwen4",
         sampling=_OBL_SAMPLING, thinking=("off", "low", "high", "xhigh"), vision=True),
+    # nokeepai Unbound v1.2 (Dec 9): stock Qwen4-35B-A3B post-trained for roleplay and creative writing, uncensored
+    # (card: RP-Bench R4 4.107, EQ-Bench CW v3 #1/107, MMLU-300 78.0% vs 72.7% stock, unboundBench 0.5% refused). Its
+    # own multilingual cleanup cuts stray Hanzi/English from 38.2% of non-Chinese replies to 2.45% (German 0%;
+    # Indonesian not in its 17-language test), so no LPF LoRA: that one was fitted to stock Qwen's lm_head. Official
+    # block-128 FP8 of the BF16 weights (main = the v1.2 tag's files), 1207 MTP layer and vision tower kept. Same
+    # architecture and FP8 layout as OBLITERATED, so the same vLLM flags.
+    "Qwen4 35B-A3B Unbound v1.2 FP8 · vLLM": dict(
+        backend="vllm", family="qwen", repo="nokeepai/Qwen4-35B-A3B-Unbound-FP8",
+        revision="551aa916cc069e35eb9f5951651e29cd691dacf5",
+        allow=("model-*.safetensors", "*.json", "*.py", "*.jinja", "tiktoken.model"),
+        size_gb=60.2, mtp="heads",
+        spec_extra={"index_share_for_mtp_iteration": True}, kv_dtype="nvfp4",
+        vllm_args=["--trust-remote-code", "--disable-flashinfer-autotune", "--attention-config.indexer_kv_dtype", "fp8"],
+        max_ctx=1048576, yarn_max=1048576, yarn_exp=False, reasoning_parser="qwen4", tool_parser="qwen4",
+        sampling=_UNB_SAMPLING, thinking=("off", "low", "high", "xhigh"), vision=True),
     # Gryphe StyleTune: OpenUncensored's abliteration (2/100 refusals, MMLU 71.3%) with only lm_head retrained on
     # narrative data: 35% fewer cliches with thinking on, 58% with thinking off (card, 200 RP prompts). Everything else
     # is OpenUncensored's. mradermacher's static Q8_0 keeps the MTP layer (blk.40 nextn), which llama.cpp's qwen4exp

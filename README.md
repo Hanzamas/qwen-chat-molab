@@ -21,6 +21,7 @@ backup otomatis tiap beberapa menit kalau ada perubahan), atau pakai tombol **Si
 | preset | backend | konteks | catatan |
 |---|---|---|---|
 | Qwen4 35B-A3B OBLITERATED FP8 + multilingual fix | vLLM nightly | 1M native | MTP, KV NVFP4, LoRA LPF v3.1 digabung ke `lm_head` |
+| Qwen4 35B-A3B Unbound v1.2 FP8 | vLLM nightly | 1M native | post-train RP dan creative writing (nokeepai), MTP, KV NVFP4, tanpa LoRA LPF (bersih-bahasa bawaan; belum dites di GPU) |
 | Qwen4 35B-A3B StyleTune Q8_0 + multilingual fix | llama.cpp | 1M native | MTP dari GGUF-nya sendiri, 4 slot, LoRA LPF v3.1 (`--lora`) |
 
 Semua bobot dikunci ke revisi commit Hugging Face, llama.cpp ke tag rilis, paket Python ke versi tertentu.
