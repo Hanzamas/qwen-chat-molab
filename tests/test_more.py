@@ -170,10 +170,13 @@ def test_server_failure_diagnosis(nb, tmp_path):
 OBL = "Qwen4 35B-A3B OBLITERATED FP8 + multilingual fix · vLLM"
 RP = "Qwen4 35B-A3B StyleTune Q8_0 + multilingual fix · llama.cpp"
 UNB = "Qwen4 35B-A3B Unbound v1.2 FP8 · vLLM"
+ATOM = "Qwen4 35B-A3B AtomicChat Uncensored 1.8 FP8 + multilingual fix · vLLM"
+DEAL = "Qwen4 35B-A3B dealignai UNCENSORED Q8_0 + multilingual fix · llama.cpp"
+RPU = "Qwen4 35B-A3B RP-Uncensored v4 Q8_0 · llama.cpp"
 
 
 def test_only_the_qwen4_presets_are_left(nb):
-    assert list(nb["PRESETS"]) == [OBL, UNB, RP]
+    assert list(nb["PRESETS"]) == [OBL, UNB, ATOM, RP, DEAL, RPU]
 
 
 def test_unbound_runs_like_obliterated_without_the_lpf_lora(nb):
@@ -1336,3 +1339,42 @@ def test_state_check_saves_a_memory_the_model_forgot(engine, nb, fake, monkeypat
     for name in ("status_update", "roll", "world_event", "canon_set", "memory_update", "story_search", "card_read",
                  "fact_lookup", "web_search"):
         assert name in note, name
+
+
+def _start_files(nb, monkeypatch, name):
+    SM = nb["SERVERS"]
+    fetched, launched = [], []
+    monkeypatch.setattr(SM, "installed", lambda: True)
+    monkeypatch.setattr(SM, "fetch", lambda repo, rev, fn=None, log=None, allow=None:
+                        fetched.append((repo, fn, allow)) or nb["Path"](f"/f/{repo}/{fn or ''}"))
+    monkeypatch.setattr(SM, "merge_lm_head", lambda *a, **k: None)
+    monkeypatch.setattr(SM, "_launch", lambda p, files, ctx, mtp: launched.append(files))
+    monkeypatch.setattr(SM, "_watch", lambda *a: None)
+    monkeypatch.setattr(SM, "stop", lambda keep_embed=False: None)
+    SM.start(name, 262144, mtp=True)
+    return fetched, launched[0]
+
+
+def test_atomicchat_fp8_loads_from_its_fp8_folder(nb, monkeypatch):
+    p = nb["PRESETS"][ATOM]
+    fetched, files = _start_files(nb, monkeypatch, ATOM)
+    assert all(a.startswith("fp8/") for a in fetched[0][2])  # only the FP8 checkpoint, not the GGUFs or BF16
+    assert str(files["model"]).replace("\\", "/").endswith("AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF/fp8")
+    assert p["lm_lora"] and p["mtp"] == "heads" and len(p["revision"]) == 40
+
+
+def test_split_gguf_downloads_every_shard_and_opens_the_first(nb, monkeypatch):
+    fetched, files = _start_files(nb, monkeypatch, RPU)
+    names = [fn for _, fn, _ in fetched]
+    assert [n for n in names if "Q8_0-0000" in n] == [f"Qwen4-35B-A3B-RP-Uncensored-Q8_0-0000{i}-of-00003.gguf" for i in (1, 2, 3)]
+    assert str(files["model"]).endswith("Q8_0-00001-of-00003.gguf")
+    assert str(files["draft"]).endswith("draft-Qwen4-35B-A3B-RP-Uncensored-4bit.gguf") and "lora" not in files
+    cmd = nb["SERVERS"]._llama_cmd(nb["PRESETS"][RPU], files, 262144, True)
+    assert "-md" in cmd and cmd[cmd.index("--spec-draft-n-max") + 1] == "1"
+
+
+def test_dealignai_q8_uses_its_mtp_drafter_and_the_lpf_lora(nb, monkeypatch):
+    fetched, files = _start_files(nb, monkeypatch, DEAL)
+    names = [fn for _, fn, _ in fetched]
+    assert names[0] == "Qwen4-35B-A3B-Q8_0.gguf" and "mtp-Qwen4-35B-A3B-Q8_0.gguf" in names
+    assert "qwen4-35b-a3b-multilingual-fix.gguf" in names and files.get("mmproj")

@@ -368,6 +368,8 @@ class ServerManager:
         try:
             if p["backend"] == "vllm":
                 files = {"model": self.fetch(p["repo"], p["revision"], log=log, allow=p.get("allow"))}
+                if p.get("subdir"):  # the checkpoint is one folder of the repo
+                    files["model"] = Path(files["model"]) / p["subdir"]
                 if p.get("config_patch"):
                     self.patch_config(files["model"], p["config_patch"])
                 if p.get("lm_lora"):
@@ -377,7 +379,9 @@ class ServerManager:
                 if self.state["mtp"] and p.get("mtp") == "draft":
                     files["draft"] = self.fetch(*p["draft_hf"], log=log)
             else:
-                files = {"model": self.fetch(p["repo"], p["revision"], p["file"], log=log)}
+                # a split GGUF: every shard in the same folder, llama.cpp opens the first and finds the rest
+                shards = [p["file"]] if isinstance(p["file"], str) else list(p["file"])
+                files = {"model": [self.fetch(p["repo"], p["revision"], f, log=log) for f in shards][0]}
                 if p.get("mmproj"):
                     files["mmproj"] = self.fetch(p["mmproj"][0], p["mmproj"][2], p["mmproj"][1], log=log)
                 if p.get("lora"):

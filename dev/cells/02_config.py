@@ -77,6 +77,13 @@ _UNB_SAMPLING = {"temperature": 0.7, "top_p": 0.95, "top_k": 20, "min_p": 0.05,
                  "presence_penalty": 0.0, "frequency_penalty": 0.0, "repetition_penalty": 1.0}
 
 # Official Qwen4 GGUF side files: the vision projector (and an MTP head sidecar, for GGUFs without their own).
+# Qwen's own thinking defaults (generation_config.json), for uncensored builds whose cards give no RP sampling.
+_QWEN_SAMPLING = {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0,
+                  "presence_penalty": 0.0, "frequency_penalty": 0.0, "repetition_penalty": 1.0}
+# master-is-six RP-Uncensored: the repo's SillyTavern preset (its DRY sampler is left out: not an OpenAI field).
+_RPU_SAMPLING = {"temperature": 0.75, "top_p": 0.92, "top_k": 50, "min_p": 0.05,
+                 "presence_penalty": 0.15, "frequency_penalty": 0.0, "repetition_penalty": 1.05}
+
 _Q4_GGUF = ("ggml-org/Qwen4-35B-A3B-GGUF", "d41263c4956a3c8eaec6b6f3b7139b0f82fb7f2e")
 # LPFchan Multilingual-Fix v3.1: a rank-37 LoRA on the output head only (lm_head / output.weight), no training. It stops
 # Hanzi, English and cross-script tokens leaking into other languages (v3.0: English words in 18+ Latin-script languages,
@@ -92,7 +99,10 @@ _Q4_LPF = ("LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA", "qwen4-35b-a3b-multili
 # chat_template: a Jinja template file inside the vLLM repo, for --chat-template.
 # vLLM only: lm_lora = (repo, revision, folder) of a PEFT LoRA on lm_head, merged into the checkpoint at start;
 # spec_extra = keys added to --speculative-config.
-# llama.cpp only: lora = (repo, file, revision) of a GGUF LoRA; slots = parallel requests (default 1);
+# vLLM only: subdir = the folder of the repo that holds the checkpoint (allow then names files inside it).
+# llama.cpp only: file may be a tuple of the shards of a split GGUF (all downloaded, the first one loaded);
+# draft_gguf = (repo, file, revision) of a separate MTP drafter (mtp="draft");
+# lora = (repo, file, revision) of a GGUF LoRA; slots = parallel requests (default 1);
 # slot_ctx = KV each extra slot adds to the shared pool (default 262144);
 # spec_n = draft tokens per step (default 3 with a drafter, 2 with the model's own MTP heads).
 # max_ctx = native context; yarn_max = limit with YaRN; yarn_exp = YaRN without an official recipe.
@@ -125,6 +135,20 @@ PRESETS = {
         vllm_args=["--trust-remote-code", "--disable-flashinfer-autotune", "--attention-config.indexer_kv_dtype", "fp8"],
         max_ctx=1048576, yarn_max=1048576, yarn_exp=False, reasoning_parser="qwen4", tool_parser="qwen4",
         sampling=_UNB_SAMPLING, thinking=("off", "low", "high", "xhigh"), vision=True),
+    # AtomicChat Uncensored 1.8 (6M+ downloads, the most used uncensored Qwen4): the refusals edited out of the stock
+    # weights (card: 0 of 20 harmful prompts refused, none of 20 safe ones), kept in the repo's fp8/ folder as block-128
+    # FP8 with the same quantization config as Qwen's official FP8 (PLE converted, lm_head BF16) and the MTP layer.
+    # Its card says runtime validation is still pending. The edit leaves lm_head alone, so the LPF LoRA merges as on
+    # OBLITERATED. Sampling: Qwen's thinking defaults (the card's own preset, temp 0.35, is for long-context answers).
+    "Qwen4 35B-A3B AtomicChat Uncensored 1.8 FP8 + multilingual fix · vLLM": dict(
+        backend="vllm", family="qwen", repo="AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
+        revision="220263cd4e7087d6f95292b1facd6445b2326a07", subdir="fp8",
+        allow=("fp8/model-*.safetensors", "fp8/*.json", "fp8/*.py", "fp8/*.jinja", "fp8/tiktoken.model"),
+        lm_lora=(_Q4_LPF[0], _Q4_LPF[2], "peft"), size_gb=60.2, mtp="heads",
+        spec_extra={"index_share_for_mtp_iteration": True}, kv_dtype="nvfp4",
+        vllm_args=["--trust-remote-code", "--disable-flashinfer-autotune", "--attention-config.indexer_kv_dtype", "fp8"],
+        max_ctx=1048576, yarn_max=1048576, yarn_exp=False, reasoning_parser="qwen4", tool_parser="qwen4",
+        sampling=_QWEN_SAMPLING, thinking=("off", "low", "high", "xhigh"), vision=True),
     # Gryphe StyleTune: OpenUncensored's abliteration (2/100 refusals, MMLU 71.3%) with only lm_head retrained on
     # narrative data: 35% fewer cliches with thinking on, 58% with thinking off (card, 200 RP prompts). Everything else
     # is OpenUncensored's. mradermacher's static Q8_0 keeps the MTP layer (blk.40 nextn), which llama.cpp's qwen4exp
@@ -140,6 +164,36 @@ PRESETS = {
         # 1 draft token ran clean there, at 87% acceptance.
         spec_n=1, slots=4,
         max_ctx=1048576, yarn_max=1048576, yarn_exp=False, sampling=_ST_SAMPLING,
+        thinking=("off", "low", "high", "xhigh"), vision=True),
+    # dealignai UNCENSORED: abliterated stock Qwen4 with imatrix GGUFs made after the edit; #1 of 10 uncensored Q4 builds
+    # in one community test (@Yamada_Ryoooo, Dec 5: 73.6 vs 70.7 for the next). Q8_0 has the n-gram (engram) table
+    # inside, KL 0.0117 vs BF16; the MTP head is a separate drafter (mtp-Q8_0, 51.6% accepted on the card). 1 draft
+    # token for the same llama.cpp qwen4exp MTP crash as StyleTune. lm_head is the stock one, so the LPF LoRA fits.
+    "Qwen4 35B-A3B dealignai UNCENSORED Q8_0 + multilingual fix · llama.cpp": dict(
+        backend="llama", family="qwen", repo="dealignai/Qwen4-35B-A3B-UNCENSORED-GGUF",
+        revision="0f8c3565aecedec3d233f20a5bd5ffb1f7b4fa1a", file="Qwen4-35B-A3B-Q8_0.gguf", size_gb=61.4,
+        mmproj=("dealignai/Qwen4-35B-A3B-UNCENSORED-GGUF", "mmproj-Qwen4-35B-A3B-BF16.gguf",
+                "0f8c3565aecedec3d233f20a5bd5ffb1f7b4fa1a"), lora=_Q4_LPF,
+        mtp="draft", draft_gguf=("dealignai/Qwen4-35B-A3B-UNCENSORED-GGUF", "mtp-Qwen4-35B-A3B-Q8_0.gguf",
+                                 "0f8c3565aecedec3d233f20a5bd5ffb1f7b4fa1a"),
+        spec_n=1, slots=4,
+        max_ctx=1048576, yarn_max=1048576, yarn_exp=False, sampling=_QWEN_SAMPLING,
+        thinking=("off", "low", "high", "xhigh"), vision=True),
+    # master-is-six RP-Uncensored v4: an uncensored roleplay build. Its card claims EQ-Bench 82.86 and no slop, all
+    # measured by its maker; nobody else has checked. Q8_0 in 3 shards, a 4-bit MTP drafter, its own mmproj. A tuned
+    # model, so no LPF LoRA (made against stock lm_head). Sampling from the repo's SillyTavern preset.
+    "Qwen4 35B-A3B RP-Uncensored v4 Q8_0 · llama.cpp": dict(
+        backend="llama", family="qwen", repo="master-is-six/Qwen4-35B-A3B-RP-Uncensored-GGUF",
+        revision="c52a36304bc50b0012c9fd5b6bd028d21478e852",
+        file=("Qwen4-35B-A3B-RP-Uncensored-Q8_0-00001-of-00003.gguf", "Qwen4-35B-A3B-RP-Uncensored-Q8_0-00002-of-00003.gguf",
+              "Qwen4-35B-A3B-RP-Uncensored-Q8_0-00003-of-00003.gguf"), size_gb=61.2,
+        mmproj=("master-is-six/Qwen4-35B-A3B-RP-Uncensored-GGUF", "Qwen4-35B-A3B-RP-Uncensored-mmproj-F16.gguf",
+                "c52a36304bc50b0012c9fd5b6bd028d21478e852"),
+        mtp="draft", draft_gguf=("master-is-six/Qwen4-35B-A3B-RP-Uncensored-GGUF",
+                                 "mtp/draft-Qwen4-35B-A3B-RP-Uncensored-4bit.gguf",
+                                 "c52a36304bc50b0012c9fd5b6bd028d21478e852"),
+        spec_n=1, slots=4,
+        max_ctx=1048576, yarn_max=1048576, yarn_exp=False, sampling=_RPU_SAMPLING,
         thinking=("off", "low", "high", "xhigh"), vision=True),
 }
 
