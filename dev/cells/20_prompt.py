@@ -93,12 +93,21 @@ RECORD_CHECKER = ("- What characters newly learn, changes in feelings, and story
                   "mysteries) are " + RECORD_MARK + " from your narration: write what happens clearly in the narration, and do "
                   "not call knowledge_add, tell, relationship, thread_open, or thread_close yourself.")
 
-# The recording calls of every story turn, in the note at the end of the prompt (where the model reads it last): a model
-# that thinks long often writes the narration straight away and forgets them.
-TURN_TOOLS = ("Tools for this turn, called together in one round BEFORE the narration, with no lead-in text: world_advance "
-              "(always: the minutes this turn takes), status_update for every change to someone's location, stats, "
-              "injuries, items, mood, or plans, roll before an uncertain outcome, and memory_save for a new fact worth "
-              "keeping for later chapters. Then write the narration.")
+# Every tool of a story turn, in the note at the end of the prompt (where the model reads it last): a model that thinks
+# long often writes the narration straight away and forgets them. TURN_TOOLS_SELF only when the narrator records what
+# characters learn, feelings and threads itself (no checker after the turn).
+TURN_TOOLS = ("Tools for this turn. Look things up first when you need them: story_search, memory_search, history_search, "
+              "or card_read before making up something the story may already have (a name, a past event, what someone "
+              "said); fact_lookup, then wiki_search/wiki_read or web_search/visit for a real-world fact you are unsure of, "
+              "and fact_save for what you find. Then record, all together in one round BEFORE the narration, with no "
+              "lead-in text: world_advance (always: the minutes this turn takes); status_update for every change to "
+              "someone's location, stats, injuries, items, mood, or plans; roll before an uncertain outcome; world_event "
+              "for something that happens off-screen; canon_set when what is true in the story changes; memory_save for a "
+              "new fact worth keeping for later chapters, memory_update or memory_forget for one that is now wrong.{self} "
+              "Then write the narration.")
+TURN_TOOLS_SELF = (" Also knowledge_add or tell for what characters newly learn or tell each other, relationship when "
+                   "feelings change, thread_open for a new promise, appointment, debt, or mystery, and thread_close for "
+                   "one that is resolved.")
 
 OOC_NOTE = ("This player message is OOC (outside the story). Answer as the author, outside the story, briefly, without "
             "continuing the scene, without playing a character, and without the world-recording tools (world_advance, "
@@ -776,16 +785,18 @@ class Prompt:
                          "do not force it): " + THREADS.line(dormant).lstrip("- "))
         if c["settings"].get("note"):
             lines.append("Author's note: " + c["settings"]["note"])
+        checker = False  # the frozen prompt leaves knowledge, feelings and threads to the checker after the turn
         if (self.gm(c).get("state_check") or "ya") == "ya":
             system = self.system_text(chat_id) if system is None else system
             if RECORD_MARK in system or RECORD_MARK_OLD in system:  # this epoch's prompt already leaves them to the checker
+                checker = True
                 lines.append("What characters know, relationships, and story threads are recorded by the checker from your "
                              "narration; focus on the narration.")
             else:
                 lines.append("Character knowledge, story threads, and relationships you do not get to record are filled in by "
                              "the checker after the turn; focus on the narration.")
         if c["kind"] in ("rp", "group"):
-            lines.append(TURN_TOOLS)
+            lines.append(TURN_TOOLS.format(self="" if checker else TURN_TOOLS_SELF))
         lang_lines, lv = self.lang_lines(c, st)
         lines += lang_lines
         if lv:

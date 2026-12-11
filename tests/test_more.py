@@ -1333,3 +1333,6 @@ def test_state_check_saves_a_memory_the_model_forgot(engine, nb, fake, monkeypat
     assert rows, "the state check saved the memory"
     note = json.dumps(next(b for b in fake["log"] if "Aku duduk di meja" in json.dumps(b["messages"][-1]))["messages"][-1])
     assert "world_advance" in note and "memory_save" in note and "BEFORE the narration" in note
+    for name in ("status_update", "roll", "world_event", "canon_set", "memory_update", "story_search", "card_read",
+                 "fact_lookup", "web_search"):
+        assert name in note, name
