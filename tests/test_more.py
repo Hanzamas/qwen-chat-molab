@@ -1418,7 +1418,7 @@ def test_mistral5_runs_on_its_fork_with_mistral_formats(nb, monkeypatch):
     f = CFG.VLLM_FORKS["mistral5"]
     sh = SM.fork_install_cmd("mistral5")
     assert f["commit"] in sh and f"VLLM_PRECOMPILED_WHEEL_COMMIT={f['wheel_commit']}" in sh
-    assert sh.index("requirements/build/cuda.txt") < sh.index("-e .")  # torch before the package: setup.py imports it
+    assert sh.index("requirements/build/cuda.txt") < sh.index("-e '.")  # torch before the package: setup.py imports it
 
 
 def test_mistral5_start_installs_the_fork_before_the_download(nb, monkeypatch):
@@ -1447,10 +1447,10 @@ def test_a_failed_fork_install_shows_its_log_in_the_error(nb, monkeypatch, tmp_p
     with pytest.raises(RuntimeError) as e:
         SM.install_fork("mistral5", log=lambda *a: None)
     assert "No solution found" in str(e.value) and "fork-mistral5.log" in str(e.value)
-    assert not (tmp_path / "v" / f".install-ok-{CFG.VLLM_FORKS['mistral5']['commit'][:12]}").exists()
+    assert not list((tmp_path / "v").glob(".install-ok-*")) if (tmp_path / "v").exists() else True
     sh = SM.fork_install_cmd("mistral5")
     assert "tee " in sh and "command -v git" in sh
-    assert "cuda.txt numpy" in sh
+    assert "cuda.txt numpy" in sh and "-e '.[runai]'" in sh
     env = SM.fork_env({"PYTHONPATH": "/tmp/uv-venv/lib/python3.13/site-packages", "VIRTUAL_ENV": "/tmp/uv-venv",
                        "PATH": "/tmp/uv-venv/bin:/usr/local/bin:/usr/bin", "SOMETHING": "/tmp/uv-venv/lib",
                        "HF_TOKEN": "x", "CUDA_HOME": "/usr/local/cuda", "PYTHONUNBUFFERED": "1"})

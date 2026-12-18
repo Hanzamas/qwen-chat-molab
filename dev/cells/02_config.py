@@ -52,10 +52,11 @@ CFG.VLLM_BIN = CFG.VENV / "bin" / "vllm"
 # time such a preset starts. mistral5: Mistral 5 (NemoChonk) is not in vLLM main yet (PR #75326 open), so Mistral's
 # fork at a pinned commit (the one synthetic0x's Heretic evals ran on, RTX PRO 6000 included), with the precompiled
 # kernels of the main commit its README names (no CUDA build). Its requirements: torch 2.14.0 (CUDA 13),
-# mistral-common >= 2.0.0rc1.
+# mistral-common >= 2.0.0rc1, and its [runai] extra (the MTP drafter needs runai_model_streamer). The marker name
+# changes with what the install puts in, so a venv installed without [runai] is completed once.
 CFG.VLLM_FORKS = {
     "mistral5": {"repo": "https://github.com/mistral/Mistral5-NemoChonk-Preview.git",
-                 "commit": "16916ca8d880553d3fa46e40715654c1b6d2f2c3",
+                 "commit": "16916ca8d880553d3fa46e40715654c1b6d2f2c3", "extras": "runai",
                  "wheel_commit": "5443de9e975463966b139b7d0432f074b3f0cfc2",
                  "venv": Path.home() / "vllm-mistral5", "src": Path.home() / "vllm-mistral5-src"},
 }

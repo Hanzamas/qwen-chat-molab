@@ -325,13 +325,14 @@ class ServerManager:
                 f"git fetch -q origin {f['commit']} || true; git checkout -q {f['commit']}; "
                 f"uv pip install --python {py} -r requirements/build/cuda.txt numpy --torch-backend=cu132; "
                 f"VLLM_USE_PRECOMPILED=1 VLLM_PRECOMPILED_WHEEL_COMMIT={f['wheel_commit']} "
-                f"uv pip install --python {py} -e . --no-build-isolation --torch-backend=cu132; "
+                # [runai]: its MTP drafter loads through runai_model_streamer even on one GPU (molab: ModuleNotFound)
+                f"uv pip install --python {py} -e '.[runai]' --no-build-isolation --torch-backend=cu132; "
                 f"{f['venv']}/bin/vllm --version")
 
     def install_fork(self, name, log=None):
         """Install a preset's vLLM fork once (a marker per commit in its venv)."""
         f = CFG.VLLM_FORKS[name]
-        ok = f["venv"] / f".install-ok-{f['commit'][:12]}"
+        ok = f["venv"] / f".install-ok-{f['commit'][:12]}{'-' + f['extras'] if f.get('extras') else ''}"
         if ok.exists():
             return
         shown = [""]
