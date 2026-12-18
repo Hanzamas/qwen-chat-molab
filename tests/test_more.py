@@ -1,4 +1,5 @@
 import json
+import pytest
 import time
 
 from conftest import wait_idle
@@ -1433,3 +1434,20 @@ def test_mistral5_start_installs_the_fork_before_the_download(nb, monkeypatch):
     SM.start(M5U, 262144, mtp=True)
     assert order[0] == ("fork", "mistral5") and order[1][1] == "OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored"
     assert order[1][2] == ("consolidated*", "params.json", "tekken.json") and order[-1] == ("launch",)
+
+
+def test_a_failed_fork_install_shows_its_log_in_the_error(nb, monkeypatch, tmp_path):
+    SM, CFG, Sys = nb["SERVERS"], nb["CFG"], nb["Sys"]
+    monkeypatch.setitem(CFG.VLLM_FORKS, "mistral5", dict(CFG.VLLM_FORKS["mistral5"], venv=tmp_path / "v"))
+
+    def run(cmd, title, log=None, env=None, keep=30):
+        log(title, "Resolving...\nerror: No solution found when resolving dependencies", 1)
+        return 1
+    monkeypatch.setattr(Sys, "run_live", staticmethod(run))
+    with pytest.raises(RuntimeError) as e:
+        SM.install_fork("mistral5", log=lambda *a: None)
+    assert "No solution found" in str(e.value) and "fork-mistral5.log" in str(e.value)
+    assert not (tmp_path / "v" / f".install-ok-{CFG.VLLM_FORKS['mistral5']['commit'][:12]}").exists()
+    sh = SM.fork_install_cmd("mistral5")
+    assert "tee " in sh and "command -v git" in sh
+    assert sh.index("unset PYTHONPATH") < sh.index("uv venv") and "cuda.txt numpy" in sh

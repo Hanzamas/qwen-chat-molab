@@ -296,13 +296,17 @@ class ServerManager:
     def fork_install_cmd(name):
         """Shell command that installs a vLLM fork into its own venv: the source at the pinned commit, its build
         requirements (torch first: setup.py imports it), then the package with the precompiled kernels of
-        wheel_commit, so nothing is compiled."""
+        wheel_commit, so nothing is compiled. Everything it prints also goes to LOG_DIR/fork-<name>.log."""
         f = CFG.VLLM_FORKS[name]
         py = f"{f['venv']}/bin/python"
-        return (f"set -e; uv venv --python 3.12 --allow-existing {f['venv']}; "
+        # molab's kernel (Python 3.13 in /tmp/uv-venv) exports PYTHONPATH: setup.py in the 3.12 venv then imported
+        # its numpy and failed ("numpy._core._multiarray_umath"). Unset, and numpy installed in the venv itself.
+        return (f"set -e; exec > >(tee {CFG.LOG_DIR}/fork-{name}.log) 2>&1; unset PYTHONPATH PYTHONHOME VIRTUAL_ENV; "
+                "command -v git >/dev/null || (apt-get -qq update && apt-get -qq install -y git >/dev/null); "
+                f"uv venv --python 3.12 --allow-existing {f['venv']}; "
                 f"[ -d {f['src']}/.git ] || git clone -q {f['repo']} {f['src']}; cd {f['src']}; "
                 f"git fetch -q origin {f['commit']} || true; git checkout -q {f['commit']}; "
-                f"uv pip install --python {py} -r requirements/build/cuda.txt --torch-backend=cu132; "
+                f"uv pip install --python {py} -r requirements/build/cuda.txt numpy --torch-backend=cu132; "
                 f"VLLM_USE_PRECOMPILED=1 VLLM_PRECOMPILED_WHEEL_COMMIT={f['wheel_commit']} "
                 f"uv pip install --python {py} -e . --no-build-isolation --torch-backend=cu132; "
                 f"{f['venv']}/bin/vllm --version")
@@ -313,9 +317,15 @@ class ServerManager:
         ok = f["venv"] / f".install-ok-{f['commit'][:12]}"
         if ok.exists():
             return
-        code = Sys.run_live(self.fork_install_cmd(name), f"vLLM fork {name} ({f['commit'][:10]})", log)
+        shown = [""]
+
+        def keep(title, text, code):  # the Start cell's answer replaces its live output: keep the end for the error
+            shown[0] = text
+            (log or Sys.cell_log)(title, text, code)
+        code = Sys.run_live(self.fork_install_cmd(name), f"vLLM fork {name} ({f['commit'][:10]})", keep, keep=40)
         if code != 0:
-            raise RuntimeError(f"Installing the vLLM fork {name} failed. See the log above.")
+            raise RuntimeError(f"Installing the vLLM fork {name} failed (exit {code}). Whole log: "
+                               f"{CFG.LOG_DIR}/fork-{name}.log\n\nLast lines:\n```\n{shown[0][-6000:]}\n```")
         ok.touch()
 
     def llama_bin(self):
@@ -525,6 +535,9 @@ class ServerManager:
                    # /usr/local/cuda has none ("cccl/cuda/std/utility: No such file"), so vLLM uses its other FP8
                    # kernels (CUTLASS/Triton) instead.
                    "VLLM_USE_DEEP_GEMM": "0", "VLLM_MOE_USE_DEEP_GEMM": "0"}
+            if p.get("vllm_fork"):  # a fork's venv has its own Python: the kernel's PYTHONPATH would mix in its packages
+                for k in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV"):
+                    env.pop(k, None)
         else:
             cmd = self._llama_cmd(p, files, ctx, mtp)
             env = self._llama_env()
