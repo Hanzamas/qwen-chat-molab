@@ -1450,4 +1450,8 @@ def test_a_failed_fork_install_shows_its_log_in_the_error(nb, monkeypatch, tmp_p
     assert not (tmp_path / "v" / f".install-ok-{CFG.VLLM_FORKS['mistral5']['commit'][:12]}").exists()
     sh = SM.fork_install_cmd("mistral5")
     assert "tee " in sh and "command -v git" in sh
-    assert sh.index("unset PYTHONPATH") < sh.index("uv venv") and "cuda.txt numpy" in sh
+    assert "cuda.txt numpy" in sh
+    env = SM.fork_env({"PYTHONPATH": "/tmp/uv-venv/lib/python3.13/site-packages", "VIRTUAL_ENV": "/tmp/uv-venv",
+                       "PATH": "/tmp/uv-venv/bin:/usr/local/bin:/usr/bin", "SOMETHING": "/tmp/uv-venv/lib",
+                       "HF_TOKEN": "x", "CUDA_HOME": "/usr/local/cuda", "PYTHONUNBUFFERED": "1"})
+    assert env == {"HF_TOKEN": "x", "CUDA_HOME": "/usr/local/cuda", "PATH": "/usr/local/bin:/usr/bin"}

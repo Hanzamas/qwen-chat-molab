@@ -293,6 +293,23 @@ class ServerManager:
         return fork["venv"] / "bin" / "vllm" if fork else CFG.VLLM_BIN
 
     @staticmethod
+    def fork_env(base=None):
+        """The environment for a vLLM fork's own Python (3.12): the kernel's (molab: Python 3.13 in /tmp/uv-venv)
+        leaks its site-packages into it, and torch then imports the kernel's numpy ("numpy._core._multiarray_umath").
+        Unsetting PYTHONPATH was not enough; what works is what env -i gave: no PYTHON*/VIRTUAL_ENV/CONDA variables,
+        nothing that names the kernel's environment, and a PATH without it."""
+        base = dict(os.environ if base is None else base)
+        kernel = os.path.dirname(os.path.dirname(sys.executable))  # /tmp/uv-venv on molab
+
+        def leaks(v):
+            return "uv-venv" in v or (kernel not in ("", "/", "/usr", "/usr/local") and kernel in v)
+        out = {k: v for k, v in base.items()
+               if not k.startswith(("PYTHON", "CONDA", "UV_PROJECT")) and k not in ("VIRTUAL_ENV", "PATH") and not leaks(v)}
+        out["PATH"] = ":".join(d for d in (base.get("PATH") or "/usr/local/bin:/usr/bin:/bin").split(":")
+                               if d and not leaks(d)) or "/usr/local/bin:/usr/bin:/bin"
+        return out
+
+    @staticmethod
     def fork_install_cmd(name):
         """Shell command that installs a vLLM fork into its own venv: the source at the pinned commit, its build
         requirements (torch first: setup.py imports it), then the package with the precompiled kernels of
@@ -301,7 +318,7 @@ class ServerManager:
         py = f"{f['venv']}/bin/python"
         # molab's kernel (Python 3.13 in /tmp/uv-venv) exports PYTHONPATH: setup.py in the 3.12 venv then imported
         # its numpy and failed ("numpy._core._multiarray_umath"). Unset, and numpy installed in the venv itself.
-        return (f"set -e; exec > >(tee {CFG.LOG_DIR}/fork-{name}.log) 2>&1; unset PYTHONPATH PYTHONHOME VIRTUAL_ENV; "
+        return (f"set -e; exec > >(tee {CFG.LOG_DIR}/fork-{name}.log) 2>&1; "
                 "command -v git >/dev/null || (apt-get -qq update && apt-get -qq install -y git >/dev/null); "
                 f"uv venv --python 3.12 --allow-existing {f['venv']}; "
                 f"[ -d {f['src']}/.git ] || git clone -q {f['repo']} {f['src']}; cd {f['src']}; "
@@ -322,7 +339,8 @@ class ServerManager:
         def keep(title, text, code):  # the Start cell's answer replaces its live output: keep the end for the error
             shown[0] = text
             (log or Sys.cell_log)(title, text, code)
-        code = Sys.run_live(self.fork_install_cmd(name), f"vLLM fork {name} ({f['commit'][:10]})", keep, keep=40)
+        code = Sys.run_live(self.fork_install_cmd(name), f"vLLM fork {name} ({f['commit'][:10]})", keep,
+                            env=self.fork_env(), keep=40)
         if code != 0:
             raise RuntimeError(f"Installing the vLLM fork {name} failed (exit {code}). Whole log: "
                                f"{CFG.LOG_DIR}/fork-{name}.log\n\nLast lines:\n```\n{shown[0][-6000:]}\n```")
@@ -535,9 +553,8 @@ class ServerManager:
                    # /usr/local/cuda has none ("cccl/cuda/std/utility: No such file"), so vLLM uses its other FP8
                    # kernels (CUTLASS/Triton) instead.
                    "VLLM_USE_DEEP_GEMM": "0", "VLLM_MOE_USE_DEEP_GEMM": "0"}
-            if p.get("vllm_fork"):  # a fork's venv has its own Python: the kernel's PYTHONPATH would mix in its packages
-                for k in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV"):
-                    env.pop(k, None)
+            if p.get("vllm_fork"):  # a fork's venv has its own Python: nothing of the kernel's environment may leak in
+                env = self.fork_env(env)
         else:
             cmd = self._llama_cmd(p, files, ctx, mtp)
             env = self._llama_env()
