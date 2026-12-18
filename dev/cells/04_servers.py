@@ -322,7 +322,8 @@ class ServerManager:
                 "command -v git >/dev/null || (apt-get -qq update && apt-get -qq install -y git >/dev/null); "
                 f"uv venv --python 3.12 --allow-existing {f['venv']}; "
                 f"[ -d {f['src']}/.git ] || git clone -q {f['repo']} {f['src']}; cd {f['src']}; "
-                f"git fetch -q origin {f['commit']} || true; git checkout -q {f['commit']}; "
+                # fetched from the pinned repo itself: a source cloned earlier from another fork has it as origin
+                f"git fetch -q {f['repo']} {f['commit']}; git checkout -q {f['commit']}; "
                 f"uv pip install --python {py} -r requirements/build/cuda.txt numpy --torch-backend=cu132; "
                 f"VLLM_USE_PRECOMPILED=1 VLLM_PRECOMPILED_WHEEL_COMMIT={f['wheel_commit']} "
                 # [runai]: its MTP drafter loads through runai_model_streamer even on one GPU (molab: ModuleNotFound)
