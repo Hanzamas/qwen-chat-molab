@@ -1158,7 +1158,8 @@ class Engine(EngineView):
         kw = self.prompt.kwargs(c)
         if not kw.get("enable_thinking", True):
             return content
-        return content + {"low": 4000, "medium": 8000, "high": 16000, "xhigh": 32000}.get(kw.get("reasoning_effort"), 16000)
+        return content + {"low": 4000, "medium": 8000, "high": 16000, "xhigh": 32000, "max": 32000}.get(
+            kw.get("reasoning_effort"), 16000)
 
     MIN_REPLY = 1024  # the least room a reply gets next to the prompt; with less, the request is not sent
 

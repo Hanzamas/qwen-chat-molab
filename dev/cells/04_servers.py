@@ -286,6 +286,38 @@ class ServerManager:
     def installed(self):
         return any(ok.exists() for ok in CFG.VLLM_OKS) and bool(self.llama_bin())
 
+    @staticmethod
+    def vllm_bin(p=None):
+        """The vllm executable of a preset: its fork's venv (vllm_fork) or the nightly one."""
+        fork = CFG.VLLM_FORKS.get((p or {}).get("vllm_fork") or "")
+        return fork["venv"] / "bin" / "vllm" if fork else CFG.VLLM_BIN
+
+    @staticmethod
+    def fork_install_cmd(name):
+        """Shell command that installs a vLLM fork into its own venv: the source at the pinned commit, its build
+        requirements (torch first: setup.py imports it), then the package with the precompiled kernels of
+        wheel_commit, so nothing is compiled."""
+        f = CFG.VLLM_FORKS[name]
+        py = f"{f['venv']}/bin/python"
+        return (f"set -e; uv venv --python 3.12 --allow-existing {f['venv']}; "
+                f"[ -d {f['src']}/.git ] || git clone -q {f['repo']} {f['src']}; cd {f['src']}; "
+                f"git fetch -q origin {f['commit']} || true; git checkout -q {f['commit']}; "
+                f"uv pip install --python {py} -r requirements/build/cuda.txt --torch-backend=cu132; "
+                f"VLLM_USE_PRECOMPILED=1 VLLM_PRECOMPILED_WHEEL_COMMIT={f['wheel_commit']} "
+                f"uv pip install --python {py} -e . --no-build-isolation --torch-backend=cu132; "
+                f"{f['venv']}/bin/vllm --version")
+
+    def install_fork(self, name, log=None):
+        """Install a preset's vLLM fork once (a marker per commit in its venv)."""
+        f = CFG.VLLM_FORKS[name]
+        ok = f["venv"] / f".install-ok-{f['commit'][:12]}"
+        if ok.exists():
+            return
+        code = Sys.run_live(self.fork_install_cmd(name), f"vLLM fork {name} ({f['commit'][:10]})", log)
+        if code != 0:
+            raise RuntimeError(f"Installing the vLLM fork {name} failed. See the log above.")
+        ok.touch()
+
     def llama_bin(self):
         return next(iter(CFG.LLAMA_DIR.rglob("llama-server")), None) if CFG.LLAMA_DIR.exists() else None
 
@@ -367,6 +399,8 @@ class ServerManager:
             self._save()
         try:
             if p["backend"] == "vllm":
+                if p.get("vllm_fork"):
+                    self.install_fork(p["vllm_fork"], log=log)
                 files = {"model": self.fetch(p["repo"], p["revision"], log=log, allow=p.get("allow"))}
                 if p.get("subdir"):  # the checkpoint is one folder of the repo
                     files["model"] = Path(files["model"]) / p["subdir"]
@@ -406,7 +440,7 @@ class ServerManager:
     def _vllm_cmd(self, p, files, ctx, mtp, priority=True, parallel=None):
         yarn = ctx > p["max_ctx"]
         top = p["thinking"][-1]
-        cmd = [str(CFG.VLLM_BIN), "serve", str(files["model"]), "--served-model-name", CFG.SERVED_NAME,
+        cmd = [str(self.vllm_bin(p)), "serve", str(files["model"]), "--served-model-name", CFG.SERVED_NAME,
                "--host", "127.0.0.1", "--port", str(CFG.PORT), "--api-key", CFG.API_KEY,
                "--max-model-len", str(ctx),
                # One long conversation: all the memory for its KV cache.
@@ -420,7 +454,9 @@ class ServerManager:
                "--enable-prefix-caching", "--max-num-batched-tokens", "8192",
                "--reasoning-parser", p["reasoning_parser"], "--enable-auto-tool-choice",
                "--tool-call-parser", p["tool_parser"],
-               "--default-chat-template-kwargs", json.dumps(thinking_kwargs(p, top)),
+               # Mistral's tokenizer has no template kwargs: the effort goes with every request (LLM.think_fields)
+               *(["--default-chat-template-kwargs", json.dumps(thinking_kwargs(p, top))] if p["family"] != "mistral"
+                 else []),
                # BF16 KV scored best at native context; with YaRN, FP8 KV scored the same (MRCR v2, n=15).
                "--kv-cache-dtype", p.get("kv_dtype") or ("fp8" if yarn else "auto")]
         if p.get("quantization"):
@@ -483,7 +519,7 @@ class ServerManager:
             cmd = self._vllm_cmd(p, files, ctx, mtp, priority=self.state["priority"], parallel=self.state["parallel"])
             env = {**os.environ, "VLLM_ALLOW_LONG_MAX_MODEL_LEN": "1", "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
                    # FlashInfer JIT looks for ninja and nvcc on PATH; molab does not export the CUDA bin dir.
-                   "PATH": f"{CFG.VLLM_BIN.parent}:/usr/local/cuda/bin:{os.environ.get('PATH', '')}",
+                   "PATH": f"{self.vllm_bin(p).parent}:/usr/local/cuda/bin:{os.environ.get('PATH', '')}",
                    "CUDA_HOME": os.environ.get("CUDA_HOME", "/usr/local/cuda"),
                    # DeepGEMM (FP8 GEMMs) compiles its kernels at run time against the CUDA 13 CCCL headers; molab's
                    # /usr/local/cuda has none ("cccl/cuda/std/utility: No such file"), so vLLM uses its other FP8

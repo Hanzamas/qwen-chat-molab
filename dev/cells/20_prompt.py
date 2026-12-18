@@ -152,7 +152,8 @@ class Prompt:
         kw = kw or self.kwargs(c)
         if not kw.get("enable_thinking", True):
             return 0
-        return {"low": 4000, "medium": 8000, "high": 16000, "xhigh": 32000}.get(kw.get("reasoning_effort"), 16000)
+        return {"low": 4000, "medium": 8000, "high": 16000, "xhigh": 32000, "max": 32000}.get(kw.get("reasoning_effort"),
+                                                                                              16000)
 
     def sampling(self, c):
         return {**c["preset"]["sampling"], **(c["settings"].get("sampling") or {})}

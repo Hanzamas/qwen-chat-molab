@@ -25,6 +25,8 @@ backup otomatis tiap beberapa menit kalau ada perubahan), atau pakai tombol **Si
 | Qwen4 35B-A3B AtomicChat Uncensored 1.8 FP8 + multilingual fix | vLLM nightly | 1M native | uncensored paling banyak dipakai, folder `fp8/` repo-nya, MTP, LoRA LPF (belum dites di GPU; kartunya: validasi runtime belum) |
 | Qwen4 35B-A3B StyleTune Q8_0 + multilingual fix | llama.cpp | 1M native | MTP dari GGUF-nya sendiri, 4 slot, LoRA LPF v3.1 (`--lora`) |
 | Qwen4 35B-A3B dealignai UNCENSORED Q8_0 + multilingual fix | llama.cpp | 1M native | abliterasi, drafter MTP terpisah, 4 slot, LoRA LPF (belum dites di GPU) |
+| Mistral 5 Nano 95B-A7B Heretic MXFP4 | vLLM fork Mistral | 1M native | 95B MoE (6,7B aktif), uncensored (0/24 tolak di 8 bahasa), MTP 3 token, reasoning low/high/max; fork vLLM dipasang otomatis di venv sendiri saat pertama start (belum dites di GPU) |
+| Mistral 5 Nano 95B-A7B Uncensored (OpenUncensored) MXFP4 | vLLM fork Mistral | 1M native | sama, abliterasi OpenUncensored (2-3/100 tolak, MMLU 86,7% vs 88,3%) (belum dites di GPU) |
 | Qwen4 35B-A3B RP-Uncensored v4 Q8_0 | llama.cpp | 1M native | build RP master-is-six, 3 shard, drafter MTP 4-bit, tanpa LoRA LPF; klaim benchmark dari pembuatnya sendiri (belum dites di GPU) |
 
 Semua bobot dikunci ke revisi commit Hugging Face, llama.cpp ke tag rilis, paket Python ke versi tertentu.

@@ -173,10 +173,12 @@ UNB = "Qwen4 35B-A3B Unbound v1.2 FP8 · vLLM"
 ATOM = "Qwen4 35B-A3B AtomicChat Uncensored 1.8 FP8 + multilingual fix · vLLM"
 DEAL = "Qwen4 35B-A3B dealignai UNCENSORED Q8_0 + multilingual fix · llama.cpp"
 RPU = "Qwen4 35B-A3B RP-Uncensored v4 Q8_0 · llama.cpp"
+M5H = "Mistral 5 Nano 95B-A7B Heretic MXFP4 · vLLM (Mistral fork)"
+M5U = "Mistral 5 Nano 95B-A7B Uncensored (OpenUncensored) MXFP4 · vLLM (Mistral fork)"
 
 
 def test_only_the_qwen4_presets_are_left(nb):
-    assert list(nb["PRESETS"]) == [OBL, UNB, ATOM, RP, DEAL, RPU]
+    assert list(nb["PRESETS"]) == [OBL, UNB, ATOM, RP, DEAL, RPU, M5H, M5U]
 
 
 def test_unbound_runs_like_obliterated_without_the_lpf_lora(nb):
@@ -1378,3 +1380,56 @@ def test_dealignai_q8_uses_its_mtp_drafter_and_the_lpf_lora(nb, monkeypatch):
     names = [fn for _, fn, _ in fetched]
     assert names[0] == "Qwen4-35B-A3B-Q8_0.gguf" and "mtp-Qwen4-35B-A3B-Q8_0.gguf" in names
     assert "qwen4-35b-a3b-multilingual-fix.gguf" in names and files.get("mmproj")
+
+
+def test_mistral5_thinking_is_a_request_field_at_max(nb, monkeypatch):
+    tk, P = nb["thinking_kwargs"], nb["PRESETS"]
+    p = P[M5H]
+    assert tk(p, "xhigh") == {"reasoning_effort": "max"}  # the chat's top level is Qwen's name for it
+    assert tk(p, "max") == {"reasoning_effort": "max"} and tk(p, "off") == {"reasoning_effort": "low"}
+    assert tk(P[OBL], "max")["reasoning_effort"] == "xhigh"
+    llm = nb["LLM_CLIENT"]
+    monkeypatch.setattr(llm.servers, "preset", lambda: p)
+    assert llm.think_fields({"reasoning_effort": "max"}) == {"reasoning_effort": "max"}  # no chat_template_kwargs
+    assert llm.think_fields({"reasoning_effort": "max"}, tokenize=True) == {}
+    monkeypatch.setattr(llm.servers, "preset", lambda: P[OBL])
+    assert llm.think_fields({"reasoning_effort": "xhigh"}) == {"chat_template_kwargs": {"reasoning_effort": "xhigh"}}
+    c = {"preset": p, "settings": {"thinking": "xhigh"}}
+    assert nb["PROMPT"].think_budget(c) == 32000
+
+
+def test_mistral5_runs_on_its_fork_with_mistral_formats(nb, monkeypatch):
+    SM, P, CFG = nb["SERVERS"], nb["PRESETS"], nb["CFG"]
+    for name in (M5H, M5U):
+        p = P[name]
+        SM.state["embed"] = False
+        cmd = SM._vllm_cmd(p, {"model": "/m"}, 1048576, True)
+        arg = lambda k: cmd[cmd.index(k) + 1]
+        assert cmd[0].replace("\\", "/").endswith("vllm-mistral5/bin/vllm") and cmd[0] != str(CFG.VLLM_BIN)
+        assert "--default-chat-template-kwargs" not in cmd  # Mistral's tokenizer refuses template kwargs
+        assert arg("--tokenizer-mode") == "mistral" and arg("--config-format") == "mistral"
+        assert arg("--load-format") == "mistral" and arg("--reasoning-parser") == "mistral"
+        assert arg("--tool-call-parser") == "mistral" and arg("--kv-cache-dtype") == "auto"
+        assert json.loads(arg("--speculative-config")) == {"method": "mtp", "num_speculative_tokens": 3}
+        assert "--hf-overrides" not in cmd and arg("--max-model-len") == "1048576"
+        smp = p["sampling"]
+        assert (smp["temperature"], smp["top_p"], smp["min_p"]) == (1.0, 1.0, 0.005)
+    f = CFG.VLLM_FORKS["mistral5"]
+    sh = SM.fork_install_cmd("mistral5")
+    assert f["commit"] in sh and f"VLLM_PRECOMPILED_WHEEL_COMMIT={f['wheel_commit']}" in sh
+    assert sh.index("requirements/build/cuda.txt") < sh.index("-e .")  # torch before the package: setup.py imports it
+
+
+def test_mistral5_start_installs_the_fork_before_the_download(nb, monkeypatch):
+    SM = nb["SERVERS"]
+    order = []
+    monkeypatch.setattr(SM, "installed", lambda: True)
+    monkeypatch.setattr(SM, "install_fork", lambda name, log=None: order.append(("fork", name)))
+    monkeypatch.setattr(SM, "fetch", lambda repo, rev, fn=None, log=None, allow=None:
+                        order.append(("fetch", repo, allow)) or nb["Path"](f"/f/{repo}"))
+    monkeypatch.setattr(SM, "_launch", lambda p, files, ctx, mtp: order.append(("launch",)))
+    monkeypatch.setattr(SM, "_watch", lambda *a: None)
+    monkeypatch.setattr(SM, "stop", lambda keep_embed=False: None)
+    SM.start(M5U, 262144, mtp=True)
+    assert order[0] == ("fork", "mistral5") and order[1][1] == "OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored"
+    assert order[1][2] == ("consolidated*", "params.json", "tekken.json") and order[-1] == ("launch",)

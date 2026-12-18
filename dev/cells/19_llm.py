@@ -226,10 +226,18 @@ class LLM:
             return val
         return self._ctx_cache.get(key) or cur["ctx"] or 0
 
+    def think_fields(self, kwargs, tokenize=False):
+        """The thinking switches of a request body: chat_template_kwargs for Jinja templates; for Mistral's tokenizer
+        (family mistral), which refuses any chat_template_kwargs, the reasoning_effort field (not on /tokenize)."""
+        if ((self.servers.preset() or {}).get("family")) == "mistral":
+            effort = (kwargs or {}).get("reasoning_effort")
+            return {"reasoning_effort": effort} if effort and not tokenize else {}
+        return {"chat_template_kwargs": kwargs or {}}
+
     def tokenize(self, messages, tools=None, kwargs=None):
         cur = self.servers.current()
         body = {"model": CFG.SERVED_NAME, "messages": messages, "add_generation_prompt": True,
-                "chat_template_kwargs": kwargs or {}}
+                **self.think_fields(kwargs, tokenize=True)}
         if tools:
             body["tools"] = tools
         status, text = Sys.http("POST", cur["root_url"] + "/tokenize", body, self._hdr(), timeout=600)
@@ -270,7 +278,7 @@ class LLM:
     def _chat(self, messages, tools, kwargs, sampling, max_tokens, on_delta, stop, tool_choice, timeout):
         cur = self.servers.current()
         body = {"model": CFG.SERVED_NAME, "messages": messages, "stream": True, "stream_options": {"include_usage": True},
-                **(sampling or {}), "chat_template_kwargs": kwargs or {}}
+                **(sampling or {}), **self.think_fields(kwargs)}
         if max_tokens:
             body["max_tokens"] = int(max_tokens)
         if tools:

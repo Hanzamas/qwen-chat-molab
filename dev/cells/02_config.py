@@ -48,6 +48,17 @@ CFG = SimpleNamespace(
     USER_AGENT="qwen-chat-molab/2.0 (marimo notebook)",
 )
 CFG.VLLM_BIN = CFG.VENV / "bin" / "vllm"
+# vLLM builds a preset needs instead of the nightly (preset key vllm_fork), each in its own venv, installed the first
+# time such a preset starts. mistral5: Mistral 5 (NemoChonk) is not in vLLM main yet (PR #75326 open), so Mistral's
+# fork at a pinned commit (the one synthetic0x's Heretic evals ran on, RTX PRO 6000 included), with the precompiled
+# kernels of the main commit its README names (no CUDA build). Its requirements: torch 2.14.0 (CUDA 13),
+# mistral-common >= 2.0.0rc1.
+CFG.VLLM_FORKS = {
+    "mistral5": {"repo": "https://github.com/mistral/Mistral5-NemoChonk-Preview.git",
+                 "commit": "16916ca8d880553d3fa46e40715654c1b6d2f2c3",
+                 "wheel_commit": "5443de9e975463966b139b7d0432f074b3f0cfc2",
+                 "venv": Path.home() / "vllm-mistral5", "src": Path.home() / "vllm-mistral5-src"},
+}
 CFG.VLLM_OK = CFG.VENV / f".install-ok-{CFG.VLLM_VERSION}"
 # a venv installed earlier with the other version still counts (installed() looks for any of these)
 CFG.VLLM_OKS = [CFG.VENV / f".install-ok-{v}" for v in CFG.VLLM_VERSIONS.values()]
@@ -84,6 +95,10 @@ _QWEN_SAMPLING = {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0,
 _RPU_SAMPLING = {"temperature": 0.75, "top_p": 0.92, "top_k": 50, "min_p": 0.05,
                  "presence_penalty": 0.15, "frequency_penalty": 0.0, "repetition_penalty": 1.05}
 
+# Mistral 5 Nano card: temperature 1.0, top_p 1.0, min_p 0.005, reasoning effort named in every request.
+_M5_SAMPLING = {"temperature": 1.0, "top_p": 1.0, "top_k": 0, "min_p": 0.005,
+                "presence_penalty": 0.0, "frequency_penalty": 0.0, "repetition_penalty": 1.0}
+
 _Q4_GGUF = ("ggml-org/Qwen4-35B-A3B-GGUF", "d41263c4956a3c8eaec6b6f3b7139b0f82fb7f2e")
 # LPFchan Multilingual-Fix v3.1: a rank-37 LoRA on the output head only (lm_head / output.weight), no training. It stops
 # Hanzi, English and cross-script tokens leaking into other languages (v3.0: English words in 18+ Latin-script languages,
@@ -92,7 +107,9 @@ _Q4_GGUF = ("ggml-org/Qwen4-35B-A3B-GGUF", "d41263c4956a3c8eaec6b6f3b7139b0f82fb
 _Q4_LPF = ("LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA", "qwen4-35b-a3b-multilingual-fix.gguf",
            "1ae19f23ff965c646e8b751315ee23dc52221f7a")
 
-# family decides the chat template switches: "qwen" reads reasoning_effort, "gemma" reads enable_thinking.
+# family decides the chat template switches: "qwen" reads reasoning_effort, "gemma" reads enable_thinking; "mistral"
+# (Mistral's own tokenizer, no Jinja template) takes reasoning_effort as a request field and refuses any
+# chat_template_kwargs (vLLM #75417), so LLM sends no kwargs for it.
 # mtp: "heads" = MTP layers inside the GGUF/checkpoint, "draft" = separate drafter, None = off.
 # allow: file patterns to download from a vLLM repo (default: the whole repo).
 # config_patch: keys merged into the downloaded config.json (the original kept as config.orig.json).
@@ -195,6 +212,30 @@ PRESETS = {
         spec_n=1, slots=4,
         max_ctx=1048576, yarn_max=1048576, yarn_exp=False, sampling=_RPU_SAMPLING,
         thinking=("off", "low", "high", "xhigh"), vision=True),
+    # Mistral 5 Nano Preview (NemoChonk-Nano-95B-A7B, Dec 16): 95.2B MoE, 6.7B active, 1M context, image input, MXFP4
+    # experts and a 3-token MTP drafter in the checkpoint (63 GB, one GPU). Indonesian is among its languages.
+    # Artificial Analysis Intelligence Index 35.7 vs 24.7 for Qwen4 35B-A3B (Mistral's card). Runs only on Mistral's
+    # vLLM fork (vllm_fork) with Mistral's checkpoint format. Reasoning effort low, high or max; it cannot be turned off.
+    # synthetic0x Heretic: refusals removed (0/24 held-out prompts in 8 languages, 0 script leaks in multilingual
+    # prose), MMLU-Pro unchanged (78.0% vs 76.8% low, 79.8% vs 80.4% high); checked on the fork on an RTX PRO 6000
+    # with MTP (43% of drafts accepted). Same files and precision as Mistral's.
+    "Mistral 5 Nano 95B-A7B Heretic MXFP4 · vLLM (Mistral fork)": dict(
+        backend="vllm", family="mistral", repo="synthetic0x/NemoChonk-Nano-95B-A7B-Heretic",
+        revision="10de1c683c072e9aa50965cd629faad8e1e76a1c", vllm_fork="mistral5",
+        allow=("consolidated*", "params.json", "tekken.json"), size_gb=63.3, mtp="heads",
+        vllm_args=["--tokenizer-mode", "mistral", "--config-format", "mistral", "--load-format", "mistral"],
+        max_ctx=1048576, yarn_max=1048576, yarn_exp=False, reasoning_parser="mistral", tool_parser="mistral",
+        sampling=_M5_SAMPLING, thinking=("low", "high", "max"), vision=True),
+    # OpenUncensored: refusals 98 -> 3 of 100 (effort low) and 99 -> 2 (high), graded by two judges of different
+    # families; MMLU 88.3% -> 86.7% (not significant, p = 0.36), KL 0.031 on harmless prompts. 72 dense tensors edited,
+    # every expert, the vision encoder and the MTP drafter byte-identical to Mistral's.
+    "Mistral 5 Nano 95B-A7B Uncensored (OpenUncensored) MXFP4 · vLLM (Mistral fork)": dict(
+        backend="vllm", family="mistral", repo="OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored",
+        revision="ebe02149e9b716be26b00563031bbeed35c69ba2", vllm_fork="mistral5",
+        allow=("consolidated*", "params.json", "tekken.json"), size_gb=63.3, mtp="heads",
+        vllm_args=["--tokenizer-mode", "mistral", "--config-format", "mistral", "--load-format", "mistral"],
+        max_ctx=1048576, yarn_max=1048576, yarn_exp=False, reasoning_parser="mistral", tool_parser="mistral",
+        sampling=_M5_SAMPLING, thinking=("low", "high", "max"), vision=True),
 }
 
 _EMB_PREFIX = "Instruct: Given a roleplay or chat query, retrieve relevant memories, lore and facts\nQuery: "
@@ -241,6 +282,9 @@ def quant_of(preset):
 def thinking_kwargs(preset, level):
     """chat_template_kwargs for a thinking level. Unknown keys are ignored by the other family's template."""
     levels = preset["thinking"]
+    # the top level has two names: Qwen4's xhigh, Mistral 5's max
+    if level in ("xhigh", "max") and level not in levels:
+        level = next((x for x in ("xhigh", "max") if x in levels), level)
     if level not in levels:
         # off stays off where possible; a named level becomes "on" for on/off models, "high" for Qwen levels
         if level == "off":
@@ -251,6 +295,8 @@ def thinking_kwargs(preset, level):
             level = "high" if "high" in levels else next((x for x in reversed(levels) if x != "off"), levels[-1])
     if preset["family"] == "gemma":
         return {"enable_thinking": level != "off", "preserve_thinking": True}
+    if preset["family"] == "mistral":
+        return {"reasoning_effort": level}  # a request field for Mistral's tokenizer (LLM.think_fields)
     if level == "off":
         # reasoning_effort named too: vLLM merges the server's default kwargs under the request's, and Qwen4's
         # encoder refuses enable_thinking=False next to a default effort ("conflict thinking settings").
