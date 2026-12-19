@@ -311,29 +311,52 @@ class ServerManager:
 
     @staticmethod
     def fork_install_cmd(name):
-        """Shell command that installs a vLLM fork into its own venv: the source at the pinned commit, its build
-        requirements (torch first: setup.py imports it), then the package with the precompiled kernels of
-        wheel_commit, so nothing is compiled. Everything it prints also goes to LOG_DIR/fork-<name>.log."""
+        """Shell command that builds a vLLM fork's venv on a fresh machine: the pinned vLLM nightly wheel (reinstalled
+        each time, so its files are clean before the patches), the recipe's patches applied to its site-packages with
+        patch -p1 --fuzz=0, and the b12x kernels of the FlashInfer fork, patched, copied over the installed ones.
+        Runs in fork_env() (the kernel's Python 3.13 must not leak in). Its output also goes to LOG_DIR/fork-<name>.log."""
         f = CFG.VLLM_FORKS[name]
         py = f"{f['venv']}/bin/python"
-        # It runs in fork_env() (the kernel's Python 3.13 must not leak in), with numpy in the venv itself, and every
-        # step works on a fresh machine: each new molab session installs the fork again.
-        return (f"set -e; exec > >(tee {CFG.LOG_DIR}/fork-{name}.log) 2>&1; {CFG.UV_NET}"
-                "command -v git >/dev/null || (apt-get -qq update && apt-get -qq install -y git >/dev/null); "
-                f"uv venv --python 3.12 --allow-existing {f['venv']}; "
-                f"[ -d {f['src']}/.git ] || git clone -q {f['repo']} {f['src']}; cd {f['src']}; "
-                # fetched from the pinned repo itself: a source cloned earlier from another fork has it as origin
-                f"git fetch -q {f['repo']} {f['commit']}; git checkout -q {f['commit']}; "
-                f"uv pip install --python {py} -r requirements/build/cuda.txt numpy --torch-backend=cu132; "
-                f"VLLM_USE_PRECOMPILED=1 VLLM_PRECOMPILED_WHEEL_COMMIT={f['wheel_commit']} "
-                # [runai]: its MTP drafter loads through runai_model_streamer even on one GPU (molab: ModuleNotFound)
-                f"uv pip install --python {py} -e '.[runai]' --no-build-isolation --torch-backend=cu132; "
-                f"{f['venv']}/bin/vllm --version")
+        repo, rev, vllm_patches, fi_patches = f["patches"]
+        fi_repo, fi_commit = f["flashinfer"]
+        base = f"https://huggingface.co/{repo}/resolve/{rev}"
+        get = "curl -fsSL --retry 5 --retry-all-errors --retry-delay 3"
+        steps = [
+            f"set -e; exec > >(tee {CFG.LOG_DIR}/fork-{name}.log) 2>&1; {CFG.UV_NET}",
+            "for T in git patch curl; do command -v $T >/dev/null || NEED=1; done; "
+            "[ -z \"$NEED\" ] || (apt-get -qq update && apt-get -qq install -y git patch curl >/dev/null)",
+            f"uv venv --python 3.12 --allow-existing {f['venv']}",
+            f"uv pip install --python {py} 'vllm=={f['vllm']}' {f.get('extra', '')} --reinstall-package vllm "
+            f"--extra-index-url https://wheels.vllm.ai/{f['commit']} --torch-backend=cu132",
+            f"S=$({py} -c 'import sysconfig; print(sysconfig.get_paths()[\"purelib\"])'); W=$(mktemp -d)",
+            *[f"{get} -o $W/{p}.patch {base}/patches/{p}.patch" for p in vllm_patches],
+            *[f"{get} -o $W/{p}.diff {base}/patches-b12x/{p}.diff" for p in fi_patches],
+            f'cd "$S"; for P in $W/*.patch; do echo "patch $(basename $P)"; patch -p1 --fuzz=0 --no-backup-if-mismatch < $P; done',
+            f"mkdir $W/fi; {get} https://github.com/{fi_repo}/archive/{fi_commit}.tar.gz | tar -xz -C $W/fi "
+            "--strip-components=1 --wildcards '*/flashinfer/experimental/b12x/*' '*/tests/experimental/b12x/*' "
+            "'*/_flashinfer_device_constants.py' '*/_flashinfer_filelock.py'",
+            'cd $W/fi; for P in $W/*.diff; do echo "patch $(basename $P)"; patch -p1 --fuzz=0 --no-backup-if-mismatch < $P; done',
+            'rm -rf "$S/flashinfer/experimental/b12x" "$S/b12x"; mkdir -p "$S/flashinfer/experimental"; '
+            'cp -r flashinfer/experimental/b12x "$S/flashinfer/experimental/b12x"; '
+            'cp -r flashinfer/experimental/b12x/_compat/b12x "$S/b12x"; rm -rf "$S/flashinfer/experimental/b12x/_compat"; '
+            'cp _flashinfer_*.py "$S/"; cd /; rm -rf $W',
+            # Humming compiles kernels at run time (NVRTC) against the CUDA it finds first, molab's /usr/local/cuda,
+            # which has no CCCL headers ("cannot open source file cuda/std/cstdint"). The pip CUDA 13 in the venv has
+            # them: a CUDA root made of links to it, with a version that sorts first, goes in as CUDA_PATH (_launch).
+            f"NV=$({py} -c 'import nvidia, os; print(os.path.join(list(nvidia.__path__)[0], \"cu13\"))'); "
+            f"C={f['venv']}/cuda; rm -rf $C; mkdir -p $C; "
+            "for D in include bin lib; do [ -e $NV/$D ] && ln -s $NV/$D $C/$D; done; "
+            "echo '{\"cuda\": {\"version\": \"13.99\"}}' > $C/version.json; "
+            "ls $C/include/cccl/cuda/std/cstdint $C/include/cuda/std/cstdint 2>/dev/null | head -1 | grep -q . "
+            "|| (echo 'no CCCL headers in the pip CUDA 13' && false)",
+            f"{f['venv']}/bin/vllm --version",
+        ]
+        return "; ".join(x.rstrip("; ") for x in steps)
 
     def install_fork(self, name, log=None):
         """Install a preset's vLLM fork once (a marker per commit in its venv)."""
         f = CFG.VLLM_FORKS[name]
-        ok = f["venv"] / f".install-ok-{f['commit'][:12]}{'-' + f['extras'] if f.get('extras') else ''}"
+        ok = f["venv"] / f".install-ok-{f['commit'][:12]}-{f['patches'][1][:8]}"
         if ok.exists():
             return
         shown = [""]
@@ -557,6 +580,9 @@ class ServerManager:
                    "VLLM_USE_DEEP_GEMM": "0", "VLLM_MOE_USE_DEEP_GEMM": "0"}
             if p.get("vllm_fork"):  # a fork's venv has its own Python: nothing of the kernel's environment may leak in
                 env = self.fork_env(env)
+            if p.get("vllm_fork"):  # Humming's run-time compiler takes the pip CUDA with CCCL (fork_install_cmd)
+                env["CUDA_PATH"] = str(CFG.VLLM_FORKS[p["vllm_fork"]]["venv"] / "cuda")
+            env.update(p.get("env") or {})  # a preset's own switches (VLLM_ML5_GDP for Mistral 5)
         else:
             cmd = self._llama_cmd(p, files, ctx, mtp)
             env = self._llama_env()

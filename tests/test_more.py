@@ -174,8 +174,8 @@ UNB = "Qwen4 35B-A3B Unbound v1.2 FP8 · vLLM"
 ATOM = "Qwen4 35B-A3B AtomicChat Uncensored 1.8 FP8 + multilingual fix · vLLM"
 DEAL = "Qwen4 35B-A3B dealignai UNCENSORED Q8_0 + multilingual fix · llama.cpp"
 RPU = "Qwen4 35B-A3B RP-Uncensored v4 Q8_0 · llama.cpp"
-M5H = "Mistral 5 Nano 95B-A7B Heretic MXFP4 · vLLM (Mistral fork)"
-M5U = "Mistral 5 Nano 95B-A7B Uncensored (OpenUncensored) MXFP4 · vLLM (Mistral fork)"
+M5H = "Mistral 5 Nano 95B-A7B Heretic MXFP4 · vLLM (RTX PRO recipe)"
+M5U = "Mistral 5 Nano 95B-A7B Uncensored (OpenUncensored) MXFP4 · vLLM (RTX PRO recipe)"
 
 
 def test_only_the_qwen4_presets_are_left(nb):
@@ -1346,6 +1346,7 @@ def test_state_check_saves_a_memory_the_model_forgot(engine, nb, fake, monkeypat
 
 def _start_files(nb, monkeypatch, name):
     SM = nb["SERVERS"]
+    monkeypatch.setattr(SM, "state", dict(SM.state))
     fetched, launched = [], []
     monkeypatch.setattr(SM, "installed", lambda: True)
     monkeypatch.setattr(SM, "fetch", lambda repo, rev, fn=None, log=None, allow=None:
@@ -1406,23 +1407,35 @@ def test_mistral5_runs_on_its_fork_with_mistral_formats(nb, monkeypatch):
         SM.state["embed"] = False
         cmd = SM._vllm_cmd(p, {"model": "/m"}, 1048576, True)
         arg = lambda k: cmd[cmd.index(k) + 1]
-        assert cmd[0].replace("\\", "/").endswith("vllm-mistral5/bin/vllm") and cmd[0] != str(CFG.VLLM_BIN)
+        assert cmd[0].replace("\\", "/").endswith("vllm-nemochonk/bin/vllm") and cmd[0] != str(CFG.VLLM_BIN)
         assert "--default-chat-template-kwargs" not in cmd  # Mistral's tokenizer refuses template kwargs
         assert arg("--tokenizer-mode") == "mistral" and arg("--config-format") == "mistral"
         assert arg("--load-format") == "mistral" and arg("--reasoning-parser") == "mistral"
         assert arg("--tool-call-parser") == "mistral" and arg("--kv-cache-dtype") == "auto"
-        assert json.loads(arg("--speculative-config")) == {"method": "mtp", "num_speculative_tokens": 3}
+        # the RTX PRO recipe: 2 drafts through an NVFP4 copy of the output layer, b12x experts, prefill graphs to 8K
+        assert json.loads(arg("--speculative-config")) == {"method": "mtp", "num_speculative_tokens": 2,
+                                                           "draft_lm_head_quantization": "nvfp4"}
+        assert arg("--moe-backend") == "b12x"
+        assert json.loads(arg("--compilation-config")) == {"max_prefill_cudagraph_capture_tokens": 8192}
+        assert p["env"] == {"VLLM_ML5_GDP": "mxfp8"}
         assert "--hf-overrides" not in cmd and arg("--max-model-len") == "1048576"
         smp = p["sampling"]
         assert (smp["temperature"], smp["top_p"], smp["min_p"]) == (1.0, 1.0, 0.005)
-    f = CFG.VLLM_FORKS["mistral5"]
-    sh = SM.fork_install_cmd("mistral5")
-    assert f["commit"] in sh and f"VLLM_PRECOMPILED_WHEEL_COMMIT={f['wheel_commit']}" in sh
-    assert sh.index("requirements/build/cuda.txt") < sh.index("-e '.")  # torch before the package: setup.py imports it
+    f = CFG.VLLM_FORKS["nemochonk"]
+    sh = SM.fork_install_cmd("nemochonk")
+    assert f"'vllm=={f['vllm']}'" in sh and f"wheels.vllm.ai/{f['commit']}" in sh and "--reinstall-package vllm" in sh
+    repo, rev, vp, fp = f["patches"]
+    for p_ in vp:  # every patch fetched at the pinned revision, then applied in order with no fuzz
+        assert f"huggingface.co/{repo}/resolve/{rev}/patches/{p_}.patch" in sh
+    assert all(f"/patches-b12x/{p_}.diff" in sh for p_ in fp) and sh.count("patch -p1 --fuzz=0") == 2
+    assert f"github.com/{f['flashinfer'][0]}/archive/{f['flashinfer'][1]}.tar.gz" in sh
+    assert sh.index("uv pip install") < sh.index("patch -p1") < sh.index('cp -r flashinfer/experimental/b12x')
+    assert "runai-model-streamer" in sh
 
 
 def test_mistral5_start_installs_the_fork_before_the_download(nb, monkeypatch):
     SM = nb["SERVERS"]
+    monkeypatch.setattr(SM, "state", dict(SM.state))  # start() names its preset there: not for the tests after this one
     order = []
     monkeypatch.setattr(SM, "installed", lambda: True)
     monkeypatch.setattr(SM, "install_fork", lambda name, log=None: order.append(("fork", name)))
@@ -1432,27 +1445,48 @@ def test_mistral5_start_installs_the_fork_before_the_download(nb, monkeypatch):
     monkeypatch.setattr(SM, "_watch", lambda *a: None)
     monkeypatch.setattr(SM, "stop", lambda keep_embed=False: None)
     SM.start(M5U, 262144, mtp=True)
-    assert order[0] == ("fork", "mistral5") and order[1][1] == "OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored"
+    assert order[0] == ("fork", "nemochonk") and order[1][1] == "OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored"
     assert order[1][2] == ("consolidated*", "params.json", "tekken.json") and order[-1] == ("launch",)
 
 
 def test_a_failed_fork_install_shows_its_log_in_the_error(nb, monkeypatch, tmp_path):
     SM, CFG, Sys = nb["SERVERS"], nb["CFG"], nb["Sys"]
-    monkeypatch.setitem(CFG.VLLM_FORKS, "mistral5", dict(CFG.VLLM_FORKS["mistral5"], venv=tmp_path / "v"))
+    monkeypatch.setitem(CFG.VLLM_FORKS, "nemochonk", dict(CFG.VLLM_FORKS["nemochonk"], venv=tmp_path / "v"))
 
     def run(cmd, title, log=None, env=None, keep=30):
         log(title, "Resolving...\nerror: No solution found when resolving dependencies", 1)
         return 1
     monkeypatch.setattr(Sys, "run_live", staticmethod(run))
     with pytest.raises(RuntimeError) as e:
-        SM.install_fork("mistral5", log=lambda *a: None)
-    assert "No solution found" in str(e.value) and "fork-mistral5.log" in str(e.value)
+        SM.install_fork("nemochonk", log=lambda *a: None)
+    assert "No solution found" in str(e.value) and "fork-nemochonk.log" in str(e.value)
     assert not list((tmp_path / "v").glob(".install-ok-*")) if (tmp_path / "v").exists() else True
-    sh = SM.fork_install_cmd("mistral5")
-    assert "tee " in sh and "command -v git" in sh
-    assert "cuda.txt numpy" in sh and "-e '.[runai]'" in sh
+    sh = SM.fork_install_cmd("nemochonk")
+    assert "tee " in sh and "command -v $T" in sh and "install -y git patch curl" in sh
     assert sh.index("UV_HTTP_TIMEOUT=600") < sh.index("uv venv") and "UV_HTTP_RETRIES=10" in sh
     env = SM.fork_env({"PYTHONPATH": "/tmp/uv-venv/lib/python3.13/site-packages", "VIRTUAL_ENV": "/tmp/uv-venv",
                        "PATH": "/tmp/uv-venv/bin:/usr/local/bin:/usr/bin", "SOMETHING": "/tmp/uv-venv/lib",
                        "HF_TOKEN": "x", "CUDA_HOME": "/usr/local/cuda", "PYTHONUNBUFFERED": "1"})
     assert env == {"HF_TOKEN": "x", "CUDA_HOME": "/usr/local/cuda", "PATH": "/usr/local/bin:/usr/bin"}
+
+
+def test_a_preset_env_reaches_the_vllm_server(nb, monkeypatch, tmp_path):
+    SM, CFG, P = nb["SERVERS"], nb["CFG"], nb["PRESETS"]
+    seen = {}
+
+    class _P:
+        pid = 1
+
+        def poll(self):
+            return None
+    monkeypatch.setattr(CFG, "LOG_DIR", tmp_path)
+    monkeypatch.setattr(SM, "logf", {k: tmp_path / f"{k}.log" for k in ("vllm", "llama", "embed", "rerank")})
+    monkeypatch.setattr(SM, "pid", {k: tmp_path / f"{k}.pid" for k in ("vllm", "llama", "embed", "rerank")})
+    monkeypatch.setattr(SM, "_save", lambda: None)
+    monkeypatch.setattr(nb["subprocess"], "Popen", lambda cmd, **kw: seen.update(kw.get("env") or {}) or _P())
+    monkeypatch.setattr(SM, "state", dict(SM.state, embed=False))
+    SM._launch(P[M5U], {"model": "/m"}, 262144, True)
+    assert seen.get("VLLM_ML5_GDP") == "mxfp8" and "PYTHONPATH" not in seen
+    assert seen["CUDA_PATH"].replace("\\", "/").endswith("vllm-nemochonk/cuda")
+    sh = SM.fork_install_cmd("nemochonk")
+    assert '"13.99"' in sh and "cuda/std/cstdint" in sh and sh.index("ln -s $NV/$D") < sh.index("vllm --version")
