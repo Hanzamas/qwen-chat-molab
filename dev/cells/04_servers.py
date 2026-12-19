@@ -340,15 +340,22 @@ class ServerManager:
             'cp -r flashinfer/experimental/b12x "$S/flashinfer/experimental/b12x"; '
             'cp -r flashinfer/experimental/b12x/_compat/b12x "$S/b12x"; rm -rf "$S/flashinfer/experimental/b12x/_compat"; '
             'cp _flashinfer_*.py "$S/"; cd /; rm -rf $W',
-            # Humming compiles kernels at run time (NVRTC) against the CUDA it finds first, molab's /usr/local/cuda,
-            # which has no CCCL headers ("cannot open source file cuda/std/cstdint"). The pip CUDA 13 in the venv has
-            # them: a CUDA root made of links to it, with a version that sorts first, goes in as CUDA_PATH (_launch).
+            # The fork's server compiles kernels at run time against a CUDA of its own: molab's /usr/local/cuda has no
+            # CCCL headers (Humming: "cannot open source file cuda/std/cstdint"), and the kernel's CUDA_HOME (the pip
+            # CUDA of its Python 3.13) pairs an nvcc with headers of another version (FlashInfer: "CUDA compiler and
+            # CUDA toolkit headers are incompatible"). The venv's pip CUDA 13 comes as one set with torch: a CUDA root
+            # made of links to it (version.json sorts it first for Humming) is CUDA_HOME, CUDA_PATH and PATH (_launch),
+            # checked here for an nvcc that matches its headers.
             f"NV=$({py} -c 'import nvidia, os; print(os.path.join(list(nvidia.__path__)[0], \"cu13\"))'); "
             f"C={f['venv']}/cuda; rm -rf $C; mkdir -p $C; "
             "for D in include bin lib; do [ -e $NV/$D ] && ln -s $NV/$D $C/$D; done; "
             "echo '{\"cuda\": {\"version\": \"13.99\"}}' > $C/version.json; "
             "ls $C/include/cccl/cuda/std/cstdint $C/include/cuda/std/cstdint 2>/dev/null | head -1 | grep -q . "
             "|| (echo 'no CCCL headers in the pip CUDA 13' && false)",
+            "NVV=$($C/bin/nvcc --version | grep -o 'release [0-9]*\\.[0-9]*' | cut -d' ' -f2); "
+            "RT=$(grep -o 'define CUDART_VERSION [0-9]*' $C/include/cuda_runtime_api.h | awk '{print $3}'); "
+            'echo "nvcc $NVV, CUDA headers $RT"; [ "$NVV" = "$((RT / 1000)).$(((RT % 1000) / 10))" ] '
+            "|| (echo 'nvcc and the CUDA headers of the pip CUDA 13 differ' && false)",
             f"{f['venv']}/bin/vllm --version",
         ]
         return "; ".join(x.rstrip("; ") for x in steps)
@@ -580,8 +587,9 @@ class ServerManager:
                    "VLLM_USE_DEEP_GEMM": "0", "VLLM_MOE_USE_DEEP_GEMM": "0"}
             if p.get("vllm_fork"):  # a fork's venv has its own Python: nothing of the kernel's environment may leak in
                 env = self.fork_env(env)
-            if p.get("vllm_fork"):  # Humming's run-time compiler takes the pip CUDA with CCCL (fork_install_cmd)
-                env["CUDA_PATH"] = str(CFG.VLLM_FORKS[p["vllm_fork"]]["venv"] / "cuda")
+            if p.get("vllm_fork"):  # run-time compilers take the venv's own CUDA (fork_install_cmd says why)
+                root = str(CFG.VLLM_FORKS[p["vllm_fork"]]["venv"] / "cuda")
+                env.update(CUDA_HOME=root, CUDA_PATH=root, PATH=f"{root}/bin:{env.get('PATH', '')}")
             env.update(p.get("env") or {})  # a preset's own switches (VLLM_ML5_GDP for Mistral 5)
         else:
             cmd = self._llama_cmd(p, files, ctx, mtp)

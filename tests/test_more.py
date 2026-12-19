@@ -1487,6 +1487,9 @@ def test_a_preset_env_reaches_the_vllm_server(nb, monkeypatch, tmp_path):
     monkeypatch.setattr(SM, "state", dict(SM.state, embed=False))
     SM._launch(P[M5U], {"model": "/m"}, 262144, True)
     assert seen.get("VLLM_ML5_GDP") == "mxfp8" and "PYTHONPATH" not in seen
-    assert seen["CUDA_PATH"].replace("\\", "/").endswith("vllm-nemochonk/cuda")
+    root = seen["CUDA_PATH"]
+    assert root.replace("\\", "/").endswith("vllm-nemochonk/cuda") and seen["CUDA_HOME"] == root
+    assert seen["PATH"].startswith(root + "/bin:")
     sh = SM.fork_install_cmd("nemochonk")
     assert '"13.99"' in sh and "cuda/std/cstdint" in sh and sh.index("ln -s $NV/$D") < sh.index("vllm --version")
+    assert "CUDART_VERSION" in sh and "$C/bin/nvcc --version" in sh
