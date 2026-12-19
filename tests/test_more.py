@@ -1451,6 +1451,7 @@ def test_a_failed_fork_install_shows_its_log_in_the_error(nb, monkeypatch, tmp_p
     sh = SM.fork_install_cmd("mistral5")
     assert "tee " in sh and "command -v git" in sh
     assert "cuda.txt numpy" in sh and "-e '.[runai]'" in sh
+    assert sh.index("UV_HTTP_TIMEOUT=600") < sh.index("uv venv") and "UV_HTTP_RETRIES=10" in sh
     env = SM.fork_env({"PYTHONPATH": "/tmp/uv-venv/lib/python3.13/site-packages", "VIRTUAL_ENV": "/tmp/uv-venv",
                        "PATH": "/tmp/uv-venv/bin:/usr/local/bin:/usr/bin", "SOMETHING": "/tmp/uv-venv/lib",
                        "HF_TOKEN": "x", "CUDA_HOME": "/usr/local/cuda", "PYTHONUNBUFFERED": "1"})

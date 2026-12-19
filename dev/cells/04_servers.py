@@ -261,7 +261,7 @@ class ServerManager:
                    f"'vllm=={CFG.VLLM_VERSION}' --extra-index-url https://wheels.vllm.ai/{CFG.VLLM_COMMIT} "
                    "--torch-backend=cu132")
             code = Sys.run_live(
-                f"set -e; uv venv --allow-existing {CFG.VENV}; uv pip install --python {CFG.VENV}/bin/python {pkg}; "
+                f"set -e; {CFG.UV_NET}uv venv --allow-existing {CFG.VENV}; uv pip install --python {CFG.VENV}/bin/python {pkg}; "
                 f"{CFG.VLLM_BIN} download-kernels || echo 'download-kernels skipped'",
                 f"vLLM {CFG.VLLM_VERSION}", log)
             if code != 0:
@@ -316,9 +316,9 @@ class ServerManager:
         wheel_commit, so nothing is compiled. Everything it prints also goes to LOG_DIR/fork-<name>.log."""
         f = CFG.VLLM_FORKS[name]
         py = f"{f['venv']}/bin/python"
-        # molab's kernel (Python 3.13 in /tmp/uv-venv) exports PYTHONPATH: setup.py in the 3.12 venv then imported
-        # its numpy and failed ("numpy._core._multiarray_umath"). Unset, and numpy installed in the venv itself.
-        return (f"set -e; exec > >(tee {CFG.LOG_DIR}/fork-{name}.log) 2>&1; "
+        # It runs in fork_env() (the kernel's Python 3.13 must not leak in), with numpy in the venv itself, and every
+        # step works on a fresh machine: each new molab session installs the fork again.
+        return (f"set -e; exec > >(tee {CFG.LOG_DIR}/fork-{name}.log) 2>&1; {CFG.UV_NET}"
                 "command -v git >/dev/null || (apt-get -qq update && apt-get -qq install -y git >/dev/null); "
                 f"uv venv --python 3.12 --allow-existing {f['venv']}; "
                 f"[ -d {f['src']}/.git ] || git clone -q {f['repo']} {f['src']}; cd {f['src']}; "

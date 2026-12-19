@@ -48,6 +48,9 @@ CFG = SimpleNamespace(
     USER_AGENT="qwen-chat-molab/2.0 (marimo notebook)",
 )
 CFG.VLLM_BIN = CFG.VENV / "bin" / "vllm"
+# uv waits 30 s per request and tries 3 times by default; torch's CUDA wheels come from pypi.nvidia.com, which timed out
+# from molab ("nvidia-cuda-nvrtc ... operation timed out"). Exported before every uv install.
+CFG.UV_NET = "export UV_HTTP_TIMEOUT=600 UV_HTTP_RETRIES=10; "
 # vLLM builds a preset needs instead of the nightly (preset key vllm_fork), each in its own venv, installed the first
 # time such a preset starts. mistral5: Mistral 5 (NemoChonk) is not in vLLM main yet (PR #75326 open), so Mistral's
 # fork with its PR #7 (head 961a335 on 16916ca): the fork alone sends SM120 (RTX PRO 6000) to SM100-only CuTe-DSL
