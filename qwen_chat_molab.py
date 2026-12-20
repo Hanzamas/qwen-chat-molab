@@ -15,7 +15,7 @@
 
 import marimo
 
-__generated_with = "0.26.1"
+__generated_with = "0.26.0"
 app = marimo.App(
     width="full",
     app_title="Qwen Chat RP",
@@ -55,8 +55,8 @@ def _(mo):
     from pathlib import Path as _Path
 
     # Most of the notebook's code: core/qcm_core.json in the repo, at this commit, with this sha256 (line ends as LF).
-    _COMMIT = '129365740dc5815e0ee7c8e1b6f2da76c8acfe91'
-    _SHA256 = 'b52f1a05776ea31fedda59367251d1f378543b1bcd941ef0b53f74095018b4db'
+    _COMMIT = '929f7d61e4e25521ef7be398586b2d4a31a57e00'
+    _SHA256 = 'a80da840d8008af633a7bd5cc7c4f11b541f18813c32cdcc17d19239388c4b9a'
     _URL = f"https://raw.githubusercontent.com/Hanzamas/qwen-chat-molab/{_COMMIT}/core/qcm_core.json"
     # With no pinned commit (or the pinned file gone), the branch heads are tried too: the sha256 still decides.
     _URLS = ([_URL] if _COMMIT else []) + [f"https://raw.githubusercontent.com/Hanzamas/qwen-chat-molab/{_b}/core/qcm_core.json"
