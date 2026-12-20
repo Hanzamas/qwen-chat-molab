@@ -312,58 +312,94 @@ class ServerManager:
     @staticmethod
     def fork_install_cmd(name):
         """Shell command that builds a vLLM fork's venv on a fresh machine: the pinned vLLM nightly wheel (reinstalled
-        each time, so its files are clean before the patches), the recipe's patches applied to its site-packages with
-        patch -p1 --fuzz=0, and the b12x kernels of the FlashInfer fork, patched, copied over the installed ones.
-        Runs in fork_env() (the kernel's Python 3.13 must not leak in). Its output also goes to LOG_DIR/fork-<name>.log."""
+        each time, so its files are clean before any patches), then, if the fork has them, its patches applied to the
+        site-packages with patch -p1 --fuzz=0 and the b12x kernels of a FlashInfer fork, patched, copied over the
+        installed ones. Runs in fork_env() (the kernel's Python 3.13 must not leak in). Its output also goes to
+        LOG_DIR/fork-<name>.log."""
         f = CFG.VLLM_FORKS[name]
         py = f"{f['venv']}/bin/python"
-        repo, rev, vllm_patches, fi_patches = f["patches"]
-        fi_repo, fi_commit = f["flashinfer"]
-        base = f"https://huggingface.co/{repo}/resolve/{rev}"
         get = "curl -fsSL --retry 5 --retry-all-errors --retry-delay 3"
-        steps = [
-            f"set -e; exec > >(tee {CFG.LOG_DIR}/fork-{name}.log) 2>&1; {CFG.UV_NET}",
-            "for T in git patch curl; do command -v $T >/dev/null || NEED=1; done; "
-            "[ -z \"$NEED\" ] || (apt-get -qq update && apt-get -qq install -y git patch curl >/dev/null)",
+        steps = [f"set -e; exec > >(tee {CFG.LOG_DIR}/fork-{name}.log) 2>&1; {CFG.UV_NET}"]
+        if f.get("patches"):
+            steps.append("for T in git patch curl; do command -v $T >/dev/null || NEED=1; done; "
+                         "[ -z \"$NEED\" ] || (apt-get -qq update && apt-get -qq install -y git patch curl >/dev/null)")
+        steps += [
             f"uv venv --python 3.12 --allow-existing {f['venv']}",
             f"uv pip install --python {py} 'vllm=={f['vllm']}' {f.get('extra', '')} --reinstall-package vllm "
             f"--extra-index-url https://wheels.vllm.ai/{f['commit']} --torch-backend=cu132",
-            f"S=$({py} -c 'import sysconfig; print(sysconfig.get_paths()[\"purelib\"])'); W=$(mktemp -d)",
-            *[f"{get} -o $W/{p}.patch {base}/patches/{p}.patch" for p in vllm_patches],
-            *[f"{get} -o $W/{p}.diff {base}/patches-b12x/{p}.diff" for p in fi_patches],
-            f'cd "$S"; for P in $W/*.patch; do echo "patch $(basename $P)"; patch -p1 --fuzz=0 --no-backup-if-mismatch < $P; done',
-            f"mkdir $W/fi; {get} https://github.com/{fi_repo}/archive/{fi_commit}.tar.gz | tar -xz -C $W/fi "
-            "--strip-components=1 --wildcards '*/flashinfer/experimental/b12x/*' '*/tests/experimental/b12x/*' "
-            "'*/_flashinfer_device_constants.py' '*/_flashinfer_filelock.py'",
-            'cd $W/fi; for P in $W/*.diff; do echo "patch $(basename $P)"; patch -p1 --fuzz=0 --no-backup-if-mismatch < $P; done',
-            'rm -rf "$S/flashinfer/experimental/b12x" "$S/b12x"; mkdir -p "$S/flashinfer/experimental"; '
-            'cp -r flashinfer/experimental/b12x "$S/flashinfer/experimental/b12x"; '
-            'cp -r flashinfer/experimental/b12x/_compat/b12x "$S/b12x"; rm -rf "$S/flashinfer/experimental/b12x/_compat"; '
-            'cp _flashinfer_*.py "$S/"; cd /; rm -rf $W',
+        ]
+        if f.get("patches"):
+            repo, rev, vllm_patches, fi_patches = f["patches"]
+            base = f"https://huggingface.co/{repo}/resolve/{rev}"
+            steps += [
+                f"S=$({py} -c 'import sysconfig; print(sysconfig.get_paths()[\"purelib\"])'); W=$(mktemp -d)",
+                *[f"{get} -o $W/{p}.patch {base}/patches/{p}.patch" for p in vllm_patches],
+                *[f"{get} -o $W/{p}.diff {base}/patches-b12x/{p}.diff" for p in fi_patches],
+                f'cd "$S"; for P in $W/*.patch; do echo "patch $(basename $P)"; patch -p1 --fuzz=0 --no-backup-if-mismatch < $P; done',
+            ]
+            if f.get("flashinfer"):
+                fi_repo, fi_commit = f["flashinfer"]
+                steps += [
+                    f"mkdir $W/fi; {get} https://github.com/{fi_repo}/archive/{fi_commit}.tar.gz | tar -xz -C $W/fi "
+                    "--strip-components=1 --wildcards '*/flashinfer/experimental/b12x/*' '*/tests/experimental/b12x/*' "
+                    "'*/_flashinfer_device_constants.py' '*/_flashinfer_filelock.py'",
+                    'cd $W/fi; for P in $W/*.diff; do echo "patch $(basename $P)"; patch -p1 --fuzz=0 --no-backup-if-mismatch < $P; done',
+                    'rm -rf "$S/flashinfer/experimental/b12x" "$S/b12x"; mkdir -p "$S/flashinfer/experimental"; '
+                    'cp -r flashinfer/experimental/b12x "$S/flashinfer/experimental/b12x"; '
+                    'cp -r flashinfer/experimental/b12x/_compat/b12x "$S/b12x"; rm -rf "$S/flashinfer/experimental/b12x/_compat"; '
+                    'cp _flashinfer_*.py "$S/"',
+                ]
+            steps.append("cd /; rm -rf $W")
+        steps += [
             # The fork's server compiles kernels at run time against a CUDA of its own: molab's /usr/local/cuda has no
             # CCCL headers (Humming: "cannot open source file cuda/std/cstdint"), and the kernel's CUDA_HOME (the pip
             # CUDA of its Python 3.13) pairs an nvcc with headers of another version (FlashInfer: "CUDA compiler and
             # CUDA toolkit headers are incompatible"). The venv's pip CUDA 13 comes as one set with torch: a CUDA root
-            # made of links to it (version.json sorts it first for Humming) is CUDA_HOME, CUDA_PATH and PATH (_launch),
-            # checked here for an nvcc that matches its headers.
+            # made of links to it is CUDA_HOME, CUDA_PATH and PATH (_launch). Humming takes, among the CUDAs of
+            # torch's major version that have cuda_runtime.h, the one with the highest minor version (version.json),
+            # and adds its include/cccl. Checked here: the headers it needs, and an nvcc that matches them.
             f"NV=$({py} -c 'import nvidia, os; print(os.path.join(list(nvidia.__path__)[0], \"cu13\"))'); "
             f"C={f['venv']}/cuda; rm -rf $C; mkdir -p $C; "
             "for D in include bin lib; do [ -e $NV/$D ] && ln -s $NV/$D $C/$D; done; "
             "echo '{\"cuda\": {\"version\": \"13.99\"}}' > $C/version.json; "
             "ls $C/include/cccl/cuda/std/cstdint $C/include/cuda/std/cstdint 2>/dev/null | head -1 | grep -q . "
             "|| (echo 'no CCCL headers in the pip CUDA 13' && false)",
+            "H=$C/include/cuda_runtime_api.h; [ -f $C/include/cuda_runtime.h ] && [ -f $H ] "
+            "|| (echo \"no cuda_runtime.h or cuda_runtime_api.h in $C/include\" && false)",
+            # awk, not grep: the header pads the number with more than one space ("#define CUDART_VERSION  13020")
             "NVV=$($C/bin/nvcc --version | grep -o 'release [0-9]*\\.[0-9]*' | cut -d' ' -f2); "
-            "RT=$(grep -o 'define CUDART_VERSION [0-9]*' $C/include/cuda_runtime_api.h | awk '{print $3}'); "
-            'echo "nvcc $NVV, CUDA headers $RT"; [ "$NVV" = "$((RT / 1000)).$(((RT % 1000) / 10))" ] '
+            "RT=$(awk '$1 == \"#define\" && $2 == \"CUDART_VERSION\" {print $3; exit}' $H); "
+            'echo "nvcc $NVV, CUDA headers $RT"; [ -n "$RT" ] && [ "$NVV" = "$((RT / 1000)).$(((RT % 1000) / 10))" ] '
             "|| (echo 'nvcc and the CUDA headers of the pip CUDA 13 differ' && false)",
             f"{f['venv']}/bin/vllm --version",
         ]
         return "; ".join(x.rstrip("; ") for x in steps)
 
+    @staticmethod
+    def gpu():
+        """(driver major version, compute capability major) of the first GPU; (0, 0) when nvidia-smi gives neither."""
+        out = subprocess.run("nvidia-smi --query-gpu=driver_version,compute_cap --format=csv,noheader", shell=True,
+                             capture_output=True, text=True).stdout.strip().splitlines()
+        try:
+            driver, cap = (x.strip() for x in out[0].split(","))
+            return int(driver.split(".")[0]), int(cap.split(".")[0])
+        except (IndexError, ValueError):
+            return 0, 0
+
+    def fork_args(self, p):
+        """Server flags a preset's fork adds on this GPU: old_driver_args on an sm_12x GPU whose driver is older than
+        the fork's min_driver (vLLM's Mistral 5 recipe: Marlin's MoE kernels are sm_80 PTX, which R580 cannot load
+        there; Humming compiles its own with NVRTC instead)."""
+        f = CFG.VLLM_FORKS.get(p.get("vllm_fork") or "") or {}
+        if not f.get("min_driver"):
+            return []
+        driver, cap = self.gpu()
+        return list(f.get("old_driver_args") or []) if cap == 12 and 0 < driver < f["min_driver"] else []
+
     def install_fork(self, name, log=None):
         """Install a preset's vLLM fork once (a marker per commit in its venv)."""
         f = CFG.VLLM_FORKS[name]
-        ok = f["venv"] / f".install-ok-{f['commit'][:12]}-{f['patches'][1][:8]}"
+        ok = f["venv"] / f".install-ok-{f['commit'][:12]}-{(f.get('patches') or ('', 'none'))[1][:8]}"
         if ok.exists():
             return
         shown = [""]
@@ -524,6 +560,7 @@ class ServerManager:
         if p.get("chat_template"):
             cmd += ["--chat-template", str(Path(files["model"]) / p["chat_template"])]
         cmd += list(p.get("vllm_args") or [])
+        cmd += self.fork_args(p)
         if yarn and p["family"] == "qwen":
             # YaRN override from the Qwen3.8 model card: factor 4.0 for 1M, 2.0 for ~524K.
             rope = {"mrope_interleaved": True, "mrope_section": [11, 11, 10], "rope_type": "yarn",
@@ -590,7 +627,7 @@ class ServerManager:
             if p.get("vllm_fork"):  # run-time compilers take the venv's own CUDA (fork_install_cmd says why)
                 root = str(CFG.VLLM_FORKS[p["vllm_fork"]]["venv"] / "cuda")
                 env.update(CUDA_HOME=root, CUDA_PATH=root, PATH=f"{root}/bin:{env.get('PATH', '')}")
-            env.update(p.get("env") or {})  # a preset's own switches (VLLM_ML5_GDP for Mistral 5)
+            env.update(p.get("env") or {})  # a preset's own environment switches
         else:
             cmd = self._llama_cmd(p, files, ctx, mtp)
             env = self._llama_env()

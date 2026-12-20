@@ -52,26 +52,20 @@ CFG.VLLM_BIN = CFG.VENV / "bin" / "vllm"
 # from molab ("nvidia-cuda-nvrtc ... operation timed out"). Exported before every uv install.
 CFG.UV_NET = "export UV_HTTP_TIMEOUT=600 UV_HTTP_RETRIES=10; "
 # vLLM builds a preset needs instead of the nightly (preset key vllm_fork), each in its own venv, installed the first
-# time such a preset starts (every new molab session). nemochonk: willyb23's recipe for Mistral 5 Nano on an RTX PRO
-# 6000 (sm_120), its Dockerfile done without Docker: the vLLM nightly wheel of its base image (124544149, Dec 17),
-# its 11 Python patches (vLLM PRs 75326 Mistral 5, 75384 b12x MXFP8 linears, 75378 NVFP4 draft head, 63161, and sm_12x
-# fixes: sparse MQA on major 12, no NVLink all-reduce, b12x experts with the clamped ReLU2, MXFP8 linear attention),
-# and the b12x kernels of local-inference-lab/flashinfer @ cb71676c with its PRs 591-593. Nothing is compiled. Its
-# card: 208-210 tok/s for one request on a Workstation RTX PRO 6000 at 400 W (108 without), GSM8K 97.1%, MMLU-Pro
-# 85.0%, tools, JSON schema, images, 262K window. runai_model_streamer too: the Mistral 5 loader asked for it.
+# time such a preset starts (every new molab session). mistral5: the upstream vLLM nightly at a6768a2 (Dec 19), the
+# first main commit with Mistral 5 (PR 75326) and its recipe for RTX Blackwell (PR 75682: sm_120 runs the stock CUDA
+# 13.2 wheel with no code changes; MXFP8 linears on FlashInfer CUTLASS, MXFP4 experts on Marlin). Nothing is patched.
+# Marlin's MoE kernels come as sm_80 PTX only, which a driver older than R595 cannot load on sm_120
+# ("the provided PTX was compiled with an unsupported toolchain"). With an older driver on an sm_12x GPU the server
+# gets old_driver_args instead: Humming's experts, compiled here with NVRTC (faster than Marlin on sm_12x in PR 75326's
+# GB10 test: same decode, +22% at 16 requests, +67% prefill at 32K).
+# Optional keys: patches = (HF repo, revision, vLLM patches, FlashInfer diffs) applied after the wheel, flashinfer =
+# (GitHub repo, commit) whose b12x kernels replace the installed ones, extra = more pip requirements.
 CFG.VLLM_FORKS = {
-    "nemochonk": {
-        "vllm": "0.36.0rc1.dev217+g124544149", "commit": "124544149d2b97548cbac09ded95dbe51da9255f",
-        "patches": ("willyb23/NemoChonk-Nano-95B-RTX-PRO-6000-vLLM", "652190ad1ef9afb59e1decf97ac4f25d0a64de5f",
-                    ("0001-vllm-pr75326-nemochonk", "0002-sm12x-sparse-mqa", "0004-vllm-pr75384-b12x-mxfp8-linears",
-                     "0005-vllm-pr75378-quantized-draft-head", "0006-b12x-experts-clamped-relu2",
-                     "0007-no-nvlink-path-on-sm12x", "0008-trunk-mxfp8-at-load", "0009-ll-bf16-gemm-on-sm12x",
-                     "0010-gdp-mxfp8-option", "0012-mistral-effort-aliases",
-                     "0014-vllm-pr63161-parser-drop-info-once"),
-                    ("flashinfer-fork-pr591", "flashinfer-fork-pr592", "flashinfer-fork-pr593")),
-        "flashinfer": ("local-inference-lab/flashinfer", "cb71676c433358f8b91d6ca1a12a052e9c7a73c1"),
-        "extra": "'runai-model-streamer[s3,gcs,azure]>=0.17.1'",
-        "venv": Path.home() / "vllm-nemochonk"},
+    "mistral5": {
+        "vllm": "0.36.0rc1.dev420+ga6768a2ac", "commit": "a6768a2ac6de2f22e2f4e48140feda967ecb6cac",
+        "min_driver": 595, "old_driver_args": ["--moe-backend", "humming"],
+        "venv": Path.home() / "vllm-mistral5"},
 }
 CFG.VLLM_OK = CFG.VENV / f".install-ok-{CFG.VLLM_VERSION}"
 # a venv installed earlier with the other version still counts (installed() looks for any of these)
@@ -112,11 +106,11 @@ _RPU_SAMPLING = {"temperature": 0.75, "top_p": 0.92, "top_k": 50, "min_p": 0.05,
 # Mistral 5 Nano card: temperature 1.0, top_p 1.0, min_p 0.005, reasoning effort named in every request.
 _M5_SAMPLING = {"temperature": 1.0, "top_p": 1.0, "top_k": 0, "min_p": 0.005,
                 "presence_penalty": 0.0, "frequency_penalty": 0.0, "repetition_penalty": 1.0}
-# willyb23's RTX PRO 6000 recipe (see CFG.VLLM_FORKS["nemochonk"]): its server flags and environment.
-_M5_ARGS = ["--tokenizer-mode", "mistral", "--config-format", "mistral", "--load-format", "mistral",
-            "--moe-backend", "b12x", "--compilation-config", '{"max_prefill_cudagraph_capture_tokens":8192}']
-_M5_SPEC = {"num_speculative_tokens": 2, "draft_lm_head_quantization": "nvfp4"}
-_M5_ENV = {"VLLM_ML5_GDP": "mxfp8"}
+# vLLM's Mistral 5 Nano recipe (CFG.VLLM_FORKS["mistral5"]): Mistral's own config and tokenizer, weights from the
+# consolidated files. The recipe's other flags come from _vllm_cmd: MTP with 3 drafts, the Mistral reasoning and tool
+# parsers, and --max-num-seqs CFG.PARALLEL (4 unless QCHAT_PARALLEL says otherwise; the recipe caps it at 32, which a
+# 1M KV cache needs on a 96 GB card).
+_M5_ARGS = ["--tokenizer-mode", "mistral", "--config-format", "mistral", "--load-format", "mistral"]
 
 _Q4_GGUF = ("ggml-org/Qwen4-35B-A3B-GGUF", "d41263c4956a3c8eaec6b6f3b7139b0f82fb7f2e")
 # LPFchan Multilingual-Fix v3.1: a rank-37 LoRA on the output head only (lm_head / output.weight), no training. It stops
@@ -234,27 +228,25 @@ PRESETS = {
     # Mistral 5 Nano Preview (NemoChonk-Nano-95B-A7B, Dec 16): 95.2B MoE, 6.7B active, 1M context, image input, MXFP4
     # experts and an MTP drafter in the checkpoint (63 GB, one GPU). Indonesian is among its languages. Artificial
     # Analysis Intelligence Index 35.7 vs 24.7 for Qwen4 35B-A3B (Mistral's card). Reasoning effort low, high or max;
-    # it cannot be turned off. Served the way willyb23's RTX PRO 6000 recipe does (vllm_fork nemochonk): b12x MoE
-    # experts (4-bit weights, 8-bit activations, as Mistral serves them), 2 MTP drafts through an NVFP4 copy of the
-    # output layer (the full layer still checks every token), prompts up to 8,192 new tokens on CUDA graphs, and the
-    # linear-attention projections in MXFP8 (VLLM_ML5_GDP; the recipe checked its accuracy, GSM8K 97.1%).
+    # it cannot be turned off. Served by the upstream vLLM nightly the way its recipe does on one RTX PRO 6000
+    # (vllm_fork mistral5): MXFP4 experts, MXFP8 linears, 3 MTP drafts.
     # synthetic0x Heretic: refusals removed (0/24 held-out prompts in 8 languages, 0 script leaks in multilingual
     # prose), MMLU-Pro unchanged (78.0% vs 76.8% low, 79.8% vs 80.4% high). Same files and precision as Mistral's.
-    "Mistral 5 Nano 95B-A7B Heretic MXFP4 · vLLM (RTX PRO recipe)": dict(
+    "Mistral 5 Nano 95B-A7B Heretic MXFP4 · vLLM": dict(
         backend="vllm", family="mistral", repo="synthetic0x/NemoChonk-Nano-95B-A7B-Heretic",
-        revision="10de1c683c072e9aa50965cd629faad8e1e76a1c", vllm_fork="nemochonk",
+        revision="10de1c683c072e9aa50965cd629faad8e1e76a1c", vllm_fork="mistral5",
         allow=("consolidated*", "params.json", "tekken.json"), size_gb=63.3, mtp="heads",
-        spec_extra=_M5_SPEC, env=_M5_ENV, vllm_args=_M5_ARGS,
+        vllm_args=_M5_ARGS,
         max_ctx=1048576, yarn_max=1048576, yarn_exp=False, reasoning_parser="mistral", tool_parser="mistral",
         sampling=_M5_SAMPLING, thinking=("low", "high", "max"), vision=True),
     # OpenUncensored: refusals 98 -> 3 of 100 (effort low) and 99 -> 2 (high), graded by two judges of different
     # families; MMLU 88.3% -> 86.7% (not significant, p = 0.36), KL 0.031 on harmless prompts. 72 dense tensors edited,
     # every expert, the vision encoder and the MTP drafter byte-identical to Mistral's.
-    "Mistral 5 Nano 95B-A7B Uncensored (OpenUncensored) MXFP4 · vLLM (RTX PRO recipe)": dict(
+    "Mistral 5 Nano 95B-A7B Uncensored (OpenUncensored) MXFP4 · vLLM": dict(
         backend="vllm", family="mistral", repo="OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored",
-        revision="ebe02149e9b716be26b00563031bbeed35c69ba2", vllm_fork="nemochonk",
+        revision="ebe02149e9b716be26b00563031bbeed35c69ba2", vllm_fork="mistral5",
         allow=("consolidated*", "params.json", "tekken.json"), size_gb=63.3, mtp="heads",
-        spec_extra=_M5_SPEC, env=_M5_ENV, vllm_args=_M5_ARGS,
+        vllm_args=_M5_ARGS,
         max_ctx=1048576, yarn_max=1048576, yarn_exp=False, reasoning_parser="mistral", tool_parser="mistral",
         sampling=_M5_SAMPLING, thinking=("low", "high", "max"), vision=True),
 }
