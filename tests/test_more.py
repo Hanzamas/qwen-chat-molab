@@ -176,10 +176,12 @@ DEAL = "Qwen4 35B-A3B dealignai UNCENSORED Q8_0 + multilingual fix · llama.cpp"
 RPU = "Qwen4 35B-A3B RP-Uncensored v4 Q8_0 · llama.cpp"
 M5H = "Mistral 5 Nano 95B-A7B Heretic MXFP4 · vLLM"
 M5U = "Mistral 5 Nano 95B-A7B Uncensored (OpenUncensored) MXFP4 · vLLM"
+M5K = "Mistral 5 Nano 95B-A7B Abliterated (kitaniai) MXFP4 · vLLM"
+HAU = "Qwen4 35B-A3B HauhauCS Uncensored Balanced Q8_K_P · llama.cpp"
 
 
 def test_only_the_qwen4_presets_are_left(nb):
-    assert list(nb["PRESETS"]) == [OBL, UNB, ATOM, RP, DEAL, RPU, M5H, M5U]
+    assert list(nb["PRESETS"]) == [OBL, UNB, ATOM, RP, DEAL, RPU, HAU, M5H, M5U, M5K]
 
 
 def test_unbound_runs_like_obliterated_without_the_lpf_lora(nb):
@@ -1377,6 +1379,18 @@ def test_split_gguf_downloads_every_shard_and_opens_the_first(nb, monkeypatch):
     assert "-md" in cmd and cmd[cmd.index("--spec-draft-n-max") + 1] == "1"
 
 
+def test_hauhaucs_q8_k_p_uses_its_own_mtp_head_and_projector(nb, monkeypatch):
+    fetched, files = _start_files(nb, monkeypatch, HAU)
+    names = [fn for _, fn, _ in fetched]
+    assert names[0] == "Qwen4-35B-A3B-Uncensored-HauhauCS-Balanced-Q8_K_P.gguf"
+    assert "mmproj-Qwen4-35B-A3B-Uncensored-HauhauCS-Balanced-f16.gguf" in names
+    assert "lora" not in files and "draft" not in files and all(r == "HauhauCS/Qwen4-35B-A3B-Uncensored-HauhauCS-Balanced"
+                                                                 for r, _, _ in fetched)
+    cmd = nb["SERVERS"]._llama_cmd(nb["PRESETS"][HAU], files, 262144, True)
+    assert "--spec-type" in cmd and "-md" not in cmd and cmd[cmd.index("--spec-draft-n-max") + 1] == "1"
+    assert "--mmproj" in cmd and "--lora" not in cmd and cmd[cmd.index("-np") + 1] == "4"
+
+
 def test_dealignai_q8_uses_its_mtp_drafter_and_the_lpf_lora(nb, monkeypatch):
     fetched, files = _start_files(nb, monkeypatch, DEAL)
     names = [fn for _, fn, _ in fetched]
@@ -1403,7 +1417,7 @@ def test_mistral5_thinking_is_a_request_field_at_max(nb, monkeypatch):
 def test_mistral5_runs_on_the_upstream_nightly_with_mistral_formats(nb, monkeypatch):
     SM, P, CFG = nb["SERVERS"], nb["PRESETS"], nb["CFG"]
     monkeypatch.setattr(SM, "gpu", lambda: (0, 0))
-    for name in (M5H, M5U):
+    for name in (M5H, M5U, M5K):
         p = P[name]
         SM.state["embed"] = False
         cmd = SM._vllm_cmd(p, {"model": "/m"}, 1048576, True)
@@ -1492,6 +1506,21 @@ def test_a_failed_fork_install_shows_its_log_in_the_error(nb, monkeypatch, tmp_p
     assert env == {"HF_TOKEN": "x", "CUDA_HOME": "/usr/local/cuda", "PATH": "/usr/local/bin:/usr/bin"}
 
 
+def test_a_changed_fork_install_command_installs_again(nb, monkeypatch, tmp_path):
+    SM, CFG, Sys = nb["SERVERS"], nb["CFG"], nb["Sys"]
+    monkeypatch.setitem(CFG.VLLM_FORKS, "mistral5", dict(CFG.VLLM_FORKS["mistral5"], venv=tmp_path / "v"))
+    (tmp_path / "v").mkdir()
+    runs = []
+    monkeypatch.setattr(Sys, "run_live", staticmethod(lambda cmd, title, log=None, env=None, keep=30: runs.append(cmd) or 0))
+    SM.install_fork("mistral5", log=lambda *a: None)
+    SM.install_fork("mistral5", log=lambda *a: None)  # same command: the marker stops it
+    assert len(runs) == 1 and len(list((tmp_path / "v").glob(".install-ok-a6768a2ac6de-*"))) == 1
+    real = SM.fork_install_cmd
+    monkeypatch.setattr(SM, "fork_install_cmd", lambda name: real(name) + "; echo fixed")
+    SM.install_fork("mistral5", log=lambda *a: None)  # a fixed command runs again over the old venv
+    assert len(runs) == 2 and runs[1].endswith("echo fixed")
+
+
 def test_a_preset_env_reaches_the_vllm_server(nb, monkeypatch, tmp_path):
     SM, CFG, P = nb["SERVERS"], nb["CFG"], nb["PRESETS"]
     seen = {}
@@ -1516,3 +1545,4 @@ def test_a_preset_env_reaches_the_vllm_server(nb, monkeypatch, tmp_path):
     sh = SM.fork_install_cmd("mistral5")
     assert '"13.99"' in sh and "cuda/std/cstdint" in sh and sh.index("ln -s $NV/$D") < sh.index("vllm --version")
     assert "CUDART_VERSION" in sh and "$C/bin/nvcc --version" in sh and "cuda_runtime.h" in sh
+    assert "ln -sf $L $C/lib64/libcudart.so" in sh and sh.index("lib64/libcudart.so") < sh.index("vllm --version")

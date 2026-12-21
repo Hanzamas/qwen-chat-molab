@@ -361,6 +361,11 @@ class ServerManager:
             f"NV=$({py} -c 'import nvidia, os; print(os.path.join(list(nvidia.__path__)[0], \"cu13\"))'); "
             f"C={f['venv']}/cuda; rm -rf $C; mkdir -p $C; "
             "for D in include bin lib; do [ -e $NV/$D ] && ln -s $NV/$D $C/$D; done; "
+            # FlashInfer links its JIT kernels with -L$CUDA_HOME/lib64 -lcudart, and the pip CUDA runtime ships only
+            # libcudart.so.13 in lib/ ("ld: cannot find -lcudart"): lib64 holds links to lib/ plus libcudart.so.
+            "mkdir -p $C/lib64; if [ -d $NV/lib ]; then for F in $NV/lib/*; do ln -s $F $C/lib64/; done; fi; "
+            "L=$(find $NV -name 'libcudart.so.1*' | head -1); [ -n \"$L\" ] && ln -sf $L $C/lib64/libcudart.so "
+            "|| (echo 'no libcudart.so.1x in the pip CUDA 13' && false); "
             "echo '{\"cuda\": {\"version\": \"13.99\"}}' > $C/version.json; "
             "ls $C/include/cccl/cuda/std/cstdint $C/include/cuda/std/cstdint 2>/dev/null | head -1 | grep -q . "
             "|| (echo 'no CCCL headers in the pip CUDA 13' && false)",
@@ -397,9 +402,11 @@ class ServerManager:
         return list(f.get("old_driver_args") or []) if cap == 12 and 0 < driver < f["min_driver"] else []
 
     def install_fork(self, name, log=None):
-        """Install a preset's vLLM fork once (a marker per commit in its venv)."""
+        """Install a preset's vLLM fork once: a marker in its venv names the commit and a hash of the install command, so
+        a changed command (a fix to the CUDA root, say) installs again in a session that has the old one."""
         f = CFG.VLLM_FORKS[name]
-        ok = f["venv"] / f".install-ok-{f['commit'][:12]}-{(f.get('patches') or ('', 'none'))[1][:8]}"
+        cmd = self.fork_install_cmd(name)
+        ok = f["venv"] / f".install-ok-{f['commit'][:12]}-{hashlib.sha1(cmd.encode()).hexdigest()[:8]}"
         if ok.exists():
             return
         shown = [""]
@@ -407,7 +414,7 @@ class ServerManager:
         def keep(title, text, code):  # the Start cell's answer replaces its live output: keep the end for the error
             shown[0] = text
             (log or Sys.cell_log)(title, text, code)
-        code = Sys.run_live(self.fork_install_cmd(name), f"vLLM fork {name} ({f['commit'][:10]})", keep,
+        code = Sys.run_live(cmd, f"vLLM fork {name} ({f['commit'][:10]})", keep,
                             env=self.fork_env(), keep=40)
         if code != 0:
             raise RuntimeError(f"Installing the vLLM fork {name} failed (exit {code}). Whole log: "

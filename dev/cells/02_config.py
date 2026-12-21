@@ -225,6 +225,20 @@ PRESETS = {
         spec_n=1, slots=4,
         max_ctx=1048576, yarn_max=1048576, yarn_exp=False, sampling=_RPU_SAMPLING,
         thinking=("off", "low", "high", "xhigh"), vision=True),
+    # HauhauCS Balanced (Dec 15): uncensored stock Qwen4, 0 refusals in 465 prompts by its maker's tests, no change to
+    # the training data; the maker picks this variant for long roleplay. Q8_K_P is its own Q8 mix (a quant level better
+    # for 5-15% more size), with the n-gram (engram) table at Q8_0 and Qwen's December MTP head inside. The card
+    # suggests 2 drafts for RP; 1 here for the llama.cpp qwen4exp MTP crash (StyleTune). Its maker does not say whether
+    # lm_head is the stock one, so no LPF LoRA. Sampling: Qwen's thinking defaults, as its card says.
+    "Qwen4 35B-A3B HauhauCS Uncensored Balanced Q8_K_P · llama.cpp": dict(
+        backend="llama", family="qwen", repo="HauhauCS/Qwen4-35B-A3B-Uncensored-HauhauCS-Balanced",
+        revision="0750406588815b19857082c9c05c7ba4ba05ce21",
+        file="Qwen4-35B-A3B-Uncensored-HauhauCS-Balanced-Q8_K_P.gguf", size_gb=61.4,
+        mmproj=("HauhauCS/Qwen4-35B-A3B-Uncensored-HauhauCS-Balanced",
+                "mmproj-Qwen4-35B-A3B-Uncensored-HauhauCS-Balanced-f16.gguf", "0750406588815b19857082c9c05c7ba4ba05ce21"),
+        mtp="heads", spec_n=1, slots=4,
+        max_ctx=1048576, yarn_max=1048576, yarn_exp=False, sampling=_QWEN_SAMPLING,
+        thinking=("off", "low", "high", "xhigh"), vision=True),
     # Mistral 5 Nano Preview (NemoChonk-Nano-95B-A7B, Dec 16): 95.2B MoE, 6.7B active, 1M context, image input, MXFP4
     # experts and an MTP drafter in the checkpoint (63 GB, one GPU). Indonesian is among its languages. Artificial
     # Analysis Intelligence Index 35.7 vs 24.7 for Qwen4 35B-A3B (Mistral's card). Reasoning effort low, high or max;
@@ -245,6 +259,16 @@ PRESETS = {
     "Mistral 5 Nano 95B-A7B Uncensored (OpenUncensored) MXFP4 · vLLM": dict(
         backend="vllm", family="mistral", repo="OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored",
         revision="ebe02149e9b716be26b00563031bbeed35c69ba2", vllm_fork="mistral5",
+        allow=("consolidated*", "params.json", "tekken.json"), size_gb=63.3, mtp="heads",
+        vllm_args=_M5_ARGS,
+        max_ctx=1048576, yarn_max=1048576, yarn_exp=False, reasoning_parser="mistral", tool_parser="mistral",
+        sampling=_M5_SAMPLING, thinking=("low", "high", "max"), vision=True),
+    # kitaniai Abliterated (Dec 17): a rank-6 refusal subspace projected out of every matrix that writes to the residual
+    # streams, FP8 scales recomputed; no fine-tuning. Refused 1 of 64 held-out harmful prompts (base: 64), GSM8K 98.7%
+    # vs 97.3% for the base. Its card serves it with the same vLLM flags as here.
+    "Mistral 5 Nano 95B-A7B Abliterated (kitaniai) MXFP4 · vLLM": dict(
+        backend="vllm", family="mistral", repo="kitaniai/NemoChonk-Nano-95B-A7B-Abliterated",
+        revision="c6818247c249fa6ac49845d044aada502ef6416f", vllm_fork="mistral5",
         allow=("consolidated*", "params.json", "tekken.json"), size_gb=63.3, mtp="heads",
         vllm_args=_M5_ARGS,
         max_ctx=1048576, yarn_max=1048576, yarn_exp=False, reasoning_parser="mistral", tool_parser="mistral",

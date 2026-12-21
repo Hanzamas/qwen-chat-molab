@@ -27,7 +27,9 @@ backup otomatis tiap beberapa menit kalau ada perubahan), atau pakai tombol **Si
 | Qwen4 35B-A3B dealignai UNCENSORED Q8_0 + multilingual fix | llama.cpp | 1M native | abliterasi, drafter MTP terpisah, 4 slot, LoRA LPF (belum dites di GPU) |
 | Mistral 5 Nano 95B-A7B Heretic MXFP4 | vLLM nightly upstream (a6768a2, resep vLLM) | 1M native | 95B MoE (6,7B aktif), uncensored (0/24 tolak di 8 bahasa), MTP 3 draft, reasoning low/high/max; vLLM dipasang otomatis di venv sendiri saat pertama start, tanpa patch; driver < R595 di RTX PRO 6000: expert lewat Humming (belum dites di GPU) |
 | Mistral 5 Nano 95B-A7B Uncensored (OpenUncensored) MXFP4 | vLLM nightly upstream (a6768a2, resep vLLM) | 1M native | sama, abliterasi OpenUncensored (2-3/100 tolak, MMLU 86,7% vs 88,3%) (belum dites di GPU) |
+| Mistral 5 Nano 95B-A7B Abliterated (kitaniai) MXFP4 | vLLM nightly upstream (a6768a2, resep vLLM) | 1M native | abliterasi rank-6 tanpa fine-tune (1/64 tolak, GSM8K 98,7% vs 97,3%) (belum dites di GPU) |
 | Qwen4 35B-A3B RP-Uncensored v4 Q8_0 | llama.cpp | 1M native | build RP master-is-six, 3 shard, drafter MTP 4-bit, tanpa LoRA LPF; klaim benchmark dari pembuatnya sendiri (belum dites di GPU) |
+| Qwen4 35B-A3B HauhauCS Uncensored Balanced Q8_K_P | llama.cpp | 1M native | uncensored (0/465 tolak menurut pembuatnya, disarankan untuk RP panjang), MTP Desember dari GGUF-nya, 4 slot, tanpa LoRA LPF (belum dites di GPU) |
 
 Semua bobot dikunci ke revisi commit Hugging Face, llama.cpp ke tag rilis, paket Python ke versi tertentu.
 Kalau MTP/drafter membuat server gagal start, server otomatis dijalankan ulang tanpa MTP.
