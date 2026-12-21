@@ -634,6 +634,11 @@ class ServerManager:
             if p.get("vllm_fork"):  # run-time compilers take the venv's own CUDA (fork_install_cmd says why)
                 root = str(CFG.VLLM_FORKS[p["vllm_fork"]]["venv"] / "cuda")
                 env.update(CUDA_HOME=root, CUDA_PATH=root, PATH=f"{root}/bin:{env.get('PATH', '')}")
+                # That CUDA has the CCCL headers DeepGEMM compiles against, so a fork keeps vLLM's own DeepGEMM
+                # choice. Mistral 5 needs it: with VLLM_USE_DEEP_GEMM=0 vLLM does not pad its 4 indexer heads to 32
+                # but still calls DeepGEMM's MQA logits, which assert num_heads == 16, 32 or 64.
+                for k in ("VLLM_USE_DEEP_GEMM", "VLLM_MOE_USE_DEEP_GEMM"):
+                    env.pop(k, None)
             env.update(p.get("env") or {})  # a preset's own environment switches
         else:
             cmd = self._llama_cmd(p, files, ctx, mtp)
@@ -664,6 +669,12 @@ class ServerManager:
         r"not implemented|NotImplementedError|does not support)[^\n]*(?:scheduling[-_ ]policy|priority)"
         r"|(?:scheduling[-_ ]policy|priority)[^\n]*(?:unrecogni[sz]ed|invalid choice|unknown|not (?:yet )?supported|"
         r"unsupported|not implemented|does not support)", re.I)
+
+    @classmethod
+    def spec_failed(cls, log_tail):
+        """Did the drafter fail? Only error lines count: vLLM's startup dump of its options (speculative_config=...)
+        is in the log of every server started with MTP."""
+        return any(cls.SPEC_ERROR.search(line) for line in log_tail.splitlines() if Sys.ERROR_LINE.search(line))
 
     @staticmethod
     def _oom(log_tail):
@@ -706,7 +717,7 @@ class ServerManager:
         log_tail = Sys.tail(self.logf[backend], 400)
         # MTP is required: no silent restart without it. Show the real cause instead.
         error = Sys.log_errors(self.logf[backend]) or "server stopped"
-        if self.state.get("mtp") and self.SPEC_ERROR.search(log_tail):
+        if self.state.get("mtp") and self.spec_failed(log_tail):
             error = "Failed in the MTP/drafter part (MTP is required; the server is not restarted without MTP).\n" + error
         if was == "ready":
             error = ("The model server stopped after it was ready (at a long context this is often the GPU running out "

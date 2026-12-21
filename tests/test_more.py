@@ -166,6 +166,12 @@ def test_server_failure_diagnosis(nb, tmp_path):
     assert "__nv_fp8_e4m3" in SM.jit_logs(humming)
     assert "linear_backend_per_quant" in SM.hint(humming, {})
     assert SM.SPEC_ERROR.search("ValueError: speculative config for draft model is invalid")
+    # the startup dump of the options names speculative_config in every MTP log: only error lines count
+    dump = "INFO 12-21 05:20:01 [core.py:93] Initializing engine with config: speculative_config=SpeculativeConfig(method='mtp')"
+    dg = ("(EngineCore pid=9145) ERROR 12-21 05:22:54 [core.py:1831] RuntimeError: Assertion error "
+          "(csrc/apis/attention.hpp:142): num_heads == 16 or num_heads == 32 or num_heads == 64")
+    assert not SM.spec_failed(dump + "\n" + dg)
+    assert SM.spec_failed(dump + "\nERROR [core.py:1831]   File \"vllm/v1/spec_decode/eagle.py\", line 1\n" + dg)
 
 
 OBL = "Qwen4 35B-A3B OBLITERATED FP8 + multilingual fix · vLLM"
@@ -1542,6 +1548,11 @@ def test_a_preset_env_reaches_the_vllm_server(nb, monkeypatch, tmp_path):
     root = seen["CUDA_PATH"]
     assert root.replace("\\", "/").endswith("vllm-mistral5/cuda") and seen["CUDA_HOME"] == root
     assert seen["PATH"].startswith(root + "/bin:")
+    # the fork's CUDA has CCCL: DeepGEMM stays on (Mistral 5 pads its indexer heads only with it)
+    assert "VLLM_USE_DEEP_GEMM" not in seen and "VLLM_MOE_USE_DEEP_GEMM" not in seen
+    seen.clear()
+    SM._launch(dict(P[M5U], vllm_fork=None), {"model": "/m"}, 262144, True)
+    assert seen["VLLM_USE_DEEP_GEMM"] == "0" and seen["VLLM_MOE_USE_DEEP_GEMM"] == "0"
     sh = SM.fork_install_cmd("mistral5")
     assert '"13.99"' in sh and "cuda/std/cstdint" in sh and sh.index("ln -s $NV/$D") < sh.index("vllm --version")
     assert "CUDART_VERSION" in sh and "$C/bin/nvcc --version" in sh and "cuda_runtime.h" in sh
